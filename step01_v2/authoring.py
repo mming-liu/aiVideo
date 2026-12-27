@@ -10,18 +10,20 @@ from math import ceil
 from shared.plan_cache import plan_digest
 from step01_script_gen.timecode import _estimate_duration
 
-from .chapter import _locked_voices, compile_chapter
+from .chapter import _locked_voices, collect_visibility_issues, compile_chapter
 from .compiler import (
     DIRECTOR_SCHEMA,
     SpatialIrError,
+    _replay,
     _segment_sample,
     _framing,
     _segments,
     _space_data,
     collect_framing_intent_targets,
     collect_shot_intent_errors,
+    validate_flashback_spans,
 )
-from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE
 from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
 from .preflight import IndependentIrErrors, _event_entity, apply_batch_response, build_batch_request, collect_independent_targets
 
@@ -60,7 +62,9 @@ speech 每项 {voice_ref,text_span:[起,止],start_ms,end_ms,speaker_visibility,
 voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按 Unicode 字符计数左闭右开，完整覆盖原台词，不重复或漏读。
 发声不重叠，保留原文句末可合法拆分的边界。完整播放某条时，窗口至少覆盖声音索引中 estimated_full_duration_ms；不要把 12 秒的发声硬塞进 8 秒。若声音索引中某条声音带有 must_split_across_shots: true 与 legal_split_spans，必须按该切分偏移把 text_span 顺序分配到相邻连续多镜中，严禁整条塞入单镜导致发声窗口溢出。本地从冻结声音文本派生字幕，不另输出台词。
 speaker_visibility 取 on_screen/off_screen/unknown；mouth_visibility 取 visible/obscured/out_of_frame/unknown；
-sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴动作窗口可用 mouth_blocks:[{actor_id,start_ms,end_ms,reason}]。
+sync_requirement 取 performance/precise/none，旁白/心声用 none。mouth_blocks 默认为空，仅登记确实无法同时开口的动作（饮水、进食、吹奏等）的禁说区间，字段为 actor_id,start_ms,end_ms,reason。说话、喊叫、问答不是禁说动作，绝对不要把 speech 复制到 mouth_blocks。真实禁说动作与同人的对白须错开或拆镜。
+逐角色按时间线核实初始位置→入场→移动→退场。叙述中发生的换位必须用对应帧的 events 落账，先动作后结果；不要靠扩大取景代替真实移动。重写须保留合法事件。每个时间线切换首帧（含返回镜头）严格空 events；同一实体同帧只能变化一次，先后变化用采样帧分隔。
+每条声音从偏移 0 到 symbol_count 逐字覆盖，切分不得遗漏后段。画面只写实际可见的动作，提及、猜测与内心内容用声音或 intent.mentioned_only_actors，不要把未出现的人名写进画面。
 保留原文明确的否定、条件、权限、可达接触与因果，不用无声口型或内部备注替代观众必须知道的事实。
 两镜结构示例（只说明事件与采样；在实际输出中须补齐其他镜头字段、从输入登记 ID）：
 初态：actor_a 在 room/entry，prop_a 由 actor_a 持有。
@@ -78,7 +82,7 @@ sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴�
 镜2首帧继承上一镜已到台边的结果，不再重复 move；镜2尾帧的放置不能只写 visual_note。
 visual_note 只写当帧覆盖实际可见的角色名；prompt 只写本镜至少一帧可见的角色名。画外发声的原名留在声音表，视觉用无名的画外提示。如果人物确会出镜，按原文的实际走位和时间登记到对应帧与可见区域，不删除必要动作，也不要硬搬到画内。
 只输出一个 JSON 对象，严格按字段定义。"""
-AUTHOR_PROMPT += "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
+AUTHOR_PROMPT += "\n" + PROP_IDENTITY_GUIDANCE + "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
 
 REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。
 只选能由本镜节拍、发声窗、上下文及原文支持的台词 ID；若没有唯一依据，输出 {"abstain":true}。
@@ -1047,6 +1051,142 @@ def validated_scale_edit(exc, so_idx, orig_so, edit):
     return deepcopy(cand_so)
 
 
+_ACTOR_VISIBILITY_CODES = {
+    "VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_ABSENT",
+    "INTENT_ACTOR_NOT_ON_SCREEN", "SPEAKER_VISIBILITY_CONFLICT",
+}
+
+
+def _visibility_set(source, plan):
+    return {(item["code"], item["path"], item.get("entity_id", ""))
+            for item in collect_visibility_issues(source, plan)}
+
+
+def _check_visibility_edit(before, candidate, plan, original, *, actor_targets=()):
+    """Reject regressions even if a different frame now fails first."""
+    try:
+        after = _visibility_set(candidate, plan)
+    except SpatialIrError as err:
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", original.path,
+                             f"Invalid candidate: {err.code} @ {err.path}: {err}") from original
+    added = after - before
+    remaining = set(actor_targets) & after
+    if added or remaining or after == before:
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", original.path,
+                             f"Visibility edits did not resolve targets cleanly: {sorted(added or remaining or after)}") from original
+
+
+def _actor_path_packet(source, plan, exc, issues):
+    """Same-actor conflicts at multiple shots need one ordered history, not independent entries."""
+    actor = getattr(exc, "entity_id", None)
+    match = _SHOT_INDEX_RE.match(exc.path)
+    if not actor or not match:
+        return None
+    shots = source["shots"]
+    lane = shots[int(match[1])].get("timeline", "present")
+    conflicts = []
+    indices = set()
+    for code, path, entity in issues:
+        pos = _SHOT_INDEX_RE.match(path)
+        if code not in _ACTOR_VISIBILITY_CODES or entity != actor or not pos:
+            continue
+        idx = int(pos[1])
+        if shots[idx].get("timeline", "present") == lane:
+            conflicts.append((code, path, entity))
+            indices.add(idx)
+    if len(indices) < 2:
+        return None
+    first, last = min(indices), max(indices)
+    entry = _frame_state_before(source, first)
+    if not entry or actor not in entry.get("actors", {}):
+        return None
+    if (entry["actors"][actor].get("state") != "absent"
+            and not any(code == "SPEAKER_VISIBILITY_CONFLICT" for code, _, _ in conflicts)):
+        # Pure framing discrepancies remain with the ledger-invariant batch.
+        return None
+    # Only offer a view at sampled frames actually intersecting an
+    # on-screen speech window. The model cannot choose the actor's location.
+    ledger = _replay(source, chapter=True, _all_intent_sink=[])
+    views = {}
+    for code, path, _ in sorted(conflicts):
+        match = _SPEECH_PATH_RE.match(path)
+        if not match or code != "SPEAKER_VISIBILITY_CONFLICT":
+            continue
+        i, j = int(_SHOT_INDEX_RE.match(path)[1]), int(match[1])
+        window = shots[i]["speech"][j]
+        if window["speaker_visibility"] != "on_screen":
+            continue
+        frames = ledger.shots[i].frames
+        for a, b in zip(frames, frames[1:]):
+            loc = a.actors[actor]
+            if (a.t_ms < window["end_ms"] and window["start_ms"] < b.t_ms and loc
+                    and a.view_of_actor(actor) == "unknown" and loc.space_id != a.framing.space_id
+                    and all(v.space_id != loc.space_id or v.view_of(loc) == "on_screen"
+                            for v in a.framing.additional_views)):
+                key = a.source_path.split(".frames.", 1)[1]
+                views.setdefault(i, {})[key] = {"space_id": loc.space_id, "region_id": loc.region_id}
+    beats = plan.get("shot_beats") or []
+    rows = []
+    for idx in range(first, last + 1):
+        shot = shots[idx]
+        if shot.get("timeline", "present") != lane:
+            continue
+        switch = not idx or shots[idx - 1].get("timeline", "present") != lane
+        frames = dict(_ordered_frame_entries(shot))
+        editable = [key for key, frame in frames.items() if not (switch and key == "first")
+                    and not any(e.get("actor_id") == actor for e in frame["events"])]
+        rows.append({"shot_index": idx, "frames": frames, "editable": editable,
+                     "view_options": views.get(idx, {}),
+                     "segments": shot["segments"], "speech": shot.get("speech", []),
+                     "beats": [beats[b - 1] for b in shot["beat_refs"] if type(b) is int and 1 <= b <= len(beats)]})
+    return {"repair_kind": "actor_path_repair", "actor_id": actor, "timeline": lane,
+            "actor": next(a["name"] for a in source["actors"] if a["id"] == actor),
+            "entry": entry["actors"][actor], "conflicts": sorted(conflicts, key=lambda t: (int(_SHOT_INDEX_RE.match(t[1])[1]), t)),
+            "spaces": source["spaces"], "shots": rows, "error": exc.as_dict()}
+
+
+def _apply_actor_path(source, packet, response, exc):
+    def reject():
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Invalid or out-of-scope actor event edit") from exc
+
+    if not isinstance(response, dict) or set(response) != {"edits"}:
+        reject()
+    edits = response["edits"]
+    if not isinstance(edits, list) or not edits:
+        reject()
+    allowed = {(row["shot_index"], key) for row in packet["shots"] for key in row["editable"]}
+    views = {(row["shot_index"], key): loc for row in packet["shots"]
+             for key, loc in row["view_options"].items()}
+    candidate = deepcopy(source)
+    view_only = all(isinstance(e, dict) and e.get("show_actor") is True for e in edits)
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"shot_index", "frame_key", "show_actor" if view_only else "event"}:
+            reject()
+        idx, key = edit["shot_index"], edit["frame_key"]
+        if view_only:
+            if type(idx) is not int or not isinstance(key, str) or (idx, key) not in views:
+                reject()
+            loc = views.pop((idx, key))
+            framing = dict(_ordered_frame_entries(candidate["shots"][idx]))[key]["framing"]
+            extra = framing.setdefault("additional_views", [])
+            if not any(v["space_id"] == loc["space_id"] for v in extra):
+                extra.append({"space_id": loc["space_id"], "coverage": "partial",
+                              "included_regions": [loc["region_id"]], "regions_complete": True})
+            visible = framing.setdefault("visible_actor_ids", [])
+            if packet["actor_id"] not in visible:
+                visible.append(packet["actor_id"])
+            continue
+        event = edit["event"]
+        if (type(idx) is not int or not isinstance(key, str) or (idx, key) not in allowed
+                or not isinstance(event, dict) or event.get("actor_id") != packet["actor_id"]
+                or event.get("op") not in ("enter", "move", "exit")):
+            reject()
+        allowed.remove((idx, key))
+        frames = dict(_ordered_frame_entries(candidate["shots"][idx]))
+        frames[key]["events"].append(deepcopy(event))
+    return candidate
+
+
 def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None):
     """Repair a rejected voice ID, split a tail collision, or apply a strictly guarded single-shot patch.
 
@@ -1114,6 +1254,14 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             # Verify whether the previous patch made genuine forward progress upon recompilation.
             issue_key = (cur_sha, issue_id)
             if pending_issue is not None:
+                if (pending_patch_meta and pending_patch_meta["repair_kind"] == "single_shot_compile_repair"
+                        and issue_id != pending_issue
+                        and (exc.code == "UNKNOWN_REFERENCE" or (
+                            pending_issue[0] not in _ACTOR_VISIBILITY_CODES and issue_id[2] == pending_issue[2]))):
+                    _emit_progress(compiled=False, resumable=False, stalled_reason="unverified_replacement",
+                                   residual_issue=issue_id)
+                    raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                         f"Unverified replacement error: {exc.code}") from exc
                 if issue_id == pending_issue or issue_key in seen_issues:
                     _emit_progress(
                         compiled=False,
@@ -1234,6 +1382,40 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "before_sha256": before_sha,
                         }
                         continue
+            visibility = None
+            if request_patch is not None and source.get("schema") == DIRECTOR_SCHEMA and exc.code in _ACTOR_VISIBILITY_CODES:
+                try:
+                    visibility = _visibility_set(current, plan)
+                except SpatialIrError as blocked:
+                    # No transactions against a partial baseline: changes after
+                    # the blocked frame cannot be proved non-regressive.
+                    _emit_progress(compiled=False, resumable=False, stalled_reason="incomplete_replay",
+                                   residual_issue=issue_id)
+                    raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                         f"Cannot verify full history: {blocked.code} @ {blocked.path}") from exc
+                path_packet = _actor_path_packet(current, plan, exc, visibility) if visibility else None
+                if path_packet:
+                    req_sha = plan_digest(path_packet)
+                    if req_sha in seen_requests:
+                        _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
+                        raise
+                    seen_requests.add(req_sha)
+                    session.compile_patch_calls += 1
+                    response = request_patch(deepcopy(path_packet))
+                    if response == {"abstain": True}:
+                        _emit_progress(compiled=False, resumable=False, stalled_reason="abstained", residual_issue=issue_id)
+                        raise
+                    candidate = _apply_actor_path(current, path_packet, response, exc)
+                    if validate_flashback_spans(candidate) != validate_flashback_spans(current):
+                        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                             "Actor edit altered flashback validity") from exc
+                    _check_visibility_edit(visibility, candidate, plan, exc, actor_targets=path_packet["conflicts"])
+                    current = candidate
+                    seen_issues.add(issue_key)
+                    pending_issue = issue_id
+                    pending_patch_meta = {"repair_kind": "actor_path_repair", "path": exc.path,
+                                          "entity_id": path_packet["actor_id"], "before_sha256": cur_sha}
+                    continue
             if (request_patch is not None
                     and source.get("schema") == DIRECTOR_SCHEMA
                     and exc.code in ("INTENT_ACTOR_NOT_ON_SCREEN", "VISIBLE_ACTOR_WITHOUT_COVERAGE")):
@@ -1385,6 +1567,12 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             applied_count += 1
                     if applied_count == 0:
                         raise exc
+                    if visibility is None:
+                        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                             "Cannot verify the full framing transaction") from exc
+                    _check_visibility_edit(visibility, candidate_ir, plan, exc)
+                    if validate_flashback_spans(candidate_ir) != validate_flashback_spans(current):
+                        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Framing altered flashback validity") from exc
                     current = candidate_ir
                     seen_issues.add(issue_key)
                     pending_issue = issue_id
@@ -1501,7 +1689,14 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                 residual_issue=issue_id,
                             )
                             raise
-                        current["shots"][shot_idx] = patched_shot
+                        candidate = deepcopy(current)
+                        candidate["shots"][shot_idx] = patched_shot
+                        if visibility is not None:
+                            _check_visibility_edit(visibility, candidate, plan, exc)
+                        if validate_flashback_spans(candidate) != validate_flashback_spans(current):
+                            raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                                 "Shot edit altered flashback validity") from exc
+                        current = candidate
                         seen_issues.add(issue_key)
                         pending_issue = issue_id
                         pending_patch_meta = {

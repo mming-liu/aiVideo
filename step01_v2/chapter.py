@@ -121,7 +121,7 @@ def _speaker_visible(shot, token, actor_id, path):
             raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility", detail, entity_id=actor_id)
 
 
-def _speech_projection(raw, shot, actors, voices, beat_count, path):
+def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibility_sink=None):
     fragments = []
     lines = []
     windows = []
@@ -150,13 +150,19 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
                                           where + ".sync_requirement")}
         if (row["mouth_visibility"] == speech.MOUTH_VISIBLE
                 and row["speaker_visibility"] != speech.SPEAKER_ON_SCREEN):
-            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", where + ".mouth_visibility",
-                                 "A visible mouth requires an on-screen speaker")
+            conflict = SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", where + ".mouth_visibility",
+                                      "A visible mouth requires an on-screen speaker")
+            if visibility_sink is None:
+                raise conflict
+            visibility_sink.append(conflict.as_dict())
         if (row["sync_requirement"] != speech.SYNC_NONE
                 and (row["speaker_visibility"] == speech.SPEAKER_OFF_SCREEN
                      or row["mouth_visibility"] == speech.MOUTH_OUT_OF_FRAME)):
-            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", where + ".sync_requirement",
-                                 "An out-of-frame mouth cannot carry visible lip sync")
+            conflict = SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", where + ".sync_requirement",
+                                      "An out-of-frame mouth cannot carry visible lip sync")
+            if visibility_sink is None:
+                raise conflict
+            visibility_sink.append(conflict.as_dict())
         speaker = voice["speaker_name"]
         if voice["delivery"] == speech.DELIVERY_SPOKEN:
             if speaker not in actors:
@@ -166,7 +172,12 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
                     f"Spoken voice {ref!r} requires speaker {speaker!r} to be registered "
                     f"verbatim in actors[].name (registered={sorted(actors)})",
                 )
-            _speaker_visible(shot, row, actors[speaker], where)
+            try:
+                _speaker_visible(shot, row, actors[speaker], where)
+            except SpatialIrError as exc:
+                if visibility_sink is None or exc.code != "SPEAKER_VISIBILITY_CONFLICT":
+                    raise
+                visibility_sink.append(exc.as_dict())
         windows.append(row)
         part = text[span[0]:span[1]]
         fragments.append((part, voice["kind"], speaker))
@@ -199,6 +210,77 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
             "narration_segment": narration, "subtitle": subtitle}
 
 
+def voice_assignment_issues(source, voices):
+    """Check the frozen text in playback order before any spatial repair."""
+    actors = {a["id"]: a.get("name") for a in source.get("actors", [])
+              if isinstance(a, dict) and isinstance(a.get("id"), str)} if isinstance(source.get("actors"), list) else {}
+    issues = []
+    assigned = defaultdict(list)
+
+    def report(code, path, message):
+        issues.append({"code": code, "path": path, "message": message})
+
+    shots = source.get("shots")
+    if not isinstance(shots, list):
+        return issues
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict) or not isinstance(shot.get("speech", []), list):
+            continue
+        for j, window in enumerate(shot.get("speech", [])):
+            if not isinstance(window, dict):
+                continue
+            ref = window.get("voice_ref")
+            if not isinstance(ref, str) or ref not in voices:
+                # Existing local voice-ID repair owns unknown references.
+                continue
+            voice = voices[ref]
+            if not isinstance(voice.get("text"), str):
+                continue
+            span = window.get("text_span")
+            where = f"shots[{i}].speech[{j}]"
+            if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
+                    or not 0 <= span[0] < span[1] <= len(voice["text"])):
+                report("INVALID_TEXT_SPAN", where + ".text_span", f"Invalid slice for {ref}")
+                continue
+            assigned[ref].append((i, span))
+            if voice.get("delivery") != speech.DELIVERY_SPOKEN or not isinstance(shot.get("mouth_blocks"), list):
+                continue
+            for k, block in enumerate(shot["mouth_blocks"]):
+                if not isinstance(block, dict) or not isinstance(block.get("actor_id"), str):
+                    continue
+                actor = actors.get(block["actor_id"])
+                interval = [v.get(key) for v in (window, block) for key in ("start_ms", "end_ms")]
+                if (actor and actor == voice.get("speaker_name") and all(type(t) is int for t in interval)
+                        and speech._overlap(*interval)):
+                    report("speech_mouth_conflict", f"shots[{i}].mouth_blocks[{k}]",
+                           f"{ref} 与 {actor} 的禁说区间重叠。说话本身不填 mouth_blocks；真实占嘴动作须错开发声。")
+
+    for ref, voice in voices.items():
+        spans = assigned[ref]
+        path = f"speech.{ref}"
+        if not isinstance(voice.get("text"), str):
+            report("INVALID_SPEECH_PLAN", path, f"{ref} missing frozen text")
+            continue
+        if not spans:
+            report("SPEECH_TEXT_UNCOVERED", path, f"{ref} has no window, expected [0,{len(voice['text'])})")
+            continue
+        cursor = 0
+        for _, (start, end) in spans:
+            if start != cursor:
+                report("SPEECH_TEXT_OVERLAP" if start < cursor else "SPEECH_TEXT_GAP", path,
+                       f"{ref} requires contiguous playback at {cursor}, got {start}")
+                break
+            cursor = end
+        else:
+            if cursor != len(voice["text"]):
+                report("SPEECH_TEXT_GAP", path, f"{ref} missing tail [{cursor},{len(voice['text'])})")
+        legal = voice.get("legal_split_spans")
+        if legal and ([span for _, span in spans] != legal
+                      or any(right != left + 1 for (left, _), (right, _) in zip(spans, spans[1:]))):
+            report("SPEECH_SPLIT_MISMATCH", path, f"{ref} 必须将 {legal} 依次完整分配到相邻镜头")
+    return issues
+
+
 def _locked_voices(source, plan):
     if not isinstance(plan, dict) or not plan or source["plan_sha256"] != plan_digest(plan):
         raise SpatialIrError("PLAN_BINDING_MISMATCH", "plan_sha256",
@@ -225,6 +307,18 @@ def _locked_voices(source, plan):
     return {e["id"]: {**e, "speaker_name": speakers.get(e["text"], e.get("speaker", ""))
                      if e["kind"] == "dialogue" else e.get("voice_role", ""),
                      "delivery": deliveries.get(e["id"])} for e in entries}
+
+
+def collect_visibility_issues(source, plan):
+    """Read every visibility claim against one event replay. Never suppress invalid events."""
+    issues = []
+    ledger = _replay(source, chapter=True, _all_intent_sink=issues)
+    voices = _locked_voices(source, plan)
+    names = {item["name"]: n for n, item in ledger.actors.items()}
+    for i, shot in enumerate(ledger.shots):
+        _speech_projection(source["shots"][i], shot, names, voices, len(plan.get("shot_beats") or []),
+                           f"shots[{i}]", visibility_sink=issues)
+    return issues
 
 
 def _compile(source, plan):

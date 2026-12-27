@@ -12,6 +12,7 @@ from shared import speech_execution as speech
 from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
 from step01_script_gen.timecode import active_shot_cap, estimate_speech_duration
 from .authoring import authoring_voice_index
+from .chapter import voice_assignment_issues
 from .compiler import (
     DIRECTOR_SCHEMA,
     PRESENT,
@@ -27,7 +28,7 @@ from .compiler import (
     normalize_flashback_timelines,
     validate_flashback_spans,
 )
-from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE
 
 MAX_HELD_PROPS_PER_ACTOR = 2
 
@@ -47,11 +48,11 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - speaker_visibility 精确枚举为 "on_screen" / "off_screen" / "unknown"；mouth_visibility 精确枚举为 "visible" / "obscured" / "out_of_frame" / "unknown"；sync_requirement 精确枚举为 "performance" / "precise" / "none"；
    - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
    - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
-   - 整条发声窗口须覆盖 estimated_full_duration_ms；有 must_split_across_shots 时按 legal_split_spans 顺序分配到相邻镜头，各窗口覆盖对应片段估时。保证每条声音的 text_span 连续完整覆盖；
+   - mouth_blocks 只写饮食、吹奏等无法开口的动作，普通对白不填，禁止复制 speech。\n   - 整条发声窗口须覆盖 estimated_full_duration_ms；有 must_split_across_shots 时按 legal_split_spans 顺序分配到相邻镜头，各窗口覆盖对应片段估时。保证每条声音的 text_span 连续完整覆盖；
    - 非末镜 duration_ms 在 3500ms 至单镜上限（single_shot_max_sec 换算为毫秒）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量；
    - 复杂多阶段动作（跨空间/多角色进退场/连续道具转移）主动拆分为多个连续镜头，保证每镜动作在生效时长内自然完成；
    - 有台词的近景或中近景若含占嘴动作（饮酒、进食、吹奏等），优先拆镜或错开时间窗口，并通过 mouth_blocks 显式标注占嘴区间，保留指定对白归属而不私自改为旁白。
-只输出上述骨架 JSON 对象。"""
+只输出上述骨架 JSON 对象。""" + "\n" + PROP_IDENTITY_GUIDANCE
 
 AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
 锁定骨架中的 scene_objects、spaces、actors、props、initial、flashbacks、timeline、duration_ms、beat_refs、speech、mouth_blocks 为唯一权威事实源。
@@ -241,7 +242,6 @@ def validate_author_skeleton(
     prev_lane = PRESENT
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
-    voice_spans_covered: dict[str, list[tuple[int, int]]] = {}
     raw_flashbacks = skeleton.get("flashbacks")
     fb_initial_by_lane: dict[str, dict] = {
         str(fb.get("id")): fb.get("initial")
@@ -454,7 +454,6 @@ def validate_author_skeleton(
                         f"Expected a nonblank half-open slice within [0, {len(full_text)}] for voice {ref}",
                     ))
                     continue
-                voice_spans_covered.setdefault(ref, []).append((span[0], span[1]))
                 piece = full_text[span[0]:span[1]]
                 needed_ms = (est_full_ms if piece == full_text
                              else round(estimate_speech_duration(piece) * 1000))
@@ -503,37 +502,7 @@ def validate_author_skeleton(
                     except SpatialIrError as exc:
                         issues.append(_err(exc.code, exc.path, str(exc)))
 
-    # R10.3(e): whole-chapter continuous non-overlapping text_span coverage check per frozen voice.
-    for ref, voice in voices_by_id.items():
-        full_text = str(voice.get("text") or "")
-        if not full_text.strip():
-            continue
-        spans = sorted(voice_spans_covered.get(ref, []))
-        if not spans:
-            issues.append(_err(
-                "SPEECH_TEXT_UNCOVERED",
-                f"speech.{ref}",
-                f"Frozen voice '{ref}' has no speech window covering its text",
-            ))
-            continue
-        cursor = 0
-        for s_start, s_end in spans:
-            if s_start != cursor:
-                code = "SPEECH_TEXT_OVERLAP" if s_start < cursor else "SPEECH_TEXT_GAP"
-                issues.append(_err(
-                    code,
-                    f"speech.{ref}",
-                    f"Frozen voice '{ref}' text_span sequence {spans} is not contiguous from 0 to {len(full_text)}",
-                ))
-                break
-            cursor = s_end
-        else:
-            if cursor != len(full_text):
-                issues.append(_err(
-                    "SPEECH_TEXT_GAP",
-                    f"speech.{ref}",
-                    f"Frozen voice '{ref}' text_span ends at {cursor}, expected {len(full_text)}",
-                ))
+    issues.extend(voice_assignment_issues(skeleton, voices_by_id))
 
     unused_flashbacks = sorted((valid_lanes - {PRESENT}) - used_flashbacks)
     if unused_flashbacks:

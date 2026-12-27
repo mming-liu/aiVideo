@@ -5,6 +5,13 @@ from .compiler import _list, _object, _ref, _text
 
 HANDOFF_PHASES = ("ready", "joint", "release")
 
+PROP_IDENTITY_GUIDANCE = (
+    "按原文连续追踪每件实物。泛称、后文揭晓的专名、易手和暂时放下不产生新物件，"
+    "同件物品从首次取出到放置、再拿起沿用一个 prop_id，只有原文明确并存的不同实物才分开。"
+    "新增道具的 label 写可见名称和区分外观，不写曾经的持有人或来历，"
+    "来历写入事件 basis，交接继承的 ID 和 label 必须原样保留。"
+)
+
 FRAME_GUIDANCE = (
     "Framing supports additional_views and visible_actor_ids. Each additional view declares "
     "the coverage of a different registered space; do not nest views. Explicit visible actor IDs "
@@ -15,7 +22,13 @@ FRAME_GUIDANCE = (
     "actors already covered by the main view; clearing visible_actor_ids cannot hide an actor "
     "in a full-covered main space. To frame an actor off-screen without removing them from the "
     "narrative space, switch or narrow the framing coverage (for example, to another registered "
-    "space or partial regions) rather than emitting exit or clearing visible_actor_ids."
+    "space or partial regions) rather than emitting exit or clearing visible_actor_ids.\n"
+    "first 写动作发生前可见的起势，segments[].motion 写起势到结果的变化，"
+    "last 写动作完成后可见的姿态、表情、手部和物件位置。不要在首帧提前做完动作，"
+    "不要用台词摘要或心理意图代替尾帧。换时间线从新首帧开始表演，不在镜内重演切换。"
+    "motion 只写动作，时间标记由 end_ms 自动生成。若人物开口，须对齐该人物的 speech 窗口。"
+    "仅对历史已确认死亡者，在现时非边界镜头首帧表达镜外被动移置遗体时，move 另标 state='corpse'，"
+    "basis 写明被动安置依据，首帧须明确该人物已死且入画，不得有自主动作或开口。"
 )
 HANDOFF_GUIDANCE = (
     "A frozen required_handoffs goal matches its unique beat_ref. Keep the goal, participants, "

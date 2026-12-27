@@ -336,7 +336,10 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         op = raw["op"]
         kind, id_field = EVENT_ID_FIELDS.get(op, (None, None)) if isinstance(op, str) else (None, None)
         if kind == "actor" and (op == "move" or frame_owned):
-            data = _object(raw, where, required=(*fields, id_field) + (() if op == "exit" else ("to",)))
+            data = _object(raw, where, required=(*fields, id_field) + (() if op == "exit" else ("to",)),
+                           optional=("state",) if frame_owned and op == "move" and frame_id == "ff" else ())
+            if "state" in data and data["state"] != "corpse":
+                raise SpatialIrError("INVALID_IR", where + ".state", "Only passive corpse transport is supported")
             entity = _ref(data[id_field], actors, f"{where}.{id_field}")
             target = None if op == "exit" else _location(data["to"], regions, where + ".to")
         elif kind == "prop":
@@ -809,12 +812,17 @@ def present_spaces_before_flashback(source: dict, start: int) -> list[str]:
             continue
         if not (timeline_omitted(sh) or sh.get("timeline") == PRESENT):
             continue
-        for fk in ("first", "last"):
-            _add(shot_framing_space_id(sh, fk))
-            frames = sh.get("frames")
-            frame = frames.get(fk) if isinstance(frames, dict) else None
+        frames = sh.get("frames")
+        if not isinstance(frames, dict):
+            _add(shot_framing_space_id(sh, "first"))
+            continue
+        samples = frames.get("samples")
+        for frame in (frames.get("first"), *(samples if isinstance(samples, list) else []), frames.get("last")):
             framing = frame.get("framing") if isinstance(frame, dict) else None
-            add_views = framing.get("additional_views") if isinstance(framing, dict) else None
+            if not isinstance(framing, dict):
+                continue
+            _add(framing.get("space_id"))
+            add_views = framing.get("additional_views")
             if isinstance(add_views, list):
                 for view in add_views:
                     if isinstance(view, dict):
@@ -908,6 +916,26 @@ def normalize_flashback_timelines(source: dict, *, skeleton_only=False) -> dict:
                 result, start, before_spaces, space, skeleton_only=skeleton_only) is False:
             shot["timeline"] = lane
     return result
+
+
+def frozen_frame_issues(source):
+    """Switching lanes restores a frozen snapshot, including a return from a flashback."""
+    shots = source.get("shots")
+    issues = []
+    previous = PRESENT
+    for i, shot in enumerate(shots if isinstance(shots, list) else []):
+        if not isinstance(shot, dict):
+            continue
+        lane = shot.get("timeline") or PRESENT
+        if not i or lane != previous:
+            frames = shot.get("frames")
+            first = frames.get("first") if isinstance(frames, dict) else None
+            if isinstance(first, dict) and first.get("events"):
+                issues.append({"code": "INVALID_IR", "path": f"shots[{i}].frames.first.events",
+                               "message": "The first frame of a timeline boundary uses its own frozen state. "
+                                          "首帧恢复冻结状态，依据真实动作把变更放到 samples 或 last。"})
+        previous = lane
+    return issues
 
 
 def validate_flashback_spans(source: dict, *, skeleton_only=False) -> list[dict]:
@@ -1048,6 +1076,7 @@ def _replay(
     chapter=False,
     _framing_sink: list[dict] | None = None,
     _shot_intent_sink: tuple[int, list[dict]] | None = None,
+    _all_intent_sink: list[dict] | None = None,
 ) -> Replay:
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
@@ -1163,12 +1192,19 @@ def _replay(
             _this_shot_sink = (
                 _shot_intent_sink[1]
                 if (_shot_intent_sink is not None and _shot_intent_sink[0] == index)
-                else None
+                else _all_intent_sink
             )
             for visible in framing.visible_actor_ids:
                 if snapshot.view_of_actor(visible) != "on_screen":
                     loc = snapshot.actors.get(visible)
                     if loc is None:
+                        if _all_intent_sink is not None:
+                            _all_intent_sink.append({
+                                "code": "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+                                "path": where + ".framing.visible_actor_ids",
+                                "entity_id": visible, "frame_key": _raw_fkey,
+                            })
+                            continue
                         detail = (
                             f"Explicit visibility needs a present actor at a covered region "
                             f"(actor '{visible}' is currently absent; remove '{visible}' from "
@@ -1258,7 +1294,17 @@ def _serialize_entry_prop(prop: Prop) -> dict:
     return {"state": prop.state}
 
 
-def replay_entry_state(source, shot_idx: int, *, chapter: bool = True) -> dict | None:
+def replayed_events(source: dict) -> list[dict]:
+    """Verified ledger prefix, in playback order, independent of scale and camera errors."""
+    shots = source.get("shots")
+    if not isinstance(shots, list) or not shots:
+        return []
+    verified = []
+    replay_entry_state({**source, "shots": [*shots, {}]}, len(shots), _event_log=verified)
+    return verified
+
+
+def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_log=None) -> dict | None:
     """Return the exact compiler-replayed world state entering shots[shot_idx] on its target timeline."""
     shots = source.get("shots")
     if not isinstance(shots, list) or not (0 <= shot_idx < len(shots)):
@@ -1329,9 +1375,24 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True) -> dict |
                 if frame_owned:
                     events_path = where + ".events"
                     events = _list(frame_raw.get("events", []), events_path) if isinstance(frame_raw, dict) else []
+                    if events and fid == "ff" and (index == 0 or switch):
+                        return None
                     by_frame[fid] = [(f"{events_path}[{n}]", event, True) for n, event in enumerate(events)]
                 _apply_events(by_frame[fid], actors, props, vehicles, {}, names, spaces, regions, transitions,
                               fid, frame_ids[i - 1] if i else "prev")
+            if _event_log is not None and frame_owned:
+                # Only complete, successfully replayed shots can protect a retry.
+                for fid in frame_ids:
+                    for _, event, _ in by_frame[fid]:
+                        kind, key = EVENT_ID_FIELDS[event["op"]]
+                        entity = event[key]
+                        name = (names[entity]["name"] if kind == "actor"
+                                else labels[entity]["label"] if kind == "prop" else entity)
+                        _event_log.append({
+                            "timeline": lane, "beat_refs": deepcopy(shot["beat_refs"]),
+                            "entity": name, "op": event["op"], "to": deepcopy(event.get("to")),
+                            **({"state": event["state"]} if "state" in event else {}),
+                        })
         target_shot = root["shots"][shot_idx]
         target_lane = _ref(target_shot.get("timeline", PRESENT), states, f"shots[{shot_idx}].timeline") if isinstance(target_shot, dict) else PRESENT
         if target_lane not in states:

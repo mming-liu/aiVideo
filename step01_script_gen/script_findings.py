@@ -790,6 +790,34 @@ def _state_texts_between(frames: list[dict], script: dict,
     return out
 
 
+def _completed_hair_binding(first: dict, last: dict, subject: str) -> bool:
+    """Only a timed, affirmative action by the same subject can explain a new bun.
+
+    Keep the reverse transition separate from the loose-hair markers used by
+    the first-frame leak check. A mention, an intention or a later action
+    cannot explain an earlier result.
+    """
+    if first["shot_pos"] != last["shot_pos"] or not subject:
+        return False
+    left, right = first["t_sec"], last["t_sec"]
+    if left is None or right is None:
+        return False
+    from shared.motion_segments import build_motion_segments, format_motion_segments
+
+    shot = first["shot"]
+    try:
+        segments = build_motion_segments(shot)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if not segments or format_motion_segments(segments) != shot.get("motion_desc"):
+        return False
+    actions = {subject + verb + hair + end
+               for verb in ("把", "将") for hair in ("头发", "长发", "秀发", "青丝")
+               for end in ("挽成发髻", "盘成发髻", "束成发髻")}
+    return any(left <= seg["start"] < seg["end"] <= right and seg["text"].removesuffix("。") in actions
+               for seg in segments)
+
+
 def _state_findings(script: dict) -> list[dict]:
     frames = _frames(script)
     names = _character_names(script)
@@ -860,7 +888,9 @@ def _state_findings(script: dict) -> list[dict]:
                 if prior is not None and prior["state"] != event["state"]:
                     prior_frame = previous_frame.get(key, frame)
                     between = _state_texts_between(frames, script, prior_frame, frame)
-                    if not any(_transition_in(text, pair) for text in between) \
+                    bound = (pair["name"] == "hair" and event["state"] == "up"
+                             and _completed_hair_binding(prior_frame, frame, event["subject"]))
+                    if not bound and not any(_transition_in(text, pair) for text in between) \
                             and _scenes_continuous(script, prior_frame["shot_pos"],
                                                    frame["shot_pos"]):
                         findings.append({

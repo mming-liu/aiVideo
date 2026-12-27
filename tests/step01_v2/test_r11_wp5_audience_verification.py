@@ -114,3 +114,52 @@ def test_director_audit_receives_silent_shot_ids_only_in_scope():
     cue = f"涉及镜号 {shot['index']}。"
     assert cue in build_audit_prompt("原文", plan, script)
     assert cue not in build_audit_prompt("原文", plan, script, audit_shot_indices={1})
+
+
+def test_director_audit_pairs_questions_answers_and_visual_claims_with_actual_sound():
+    from shared.plan_cache import plan_digest
+    from step01_script_gen.audit import build_audit_prompt, director_fact_delivery
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    plan["required_facts"] = [
+        "技术员答复封条还在｜承载：B1/台词1",
+        "访客借口停电要求撤离｜承载：B2/画面",
+        "技术员答复封条还在｜承载：B3/台词2",
+    ]
+    ir["plan_sha256"] = plan_digest(plan)
+    script = compile_chapter(ir, plan)
+    rows = director_fact_delivery(plan, script)
+    assert rows[0]["shots"][0]["heard"] == [["D1", "值班员甲", "封条还在吗？"]]
+    assert rows[1]["shots"] == [{"shot": 2, "heard": []}]
+    assert rows[2]["shots"][0]["heard"] == [["D2", "技术员丙", "在。"]]
+    assert director_fact_delivery(plan, script, {2}) == [rows[1]]
+    prompt = build_audit_prompt("原文", plan, script)
+    assert "事实播出对照" in prompt and "问句不能替代" in prompt and "FACT_MISSING" in prompt
+
+
+def test_actual_split_dialogue_keeps_speaker_and_exact_fragments_across_shots():
+    from copy import deepcopy
+
+    from shared.plan_cache import plan_digest
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    first = plan["dialogue_lines"][0]
+    text = first + "有破损吗？"
+    plan["dialogue_lines"][0] = plan["voice_units"][0]["echo_text"] = text
+    plan["required_facts"] = ["值班员询问封条的情况｜承载：B1/台词1"]
+    ir["plan_sha256"] = plan_digest(plan)
+    part = ir["shots"][0]["speech"][0]
+    ir["shots"][1]["beat_refs"].append(1)
+    ir["shots"][1]["speech"] = [{**part, "text_span": [len(first), len(text)]}]
+    script = compile_chapter(ir, plan)
+    assert not verify_audience_information(script, plan, text)
+    for field, value in [("narration_segment", "他人：“有破损吗？”"),
+                         ("narration_segment", "值班员甲：“有吗？”"),
+                         ("narration_segment", ""), ("speech", {"windows": []})]:
+        bad = deepcopy(script)
+        bad["shots"][1][field] = value
+        assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))

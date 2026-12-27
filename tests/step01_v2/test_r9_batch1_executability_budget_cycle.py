@@ -333,11 +333,12 @@ def test_r9_b1_3_five_entity_cycle_stops_immediately_across_compile_resume(tmp_p
             max_total_calls=13,
         )
 
-    assert getattr(stop_exc.value, "code", "") == "VISIBLE_ACTOR_WITHOUT_COVERAGE"
-    # With CompileRepairSession shared across compile_resume rounds:
-    # A->B->C->D (round 0, 4 calls) -> resume -> E->A (call 5) -> immediately detected as duplicate_issue!
-    assert len(seen_req_digests) == len(set(seen_req_digests)), "Duplicate compile repair request sent across resume!"
-    assert len(seen_req_digests) == len(cycle_ids)
+    # A -> B creates a new visibility error. Roll it back before it can
+    # enter the resume cycle, retaining the original issue as the cause.
+    assert stop_exc.value.code == "LOCAL_REPAIR_REJECTED"
+    assert stop_exc.value.__cause__.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE"
+    assert not getattr(stop_exc.value, "resumable_candidate", None)
+    assert len(seen_req_digests) == 1
 
 
 def test_r9_b1_2_cache_hit_and_early_exit_charge_zero_budget(tmp_path: Path):

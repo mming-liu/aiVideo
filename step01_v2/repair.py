@@ -567,6 +567,7 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     # restrict repair to framing/visual_note and NEVER grant events or samples insert permission.
                     _is_leak_only = str(issue.get("code") or "").strip().lower() == "offscreen_character_name_leak"
                     _forbid_leak_events = False
+                    _mention_only = False
                     if _is_leak_only and entity is not None and entity[0] == "actor":
                         _aid = entity[1]
                         from .compiler import replay_entry_state
@@ -585,8 +586,12 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                             for _ev in (_fr.get("events") or [])
                         )
                         _forbid_leak_events = _is_absent_entry or _exited_in_shot
-                    if _forbid_leak_events:
-                        fields = ("framing", "visual_note")
+                        _mention_only = any(
+                            _aid in ((_get(_shot_frames, f).get("intent") or {}).get("mentioned_only_actors") or [])
+                            for f in affected
+                        )
+                    if _forbid_leak_events or _mention_only:
+                        fields = ("visual_note",) if _mention_only else ("framing", "visual_note")
                         touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
                     else:
                         fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)

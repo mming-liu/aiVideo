@@ -20,6 +20,17 @@ def test_r10_10_o1_frame_guidance_clarifies_full_coverage_and_visible_actor_ids(
     assert "does not exclude" in guidance.lower() or "cannot hide" in guidance.lower()
     assert "partial" in guidance
     assert "exit" in guidance
+    from step01_v2.author_skeleton import AUTHOR_DETAIL_PROMPT, AUTHOR_SKELETON_PROMPT
+    from step01_v2.authoring import AUTHOR_PROMPT
+
+    for prompt in (AUTHOR_PROMPT, AUTHOR_SKELETON_PROMPT):
+        assert frame_protocol.PROP_IDENTITY_GUIDANCE in prompt
+        assert "沿用一个 prop_id" in prompt
+    for prompt in (AUTHOR_PROMPT, AUTHOR_DETAIL_PROMPT):
+        assert guidance in prompt
+        assert "不要在首帧提前做完动作" in prompt
+        assert "时间标记由 end_ms 自动生成" in prompt
+        assert "state='corpse'" in prompt
 
 
 def test_r10_10_o3_paired_prop_timing_grants_last_events_set_prop_only():

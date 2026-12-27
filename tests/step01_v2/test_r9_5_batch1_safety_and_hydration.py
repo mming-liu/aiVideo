@@ -321,3 +321,29 @@ def test_r9_5_b_offscreen_leak_without_intent_never_grants_events_for_absent_or_
     assert ("shots", 1, "frames", "samples") not in insert_e
     assert ("shots", 1, "frames", "last", "visual_note") in allowed_e
     assert ev_e.packet(repair_mod._path) == []
+
+
+def test_mentioned_actor_leak_only_authorizes_removing_visual_name():
+    from step01_v2 import production, repair as repair_mod
+
+    ir, plan = fresh_director2()
+    ir = deepcopy(ir)
+    ir["actors"].append({"id": "visitor", "name": "访客"})
+    ir["initial"]["actors"]["visitor"] = {"state": "absent"}
+    frame = ir["shots"][1]["frames"]["last"]
+    frame.setdefault("intent", {})["mentioned_only_actors"] = ["visitor"]
+    frame["visual_note"] += "，谈起访客。"
+    repair = repair_mod.DirectorRepair(ir, plan, request_compile_patch=None, request_audit_patch=None, audit_limit=2)
+    compiled = repair.compile_initial()
+    source = repair.source_for(compiled)
+    findings = production.check_compiled_preaudit_readiness(compiled, source, plan=plan)
+    issue = next(item for item in findings if item.get("entity_id") == "访客" and item.get("frame_id") == "lf")
+    assert issue["mention_only"] and issue["severity"] == "hard"
+    rev, _ = repair_mod._projection_revision(compiled)
+    issue.update(source_revision=rev, repair_targets=[{"shot_id": 2, "field_path": "frame_layouts.lf"}])
+    allowed, inserts, _, events, _ = repair_mod._allowed(
+        source, compiled, [issue], lambda: (compiled, None), require_source_revision=True,
+    )
+    assert ("shots", 1, "frames", "last", "visual_note") in allowed
+    assert ("shots", 1, "frames", "last", "framing") not in allowed
+    assert not inserts and not events.packet(repair_mod._path)

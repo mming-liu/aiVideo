@@ -96,3 +96,84 @@ def test_r9_2_2_ledger_error_stops_framing_collection_before_downstream_shots():
     # Collection stopped at shot 0 first's non-framing error -> shot 0 last MUST NOT be collected.
     assert targets == []
     assert actor_id
+
+
+def test_transaction_rejects_new_intent_error_without_resuming_it():
+    ir, plan, aid = _make_multi_framing_mismatch_ir()
+    baseline = deepcopy(ir)
+    for actors in (["unregistered"], [aid, aid]):
+        def bad(packet):
+            return {"edits": [{"shot_index": t["shot_index"], "frame_key": t["frame_key"],
+                               "intent": {"visible_actors": actors}} for t in packet["targets"]]}
+
+        progress = {}
+        with pytest.raises(SpatialIrError) as caught:
+            auth_mod.compile_with_local_repair(ir, plan, bad, limit=1, progress_out=progress)
+        assert caught.value.code == "LOCAL_REPAIR_REJECTED"
+        assert not progress.get("resumable") and not progress.get("last_progressed_ir")
+        assert not progress.get("patch_history")
+        assert ir == baseline
+
+
+def test_actor_path_repair_replays_entry_and_move_together():
+    ir, plan = fresh_director2()
+    aid = ir["actors"][1]["id"]
+    ir["initial"]["actors"][aid] = {"state": "absent"}
+    for shot in ir["shots"][1:]:
+        shot["frames"]["first"]["framing"]["visible_actor_ids"] = [aid]
+    original = deepcopy(ir)
+    edits = [{"shot_index": idx, "frame_key": "first", "event": {
+        "op": op, "actor_id": aid, "basis": "访客随值班员进入对应房间",
+        "to": {"space_id": sp, "region_id": region},
+    }} for idx, op, sp, region in ((1, "enter", "station", "table"), (2, "move", "hall", "bench"))]
+    calls = []
+
+    def repair(packet):
+        assert packet["repair_kind"] == "actor_path_repair" and packet["actor_id"] == aid
+        assert packet["entry"] == {"state": "absent"}
+        calls.append(packet)
+        return {"edits": edits}
+
+    script, fixed = auth_mod.compile_with_local_repair(ir, plan, repair, limit=1)
+    assert script and len(calls) == 1 and ir == original
+    for idx in (1, 2):
+        assert fixed["shots"][idx]["frames"]["first"]["events"][-1] == edits[idx - 1]["event"]
+    for bad in (edits[:1], edits * 2, [{**edits[0], "shot_index": 0}],
+                [{**edits[0], "event": {**edits[0]["event"], "actor_id": "other"}}],
+                [edits[0], {**edits[1], "event": {**edits[1]["event"], "op": "enter"}}]):
+        with pytest.raises(SpatialIrError) as err:
+            auth_mod.compile_with_local_repair(ir, plan, lambda packet: {"edits": bad}, limit=1)
+        assert err.value.code == "LOCAL_REPAIR_REJECTED"
+        assert ir == original
+
+
+def test_grouped_on_screen_view_repair_does_not_move_speaker():
+    ir, plan = fresh_director2()
+    plan["voice_units"][1]["speaker"] = plan["voice_units"][0]["speaker"]
+    ir["plan_sha256"] = auth_mod.plan_digest(plan)
+    ir["shots"][2]["speech"][0]["speaker_visibility"] = "on_screen"
+    for idx in (0, 2):
+        for key, frame in auth_mod._ordered_frame_entries(ir["shots"][idx]):
+            frame["framing"] = {"space_id": "station", "coverage": "full"}
+    before = deepcopy(ir)
+
+    def patch(packet):
+        assert packet["repair_kind"] == "actor_path_repair"
+        return {"edits": [{"shot_index": row["shot_index"], "frame_key": key, "show_actor": True}
+                          for row in packet["shots"] for key in row["view_options"]]}
+
+    script, fixed = auth_mod.compile_with_local_repair(ir, plan, patch, limit=1)
+    assert script and before == ir
+    for idx, shot in enumerate(fixed["shots"]):
+        original = dict(auth_mod._ordered_frame_entries(ir["shots"][idx]))
+        for key, frame in auth_mod._ordered_frame_entries(shot):
+            assert frame["events"] == original[key]["events"]
+            if frame != original[key]:
+                assert idx in (0, 2) and key in ("samples[0]", "samples[1]")
+                assert frame["framing"]["visible_actor_ids"] == [ir["actors"][0]["id"]]
+    for extra in ({"shot_index": 0, "frame_key": "last", "show_actor": True},
+                  {"shot_index": 0, "frame_key": "samples[1]", "show_actor": 1}):
+        with pytest.raises(SpatialIrError, match="out-of-scope"):
+            auth_mod.compile_with_local_repair(
+                ir, plan, lambda packet: {"edits": patch(packet)["edits"] + [extra]}, limit=1)
+        assert before == ir

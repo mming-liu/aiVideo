@@ -34,11 +34,14 @@ from .authoring import (
     scale_repair_packet,
     validated_scale_edit,
 )
+from .chapter import voice_assignment_issues
 from .compiler import (
+    _space_data, frozen_frame_issues, replayed_events,
     DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked_any, normalize_flashback_timelines,
     present_spaces_before_flashback, shot_framing_space_id, timeline_omitted, validate_flashback_spans,
 )
 from .handoff import (
+    native_opening_contract, native_opening_issues,
     build_bound_handoff,
     build_v1_bound_handoff,
     verify_next_initial,
@@ -311,7 +314,7 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
     budget = plan_voice_floor_budget(plan_bundle)
     ceiling_ms = int(budget["chapter_ceiling_ms"])
     if ceiling_ms > 0:
-        if budget["voice_floor_ms"] > ceiling_ms:
+        if budget["speech_need_ms"] > ceiling_ms:
             problems.append({
                 "code": "plan_voice_floor_exceeds_ceiling",
                 "responsibility": "planning_layer",
@@ -319,43 +322,19 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
                 "path": "plan.voice_index",
                 "voice_floor_ms": int(budget["voice_floor_ms"]),
                 "chapter_ceiling_ms": ceiling_ms,
-                "deficit_ms": int(budget["voice_floor_ms"]) - ceiling_ms,
+                "speech_need_ms": int(budget["speech_need_ms"]),
+                "deficit_ms": int(budget["speech_need_ms"]) - ceiling_ms,
                 "voice_count": int(budget["voice_count"]),
                 "voice_window_count": int(budget["voice_window_count"]),
                 "detail": (
-                    f"Plan voice floor {budget['voice_floor_ms']}ms exceeds chapter ceiling "
-                    f"{ceiling_ms}ms (deficit_ms={budget['voice_floor_ms'] - ceiling_ms}; "
+                    f"Plan voice floor {budget['speech_need_ms']}ms exceeds chapter ceiling "
+                    f"{ceiling_ms}ms (deficit_ms={budget['speech_need_ms'] - ceiling_ms}; "
                     f"voices={budget['voice_count']}, windows={budget['voice_window_count']})"
                 ),
             })
-        elif budget["silent_beat_count"] > 0 and (
-            budget["merge_half_infeasible"]
-            or (budget["ratio_over_90"] and budget["silent_beat_count"] >= 2)
-        ):
-            problems.append({
-                "code": "plan_silent_beat_budget_infeasible",
-                "responsibility": "planning_layer",
-                "entity_id": "",
-                "path": "plan.shot_beats",
-                **{
-                    key: budget[key]
-                    for key in (
-                        "voice_floor_ms", "chapter_ceiling_ms", "remaining_budget_ms",
-                        "voice_count", "voice_window_count", "beat_count", "voiced_beat_count",
-                        "silent_beat_count", "min_non_final_ms", "max_silent_shots",
-                        "merge_half_silent_floor_ms", "voice_floor_ratio_bp",
-                        "ratio_over_90", "merge_half_infeasible",
-                    )
-                },
-                "detail": (
-                    f"Plan voice floor {budget['voice_floor_ms']}ms leaves "
-                    f"{budget['remaining_budget_ms']}ms for {budget['silent_beat_count']} silent "
-                    f"beat(s); min_shot_floor={budget['min_non_final_ms']}ms, "
-                    f"merge_half_floor={budget['merge_half_silent_floor_ms']}ms, "
-                    f"max_silent_shots={budget['max_silent_shots']}, "
-                    f"voice_floor_ratio_bp={budget['voice_floor_ratio_bp']}"
-                ),
-            })
+        # Silent beats may share a shot with speech. Neither a ratio nor a
+        # guessed two-beats-per-shot packing establishes a mandatory duration.
+        # Keep both estimates in the request. Actual shot floors remain binding.
     return problems
 
 
@@ -442,6 +421,7 @@ def plan_voice_floor_budget(plan_bundle: dict) -> dict:
         ((silent_beat_count + 1) // 2) * min_non_final_ms if silent_beat_count > 0 else 0
     )
     return {
+        "speech_need_ms": speech_need_ms,
         "voice_floor_ms": voice_floor_ms,
         "chapter_ceiling_ms": ceiling_ms,
         "remaining_budget_ms": remaining_budget_ms,
@@ -1028,6 +1008,34 @@ def verify_director_projection_integrity(
     return issues
 
 
+def _broadcast_dialogue_slices(execution, shots, indices, ref):
+    """Validate actual per-shot projections against resolved, contiguous speech windows."""
+    if execution.get("status") != speech.STATUS_RESOLVED:
+        return ""
+    windows = execution.get("shots", {})
+    pieces = []
+    consumed = []
+    cursor = 0
+    for pos, shot in enumerate(shots, 1):
+        sid = shot.get("index", pos)
+        rows = windows.get(sid, {}).get("windows", [])
+        own = [w for w in rows if w.get("voice_ref") == ref]
+        if not own:
+            continue
+        projected, _ = speech.render_director_speech_text(
+            [(w["text"], execution["voices"][w["voice_ref"]]["kind"], w.get("speaker", "")) for w in rows])
+        if shot.get("narration_segment") != projected:
+            return ""
+        consumed.append(str(sid))
+        for w in own:
+            start, end = w["text_span"]
+            if start != cursor:
+                return ""
+            pieces.append(w["text"])
+            cursor = end
+    return "".join(pieces) if consumed == list(map(str, indices)) else ""
+
+
 def verify_audience_information(
     compiled_script: dict,
     plan: dict,
@@ -1069,12 +1077,21 @@ def verify_audience_information(
                              "shot_id": sid, "field_path": declaration["field"],
                              "detail": "画面描述含发言意图但无对白轨，核对观众能否获知具体内容。"})
     narration = broadcast_narration_entries(plan, novel_text, script=compiled_script)
+    # Each projected dialogue slice gets its own speaker prefix and quotation
+    # marks. Join only verified playback slices, never replace the broadcast
+    # text with a frozen line merely because a voice_ref appears.
+    declared = speech.plan_declares_contract(plan)
+    execution = speech.resolve_speech_execution(compiled_script, plan=plan) if declared else {}
     for ref, indices in shots_by_id.items():
         if ref.startswith("D"):
             actual = "".join(dialogue.get(str(i), "") for i in indices)
             expected = by_id[ref]
-            if not speech.plan_declares_contract(plan):
+            if not declared:
                 _, expected = _split_speaker_prefix(expected)
+            elif len(indices) > 1:
+                actual = _broadcast_dialogue_slices(execution, shots, indices, ref)
+                by_id[ref] = expected if actual == expected else ""
+                continue
             by_id[ref] = expected if actual and expected in actual else ""
         elif ref.startswith("N") and ref[1:].isdigit():
             n = int(ref[1:]) - 1
@@ -1360,13 +1377,21 @@ def check_compiled_preaudit_readiness(
             ),
         })
 
-    # 2. Offscreen character name leak in ff_desc / lf_desc (P1-3).
+    # A mention is not physical presence. Never allow an offscreen name to
+    # reach the image prompt merely because intent declares it mentioned.
+    ir_data = compiled_ir if isinstance(compiled_ir, dict) else {}
+    ir_rows = ir_data.get("shots") or []
+    ids_by_name = {a.get("name"): a.get("id") for a in ir_data.get("actors") or []
+                   if isinstance(a, dict) and isinstance(a.get("name"), str)}
     for idx, sh in enumerate(shots, 1):
         if not isinstance(sh, dict):
             continue
         sid = int(sh.get("index") or idx)
         layouts = sh.get("frame_layouts") if isinstance(sh.get("frame_layouts"), dict) else {}
+        raw = ir_rows[idx - 1] if idx <= len(ir_rows) else {}
         for fkey, desc_key in (("ff", "ff_desc"), ("lf", "lf_desc")):
+            frame = ((raw.get("frames") or {}).get("first" if fkey == "ff" else "last") or {})
+            mentioned = (frame.get("intent") or {}).get("mentioned_only_actors") or []
             desc = str(sh.get(desc_key) or "")
             rows = layouts.get(fkey)
             if not desc or not isinstance(rows, list):
@@ -1385,7 +1410,11 @@ def check_compiled_preaudit_readiness(
                         "frame_id": fkey,
                         "field_path": desc_key,
                         "entity_id": name,
-                        "detail": f"Offscreen/absent actor '{name}' leaked into shot {sid} {desc_key}",
+                        "mention_only": ids_by_name.get(name) in mentioned,
+                        "detail": (f"Only mentioned: keep {name} in voice/intent, remove from {desc_key}; "
+                                   "do not invent a physical appearance"
+                                   if ids_by_name.get(name) in mentioned else
+                                   f"Offscreen/absent actor '{name}' leaked into shot {sid} {desc_key}"),
                     })
 
     # 3. Missing frame intent & unsupported result_states (P1-3).
@@ -1432,14 +1461,14 @@ def check_compiled_preaudit_readiness(
                 "detail": str(fb_err.get("message") or ""),
             })
         # R11 WP4: Wire WP2 cross-chapter lifecycle consistency check into real pre-audit gate.
-        if isinstance(chapter_context, dict):
-            from .handoff import validate_context_lifecycle_consistency
+        from .handoff import validate_context_lifecycle_consistency
 
-            for lc_err in validate_context_lifecycle_consistency(compiled_ir, chapter_context):
-                findings.append({
-                    **lc_err,
-                    "severity": "hard",
-                })
+        voice_plan = plan if plan is not None else compiled_script.get("chapter_outline")
+        voice_rows = authoring_voice_index(voice_plan) if speech.plan_declares_contract(voice_plan) else []
+        for lc_err in validate_context_lifecycle_consistency(
+            compiled_ir, chapter_context, compiled_script=compiled_script, voice_index=voice_rows,
+        ):
+            findings.append({**lc_err, "severity": "hard"})
         # R11 WP4: Wire director projection integrity check into pre-audit gate.
         for drift in verify_director_projection_integrity(compiled_script, compiled_ir, plan=plan):
             findings.append({
@@ -1495,12 +1524,19 @@ def build_author_user_prompt(
         "voice_index": plan_bundle["voice_index"],
         "required_spoken_speakers": spoken_speakers,
         "chapter_duration_budget_sec": chapter_max_sec,
+        "voice_budget_estimate": plan_voice_floor_budget(plan_bundle),
         "single_shot_max_sec": single_shot_max_sec,
     }
     if prior_handoff is not None:
         payload["prior_handoff"] = prior_handoff
     if chapter_context is not None:
         payload["chapter_context"] = chapter_context
+        if chapter_context.get("native_opening"):
+            payload["opening_rule"] = (
+                "native_opening 是前章已验证的开场登记与初态，原样继承所有人物（包括 absent）、道具、载具位置，"
+                "保留所引用空间和载具资产，可增添新实体。继承不等于出镜。若本章转场或跳时，先保留冻结首帧，"
+                "在有原文依据的过渡镜或后续帧用事件交代移动和离场，载具整体移动用 move_vehicle。"
+            )
     return (
         "# 冻结输入契约（只读，必须严格绑定）\n"
         f"- 受保护必注册有声说话人（须在 `actors[].name` 逐字原样登记，不按后缀合并）："
@@ -1624,6 +1660,18 @@ class OpenCodeTextAdapter:
                 "原样保留其余所有字段与键。返回格式："
                 "{\"scene_object_index\": <整数>, \"scene_object\": <完整对象>}，"
                 "无法修复则返回 {\"abstain\": true}。"
+            )
+        elif packet.get("repair_kind") == "actor_path_repair":
+            sys_prompt = (
+                "仅修指定 actor_id 在本时间线的入画冲突。按 entry、原文节拍、动作、已有事件依序回放。"
+                "如角色位置正确且确实同框，首选仅补取景：返回 JSON 对象 edits 数组，每项仅含 shot_index、"
+                "frame_key、show_actor（固定为 true），仅限每镜 view_options 列出的帧，程序按在场位置加取景，"
+                "禁止混用事件。若确有位置变化则改用以下事件模式："
+                "一次解决列出的全部冲突。只在 editable 帧补有依据的 enter（缺席入场）、move（在场换位）"
+                "或 exit（离场），落在动作发生时；同人已入场不得重复 enter，禁止为入画虚构移动。"
+                "仅返回 JSON 对象 edits 数组，每项仅 shot_index、frame_key、event 三键。"
+                "event 只含 op、actor_id、basis（动作证据）、to（含 space_id、region_id，exit 不填 to）。"
+                "不能证实时仅返回 abstain 为 true。"
             )
         elif packet.get("repair_kind") == "framing_intent_batch_repair":
             sys_prompt = (
@@ -2325,6 +2373,8 @@ def _checked_flashback_extension(ir: dict, fid: str, b_end: int, end_idx: int) -
     for fb in candidate["flashbacks"]:
         if isinstance(fb, dict) and fb.get("id") == fid and "span" in fb:
             fb["span"]["end_shot_index"] = end_idx
+    if frozen_frame_issues(candidate):
+        return None
     try:
         _preflight_flashback_structure(candidate)
     except SpatialIrError:
@@ -2371,6 +2421,27 @@ def _preflight_flashback_structure(ir: dict) -> None:
                     "请从切入前空间或其已锚定的载具恢复，边界镜 frames.first.events 必须为 []，移动写入 samples 或 last.events）"
                 )
             raise SpatialIrError(code, "flashbacks", msg)
+
+
+def _missing_retry_events(protected, current):
+    """Preserve validated state transitions per entity without locking shot numbers."""
+    streams = {}
+    for row in current:
+        key = (row["timeline"], row["entity"])
+        streams.setdefault(key, []).append(row)
+    missing = []
+    for row in protected:
+        stream = streams.get((row["timeline"], row["entity"]), [])
+        for idx, candidate in enumerate(stream):
+            if (row["op"] == candidate["op"] and row["to"] == candidate["to"]
+                    and row.get("state") == candidate.get("state")
+                    and isinstance(candidate["beat_refs"], list) and isinstance(row["beat_refs"], list)
+                    and any(b in candidate["beat_refs"] for b in row["beat_refs"])):
+                del stream[:idx + 1]
+                break
+        else:
+            missing.append(row)
+    return missing
 
 
 def _normalize_authored_ir_defaults(ir: dict) -> dict:
@@ -2878,6 +2949,12 @@ def _run_v2_chapter_pipeline_inner(
         entry["response"] = deepcopy(response)
         return response
 
+    opening = None
+    author_context = resolved_context
+    if prior_ctx and prior_ctx["mode"] == "v2":
+        opening = native_opening_contract(prior_ctx["handoff"], prior_ctx["prior_source"])
+        author_context = {**(resolved_context or {}), "native_opening": opening}
+
     max_authors = max(0, int(author_retries)) + 1
     compile_session = CompileRepairSession()
     locked_skeleton: dict | None = None
@@ -2897,13 +2974,17 @@ def _run_v2_chapter_pipeline_inner(
                 "retry_feedback": skel_feedback,
                 "previous_skeleton": deepcopy(prev_skel) if prev_skel is not None else None,
             }
-            if _skel_accepts_context and resolved_context is not None:
-                skel_kwargs["chapter_context"] = deepcopy(resolved_context)
+            if _skel_accepts_context and author_context is not None:
+                skel_kwargs["chapter_context"] = deepcopy(author_context)
             skel = skeleton_cb(**skel_kwargs)
             evidence["attempts"].append({"skeleton": deepcopy(skel), "feedback": skel_feedback})
             skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec)
             # Spend at most one local edit per skeleton, from the shared compile allowance.
+            opening_errors = native_opening_issues(skel, opening)
+            skel_errors.extend(opening_errors)
             scale = next((issue for issue in skel_errors if issue["code"] == "INVALID_FUNCTIONAL_SCALE"), None)
+            if opening_errors:
+                scale = None
             match = re.fullmatch(r"scene_objects\[(\d+)\]", scale["path"]) if scale else None
             if (match and compile_patch_cb and compile_session.compile_patch_calls < compile_limit
                     and budget.has_remaining(2)):
@@ -2947,6 +3028,7 @@ def _run_v2_chapter_pipeline_inner(
             raise skel_exc
 
     prev_details: dict | None = None
+    protected_events = []
     for _attempt in range(max_authors):
         budget.consume("author")
         if use_two_stage and locked_skeleton is not None:
@@ -2959,8 +3041,8 @@ def _run_v2_chapter_pipeline_inner(
                 "retry_feedback": feedback,
                 "previous_details": deepcopy(prev_details) if prev_details is not None else None,
             }
-            if _det_accepts_context and resolved_context is not None:
-                det_kwargs["chapter_context"] = deepcopy(resolved_context)
+            if _det_accepts_context and author_context is not None:
+                det_kwargs["chapter_context"] = deepcopy(author_context)
             det_out = details_cb(**det_kwargs)
             evidence["attempts"].append({"skeleton": deepcopy(locked_skeleton), "details": deepcopy(det_out),
                                          "feedback": feedback})
@@ -2988,8 +3070,8 @@ def _run_v2_chapter_pipeline_inner(
                 "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
                 "retry_feedback": feedback,
             }
-            if _accepts_chapter_context and resolved_context is not None:
-                author_kwargs["chapter_context"] = deepcopy(resolved_context)
+            if _accepts_chapter_context and author_context is not None:
+                author_kwargs["chapter_context"] = deepcopy(author_context)
             if _accepts_previous_ir and prev_ir is not None:
                 author_kwargs["previous_ir"] = deepcopy(prev_ir)
             ir = deepcopy(author_cb(**author_kwargs))
@@ -3019,6 +3101,34 @@ def _run_v2_chapter_pipeline_inner(
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
         evidence["attempts"][-1]["normalized_ir"] = deepcopy(ir)
+        integrity = voice_assignment_issues(ir, {v["id"]: v for v in plan_bundle["voice_index"]})
+        integrity.extend(native_opening_issues(ir, opening))
+        # Invalid vehicle bindings cannot be fixed by extending a flashback.
+        if "spaces" in ir:
+            try:
+                _space_data(ir)
+            except SpatialIrError as exc:
+                integrity.append({"code": exc.code, "path": exc.path, "message": str(exc)})
+        frozen_errors = frozen_frame_issues(ir)
+        if frozen_errors or integrity:
+            # An omitted continuation can cease to be a switch. Only defer it
+            # if the very same bounded extension would leave all switches legal.
+            for issue in validate_flashback_spans(ir):
+                if issue["code"] != "FLASHBACK_PREMATURE_RETURN":
+                    continue
+                if not integrity and locked_skeleton is None and build_flashback_boundary_repair_packet(ir, issue):
+                    frozen_errors = []
+                else:
+                    integrity.append({**issue, "path": "flashbacks"})
+            integrity.extend(frozen_errors)
+        if protected_events:
+            dropped = _missing_retry_events(protected_events, replayed_events(ir))
+            if dropped:
+                integrity.append({"code": "RETRY_STATE_REGRESSION", "path": "shots",
+                                  "message": "重写遗失已验证的状态变化，请按节拍与时间线保留 " +
+                                             json.dumps(dropped, ensure_ascii=False)})
+        if integrity:
+            evidence["attempts"][-1]["integrity"] = deepcopy(integrity)
         trial_records: list[dict] = []
         if trim_diag.get("status") == "duration_infeasible":
             trial_records.append({"kind": "duration_trim_infeasible", **deepcopy(trim_diag)})
@@ -3035,6 +3145,9 @@ def _run_v2_chapter_pipeline_inner(
                 if trim_error is not None:
                     # Fail fast before any compile repair can spend calls on an overlong draft.
                     raise trim_error
+                if integrity:
+                    first = integrity[0]
+                    raise SpatialIrError(first["code"], first["path"], first["message"])
                 try:
                     _preflight_flashback_structure(current_ir)
                 except SpatialIrError as pre_exc:
@@ -3235,6 +3348,19 @@ def _run_v2_chapter_pipeline_inner(
                     prev_ir = None
                     prev_error_sig = None
                 feedback = f"{err_code} @ {err_path}: {feedback_exc}"
+                if integrity:
+                    feedback += "\n全章一次修全，保留其余已验证的事件和时间顺序。\n" + "\n".join(
+                        f"{v['code']} @ {v['path']}: {v['message']}" for v in integrity
+                    )
+                if _attempt + 1 < max_authors:
+                    # Even when retry policy clears the full draft, keep its verified
+                    # transitions. A rejected rewrite must not erase the prior baseline.
+                    verified = replayed_events(best_ir)
+                    if not _missing_retry_events(protected_events, verified):
+                        protected_events = verified
+                    if protected_events:
+                        feedback += "\n保留以下已回放通过的事件及结果，不能清空 events：" + json.dumps(
+                            protected_events, ensure_ascii=False, separators=(",", ":"))
                 if rejection_detail:
                     feedback += f" | LOCAL_REPAIR_REJECTED: {rejection_detail}"
                 print(

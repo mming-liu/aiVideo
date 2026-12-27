@@ -456,3 +456,29 @@ def test_shadow_report_exposes_findings_without_gate_effect():
     # 原始 issue 未被改写
     assert issue["severity"] == "visual_risk"
     assert report["records"][0]["issue"]["severity"] == "visual_risk"
+
+
+def test_bun_requires_same_actor_and_completed_motion_before_the_result():
+    def issues(action, end=6.0, character="乙", prefix=""):
+        shot = _shot(2, ff_desc=character + "长发披散", lf_desc=character + "发髻已成",
+                     motion_desc="0-6秒：" + prefix + action,
+                     motion_segments=[{"start": 0.0, "end": end, "text": action}])
+        return _codes(scan_script(_script(shot, characters=[{"identifier": character}])))
+
+    assert "STATE_CHAIN_CONFLICT" not in issues("乙把长发挽成发髻")
+    assert "STATE_CHAIN_CONFLICT" not in issues("客人将头发盘成发髻。", character="客人")
+    for action in ("甲把长发挽成发髻", "乙想把长发挽成发髻", "乙没有把长发挽成发髻", "乙把长发挽成发髻前"):
+        assert "STATE_CHAIN_CONFLICT" in issues(action)
+    assert "STATE_CHAIN_CONFLICT" in issues("乙把长发挽成发髻", end=8.0)
+    assert "STATE_CHAIN_CONFLICT" in issues("乙把长发挽成发髻", prefix="如果")
+
+
+def test_state_finding_cannot_confirm_an_unrelated_result_on_same_actor():
+    shot = _shot(1, ff_desc="乙长发披散", lf_desc="乙的双手按在桌上")
+    issue = _issue(code="model_audit_LF_RESULT_INCOMPLETE", shot_id="1", frame_id="lf",
+                   field_path="lf_desc", evidence="乙的双手", entity_id="乙",
+                   repair_targets=[{"shot_id": "1", "field_path": "lf_desc"}])
+    report = aj.build_shadow_report({"issues": [issue]}, _hair_script(shot))
+    assert report["deterministic_findings"]["by_code"]["STATE_CHAIN_CONFLICT"] == 1
+    assert report["records"][0]["matched_findings"] == []
+    assert report["records"][0]["verdict"] == "undecidable"

@@ -385,14 +385,17 @@ def test_plan_duration_floor_blocks_when_pure_voice_exceeds_ceiling(monkeypatch)
     from step01_v2 import production as prod_mod
 
     monkeypatch.setattr(prod_mod, "_effective_duration_limits", lambda: (170.0, 15.0))
-    # 20 voices * (8500 + 500 start allowance + 300 window margin) = 186000ms > 170000ms.
+    # Headroom alone is advisory. Speech itself over the ceiling must still block.
     bundle = _dur_voice_rows(20, estimated_ms=8500, beat_count=20)
+    assert prod_validate_floor(bundle) == []
+    bundle = _dur_voice_rows(20, estimated_ms=9300, beat_count=20)
     problems = prod_mod.validate_plan_executability(bundle)
     floor_problems = [p for p in problems if p["code"] == "plan_voice_floor_exceeds_ceiling"]
     assert len(floor_problems) == 1
     issue = floor_problems[0]
     assert issue["responsibility"] == "planning_layer"
-    assert issue["voice_floor_ms"] == 186000
+    assert issue["voice_floor_ms"] == 202000
+    assert issue["speech_need_ms"] == 186000
     assert issue["chapter_ceiling_ms"] == 170000
     assert issue["deficit_ms"] == 16000
     assert issue["voice_count"] == 20
@@ -400,18 +403,14 @@ def test_plan_duration_floor_blocks_when_pure_voice_exceeds_ceiling(monkeypatch)
     assert not any(p["code"] == "plan_silent_beat_budget_infeasible" for p in problems)
 
 
-def test_plan_duration_floor_blocks_dense_silent_beats(monkeypatch):
+def test_plan_duration_estimates_warn_without_guessing_silent_shots(monkeypatch):
     from step01_v2 import production as prod_mod
 
     monkeypatch.setattr(prod_mod, "_effective_duration_limits", lambda: (100.0, 15.0))
     # 10 * (8700 + 800) = 95000ms / 100000ms = 95% > 90%, with 2 silent beats.
     ratio_bundle = _dur_voice_rows(10, estimated_ms=8700, beat_count=12)
-    ratio_problems = [
-        p for p in prod_mod.validate_plan_executability(ratio_bundle)
-        if p["code"] == "plan_silent_beat_budget_infeasible"
-    ]
-    assert len(ratio_problems) == 1
-    ratio_issue = ratio_problems[0]
+    assert prod_validate_floor(ratio_bundle) == []
+    ratio_issue = prod_mod.plan_voice_floor_budget(ratio_bundle)
     assert ratio_issue["voice_floor_ms"] == 95000
     assert ratio_issue["chapter_ceiling_ms"] == 100000
     assert ratio_issue["remaining_budget_ms"] == 5000
@@ -421,14 +420,10 @@ def test_plan_duration_floor_blocks_dense_silent_beats(monkeypatch):
     assert ratio_issue["merge_half_infeasible"] is False
 
     # 8 * (10450 + 800) = 90000ms (exactly 90%, not over), 8 silent beats,
-    # remaining 10000ms < ceil(8/2)*3500 = 14000ms -> still blocked.
+    # remaining 10000ms < ceil(8/2)*3500 = 14000ms highlights a risk, but silent beats may share voiced shots.
     merge_bundle = _dur_voice_rows(8, estimated_ms=10450, beat_count=16)
-    merge_problems = [
-        p for p in prod_mod.validate_plan_executability(merge_bundle)
-        if p["code"] == "plan_silent_beat_budget_infeasible"
-    ]
-    assert len(merge_problems) == 1
-    merge_issue = merge_problems[0]
+    assert prod_validate_floor(merge_bundle) == []
+    merge_issue = prod_mod.plan_voice_floor_budget(merge_bundle)
     assert merge_issue["voice_floor_ms"] == 90000
     assert merge_issue["remaining_budget_ms"] == 10000
     assert merge_issue["silent_beat_count"] == 8

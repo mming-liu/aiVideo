@@ -1473,3 +1473,149 @@ def test_phase3e_negative_guards_unlinked_explicit_and_out_of_bounds():
         b_end=3,
         response={"action": "extend_flashback", "end_shot_index": 5},
     ) is None
+
+
+def test_preflight_whole_voice_order_adjacent_spans_and_mouth_conflicts():
+    from step01_v2.chapter import voice_assignment_issues
+
+    voices = {"D1": {"delivery": "spoken", "speaker_name": "甲", "text": "来了。走了。",
+                     "legal_split_spans": [[0, 3], [3, 6]]}}
+    ir = {"actors": [{"id": "a", "name": "甲"}, {"id": "b", "name": "乙"}],
+          "shots": [{"speech": [{"voice_ref": "D1", "text_span": piece, "start_ms": 0, "end_ms": 3000}]}
+                    for piece in [[0, 3], [3, 6]]]}
+    assert not voice_assignment_issues(ir, voices)
+    assert {p["code"] for p in voice_assignment_issues({**ir, "shots": ir["shots"][:1]}, voices)} == {
+        "SPEECH_TEXT_GAP", "SPEECH_SPLIT_MISMATCH",
+    }
+    assert voice_assignment_issues({**ir, "shots": ir["shots"][::-1]}, voices)
+    assert voice_assignment_issues({**ir, "shots": [ir["shots"][0], {}, ir["shots"][1]]}, voices)
+    for shot in ir["shots"]:
+        shot["mouth_blocks"] = [{"actor_id": "b", "start_ms": 0, "end_ms": 3000},
+                                {"actor_id": "a", "start_ms": 3000, "end_ms": 4000}]
+    assert not voice_assignment_issues(ir, voices)
+    for shot in ir["shots"]:
+        shot["mouth_blocks"][0]["actor_id"] = "a"
+    assert [i["code"] for i in voice_assignment_issues(ir, voices)] == ["speech_mouth_conflict"] * 2
+
+
+def test_sample_and_return_boundary_before_spending():
+    from step01_v2 import production as prod
+    from step01_v2.compiler import present_spaces_before_flashback
+
+    shots = [_make_flashback_shot(i, space, lane, include_key=lane is not None)
+             for i, (space, lane) in enumerate([("hall", "present"), ("room", "past"),
+                                                ("yard", None), ("annex", "present")])]
+    shots[0]["frames"]["samples"] = [{"framing": {"space_id": "dock",
+                                                 "additional_views": [{"space_id": "annex"}]}}]
+    source = {"shots": shots, "flashbacks": [{"id": "past"}]}
+    assert present_spaces_before_flashback(source, 1) == ["hall", "dock", "annex"]
+    issue = prod.validate_flashback_spans(source)[0]
+    assert prod.build_flashback_boundary_repair_packet(source, issue)["allowed_end_shot_indices"] == [2]
+    shots[3]["frames"]["first"]["events"] = [{"op": "enter", "actor_id": "a"}]
+    assert prod.build_flashback_boundary_repair_packet(source, issue) is None
+    assert prod.apply_flashback_boundary_repair(source, timeline_id="past", b_end=1,
+            response={"action": "extend_flashback", "end_shot_index": 2}) is None
+
+
+def test_pipeline_rejects_voice_and_state_loss_without_patch(tmp_path, monkeypatch):
+    from step01_v2 import production as prod
+
+    monkeypatch.setattr("step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+                        lambda *a, **kw: [])
+    ir, plan = _director2()
+    first = deepcopy(ir)
+    first["shots"][0]["speech"] = []
+    second = deepcopy(ir)
+    for shot in second["shots"]:
+        for frame in (shot["frames"]["first"], shot["frames"]["last"]):
+            frame["events"] = []
+    attempts = []
+
+    def author(**kwargs):
+        attempts.append(kwargs)
+        return deepcopy(first if len(attempts) == 1 else second)
+
+    with pytest.raises(SpatialIrError) as err:
+        prod.run_v2_chapter_pipeline(identity=ir["identity"], novel_text="原文", chapter_dir=tmp_path,
+            plan=plan, author_fn=author, author_retries=1, compile_patch_fn=lambda *_: pytest.fail("patch"),
+            commit_fn=lambda *args, **kw: pytest.fail("commit"), verify_next_handoff=False)
+    assert "SPEECH_TEXT_UNCOVERED" in attempts[1]["retry_feedback"]
+    assert err.value.code == "RETRY_STATE_REGRESSION"
+    assert err.value.call_counters["compile_patch_calls"] == 0
+
+
+def test_pipeline_rejects_unbound_vehicle_before_spending(tmp_path, monkeypatch):
+    from step01_v2 import production as prod
+
+    monkeypatch.setattr("step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+                        lambda *a, **kw: [])
+    ir, plan = _director2()
+    ir["spaces"][0]["kind"] = "vehicle"
+    ir["spaces"][0].pop("scene_object", None)
+    with pytest.raises(SpatialIrError) as err:
+        prod.run_v2_chapter_pipeline(
+            identity=ir["identity"], novel_text="原文", chapter_dir=tmp_path, plan=plan,
+            author_fn=lambda **kw: ir, author_retries=0, compile_patch_fn=lambda *_: pytest.fail("patch"),
+            commit_fn=lambda *args, **kw: pytest.fail("commit"), verify_next_handoff=False)
+    assert err.value.path == "spaces[0].scene_object"
+    assert err.value.call_counters["compile_patch_calls"] == 0
+
+
+def test_native_opening_preserves_absent_and_placed_entities_and_vehicle():
+    from step01_v2.handoff import native_opening_contract, native_opening_issues
+
+    shore = {"space_id": "yard", "region_id": "gate"}
+    previous = {"spaces": [{"id": "van", "scene_object": "car"}, {"id": "yard"}, {"id": "old"}],
+                "scene_objects": [{"id": "car"}, {"id": "shed"}]}
+    bound = {"actors": {"away": {"name": "客人", "location": {"state": "absent"}},
+                        "driver": {"name": "司机", "location": {"space_id": "van", "region_id": "seat"}}},
+             "props": {"bag": {"label": "行李", "state": "placed", "location": shore}},
+             "vehicle_locations": {"van": shore}}
+    original = deepcopy(bound)
+    required = native_opening_contract(bound, previous)
+    assert [r["id"] for r in required["spaces"]] == ["van", "yard"]
+    assert required["scene_objects"] == [{"id": "car"}]
+    good = deepcopy(required)
+    good["actors"].append({"id": "new", "name": "店员"})
+    good["initial"]["actors"]["new"] = deepcopy(shore)
+    assert not native_opening_issues(good, required)
+    bad = deepcopy(good)
+    bad["actors"][0]["name"] = "来人"
+    bad["initial"]["actors"]["driver"] = shore
+    bad["initial"]["props"].clear()
+    bad["initial"].pop("vehicle_locations")
+    issues = native_opening_issues(bad, required)
+    assert {i["path"] for i in issues} == {
+        "initial.actors.away", "initial.actors.driver", "initial.props.bag", "initial.vehicle_locations.van"}
+    assert {i["code"] for i in issues} == {"HANDOFF_STATE_MISMATCH"}
+    required["initial"]["actors"]["away"].clear()
+    assert bound == original
+
+
+@pytest.mark.parametrize("two_stage", [False, True])
+def test_native_opening_rejected_before_local_repairs(tmp_path, monkeypatch, two_stage):
+    from step01_v2 import production as prod
+
+    ir, plan = _director2()
+    handoff = {"actors": {"absent": {"name": "前章访客", "location": {"state": "absent"}}}, "props": {}}
+    prior = {"mode": "v2", "handoff": handoff, "prior_source": ir, "prior_handoff_revision": "previous"}
+    monkeypatch.setattr(prod, "load_prior_handoff_context", lambda *a, **kw: prior)
+    monkeypatch.setattr("step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+                        lambda *a, **kw: [])
+
+    def author(**kw):
+        assert kw["chapter_context"]["native_opening"]["initial"]["actors"]["absent"] == {"state": "absent"}
+        kw["chapter_context"]["native_opening"].clear()
+        return deepcopy(ir)
+
+    def forbidden(*a, **kw):
+        pytest.fail("unexpected downstream callback")
+
+    with pytest.raises(SpatialIrError) as caught:
+        run_v2_chapter_pipeline(identity=ir["identity"], novel_text="原文", chapter_dir=tmp_path / "out",
+            prior_dir=tmp_path, chapter_context={}, plan=plan, author_fn=author, author_retries=0,
+            author_skeleton_fn=author, author_details_fn=forbidden, two_stage_author=two_stage,
+            compile_patch_fn=forbidden, commit_fn=forbidden, verify_next_handoff=False)
+    assert caught.value.code == ("SKELETON_INVALID" if two_stage else "HANDOFF_STATE_MISMATCH")
+    assert "initial.actors.absent" in (str(caught.value) if two_stage else caught.value.path)
+    assert caught.value.call_counters["compile_patch_calls"] == 0

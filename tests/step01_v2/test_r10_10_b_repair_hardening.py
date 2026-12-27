@@ -966,7 +966,13 @@ def test_r10_10_m_path_oscillation_fuse_stops_after_two_patches():
         return {"shot_index": packet["shot_index"], "shot": cand}
 
     progress: dict = {}
-    with patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile):
+    # Mirror the synthetic compiler's changing evidence with a shrinking
+    # set of independent diagnostics, so these tests isolate the session fuse.
+    def _mock_visibility(*_):
+        return {("SPEAKER_VISIBILITY_CONFLICT", f"shots[0].speech[{n}]", "") for n in range(3 - calls)}
+
+    with (patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile),
+          patch("step01_v2.authoring._visibility_set", side_effect=_mock_visibility)):
         with pytest.raises(SpatialIrError):
             compile_with_local_repair(ir, plan, _oscillate_patch, limit=4, progress_out=progress)
     assert calls == 2
@@ -1065,7 +1071,13 @@ def test_r10_10_o3_session_persists_path_oscillation_and_preserves_baseline_sha(
             fr["regions_complete"] = True
         return {"shot_index": packet["shot_index"], "shot": cand}
 
-    with patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile):
+    # Mirror the synthetic compiler's changing evidence with a shrinking
+    # set of independent diagnostics, so these tests isolate the session fuse.
+    def _mock_visibility(*_):
+        return {("SPEAKER_VISIBILITY_CONFLICT", f"shots[0].speech[{n}]", "") for n in range(3 - calls)}
+
+    with (patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile),
+          patch("step01_v2.authoring._visibility_set", side_effect=_mock_visibility)):
         # Round 1: limit=1 applies 1 patch and stops resumable.
         progress1: dict = {}
         with pytest.raises(SpatialIrError):

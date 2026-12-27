@@ -159,6 +159,57 @@ def _iter_shot_prop_states(shot: dict) -> list[tuple[str, dict]]:
     return out
 
 
+def director_prop_identity_candidates(script: dict) -> list[dict]:
+    """Return typed place/pickup pairs that may split one physical prop ID.
+
+    This is evidence for source-aware review, not proof of identity: two distinct
+    objects may be placed at the same location. Never merge or hard-block on it.
+    """
+    candidates = []
+    recent = {}
+    seen = set()
+    for pos, shot in enumerate(script.get("shots") or []):
+        if not isinstance(shot, dict):
+            recent.clear()
+            continue
+        sid = shot.get("index", pos + 1)
+        continuity = shot.get("spatial_continuity") or {}
+        if pos and (not isinstance(continuity, dict) or continuity.get("mode") != "continuous"):
+            recent.clear()
+        recent = {pid: row for pid, row in recent.items() if pos - row["position"] <= 1}
+        delta = shot.get("director_state_delta")
+        changes = delta.get("changes") or [] if isinstance(delta, dict) else []
+        for change in changes:
+            if not isinstance(change, dict) or change.get("kind") != "prop_state":
+                continue
+            pid = change.get("id")
+            before, after = change.get("before"), change.get("after")
+            if not isinstance(pid, str) or not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            recent.pop(pid, None)
+            frame = change.get("frame")
+            if before.get("state") == "placed" and after.get("state") == "held":
+                location = before.get("location")
+                if not isinstance(location, dict) or not location.get("space_id") or not location.get("region_id"):
+                    continue
+                for other, placed in recent.items():
+                    if (placed["change"]["after"].get("location") != location
+                            or (placed["position"] == pos and placed["change"].get("frame") == frame)):
+                        continue
+                    key = (other, pid, placed["shot"], sid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    candidates.append({
+                        "placed_shot": placed["shot"], "placed": placed["change"],
+                        "pickup_shot": sid, "pickup": dict(change),
+                    })
+            elif (before.get("state") == "held" and after.get("state") == "placed"
+                    and isinstance(after.get("location"), dict)):
+                recent[pid] = {"position": pos, "shot": sid, "change": dict(change)}
+    return candidates
+
+
 def check_prop_identity_splits(
     script: dict,
     *,
@@ -285,6 +336,33 @@ def check_prop_identity_splits(
                 ],
                 "repairable": True,
             })
+
+    # Director projections retain placed props even when they are not visible.
+    # The older orphan-pickup heuristic therefore misses a new ID which was
+    # already declared placed. Surface the typed pair without inferring sameness.
+    for item in director_prop_identity_candidates(script):
+        placed, pickup = item["placed"], item["pickup"]
+        pair = tuple(sorted((placed["id"], pickup["id"])))
+        if pair in reported_pairs:
+            continue
+        reported_pairs.add(pair)
+        first, second = item["placed_shot"], item["pickup_shot"]
+        findings.append({
+            "code": "prop_identity_split",
+            "severity": "advisory",
+            "shot_id": second,
+            "frame_id": pickup.get("frame"),
+            "entity_id": "/".join(pair),
+            "field_path": "director_state_delta",
+            "evidence": (
+                f"{placed['id']}({placed.get('label', '')}) placed at shot {first}; "
+                f"{pickup['id']}({pickup.get('label', '')}) taken from the same location at shot {second}"
+            ),
+            "message": "相邻状态账本记录不同 ID 的放下和拿起；请按原文核实是否为同一件实物，"
+                       "若是则统一源 IR 的 prop_id，若为不同物件保留独立身份。",
+            "related_shot_ids": sorted({first, second}),
+            "repairable": False,
+        })
 
     return findings
 

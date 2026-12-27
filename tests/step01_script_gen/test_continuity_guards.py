@@ -121,3 +121,52 @@ def test_pose_jump_skips_chinese_flashback():
         ]
     }
     assert check_pose_continuity_jumps(script) == []
+
+
+def _director_transfer(split=True, *, reset=False):
+    location = {"space_id": "hall", "region_id": "desk"}
+    placed = {"state": "placed", "location": location}
+    held = {"state": "held", "actor_id": "a"}
+    pickup_id = "p2" if split else "p1"
+    return {
+        "step01_v2_source_sha256": "test",
+        "props": [{"id": "p1", "name": "带来的器物"}, {"id": "p2", "name": "专名器物"}],
+        "shots": [
+            {"index": 1, "director_state_delta": {"changes": [
+                {"id": "p1", "label": "带来的器物", "kind": "prop_state", "frame": "lf",
+                 "before": held, "after": placed},
+            ]}},
+            {"index": 2, "spatial_continuity": {"mode": "reset" if reset else "continuous",
+                                                 "prev_shot": 1},
+             "director_state_delta": {"changes": [
+                 {"id": pickup_id, "label": "专名器物", "kind": "prop_state", "frame": "ff",
+                  "before": placed, "after": {"state": "held", "actor_id": "b"}},
+             ]}},
+        ],
+    }
+
+
+def test_director_transfer_identity_is_advisory_and_sent_to_audit():
+    from step01_script_gen.audit import build_audit_prompt
+    from step01_script_gen.continuity_guards import director_prop_identity_candidates
+
+    script = _director_transfer()
+    pair, = director_prop_identity_candidates(script)
+    assert pair["placed"]["id"] == "p1"
+    assert pair["pickup"]["id"] == "p2"
+    hit, = check_prop_identity_splits(script)
+    assert hit["severity"] == "advisory" and hit["related_shot_ids"] == [1, 2]
+    prompt = build_audit_prompt("甲放下器物，乙拿起同一件器物。", None, script)
+    assert "道具身份待核对" in prompt
+    assert '"placed_shot":1' in prompt and '"pickup_shot":2' in prompt
+
+
+def test_director_transfer_no_split_on_same_id_or_reset_or_different_location():
+    from step01_script_gen.continuity_guards import director_prop_identity_candidates
+
+    assert director_prop_identity_candidates(_director_transfer(split=False)) == []
+    assert director_prop_identity_candidates(_director_transfer(reset=True)) == []
+    script = _director_transfer()
+    script["shots"][1]["director_state_delta"]["changes"][0]["before"] = {
+        "state": "placed", "location": {"space_id": "hall", "region_id": "shelf"}}
+    assert director_prop_identity_candidates(script) == []

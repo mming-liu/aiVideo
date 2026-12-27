@@ -85,3 +85,66 @@ def test_preaudit_readiness_wires_projection_drift_as_hard():
     drift = [f for f in findings if f.get("code") == "DIRECTOR_PROJECTION_DRIFT"]
     assert len(drift) >= 1
     assert all(f.get("severity") == "hard" for f in drift)
+
+
+def test_passive_transport_requires_bound_death_and_named_visible_evidence():
+    from copy import deepcopy
+
+    import pytest
+
+    from step01_v2.chapter import compile_chapter
+    from step01_v2.compiler import SpatialIrError, replayed_events
+    from step01_v2.production import _missing_retry_events
+    from tests.step01_v2.test_chapter import _director2
+
+    ir, plan = _director2()
+    opener = deepcopy(ir["shots"][0])
+    opener.pop("speech")
+    ir["shots"].insert(0, opener)
+    frames = ir["shots"][1]["frames"]
+    event = {"op": "move", "actor_id": "guest", "to": {"space_id": "hall", "region_id": "counter"},
+             "basis": "镜间由人移至柜台旁。", "state": "corpse"}
+    frames["first"]["events"] = [event]
+    frames["first"]["visual_note"] = "访客乙已经死去，静卧在柜台旁。"
+    ctx = {"lifecycle": {"deceased_characters": ["旧名"]}, "alias_to_canonical": {"访客乙": "旧名"}}
+
+    def issues(candidate, context):
+        script = compile_chapter(candidate, plan)
+        return [r["code"] for r in check_compiled_preaudit_readiness(
+            script, candidate, chapter_context=context, plan=plan,
+        ) if r["severity"] == "hard" and r["code"].startswith("LIFECYCLE_")]
+
+    assert not issues(ir, ctx)
+    assert "LIFECYCLE_INVALID_CORPSE_MOVE" in issues(ir, None)
+    assert "LIFECYCLE_INVALID_CORPSE_MOVE" in issues(ir, {"lifecycle": {"deceased_characters": ["路人"]}})
+    for note in ("访客乙静卧。", "访客乙身旁的值班员甲已经死去。", "访客乙已经死去。访客乙抬手。"):
+        bad = deepcopy(ir)
+        bad["shots"][1]["frames"]["first"]["visual_note"] = note
+        assert "LIFECYCLE_INVALID_CORPSE_MOVE" in issues(bad, ctx)
+    active = deepcopy(ir)
+    active["shots"][1]["frames"]["first"]["events"][0].pop("state")
+    assert "LIFECYCLE_DECEASED_RESURRECTED" in issues(active, ctx)
+    assert _missing_retry_events(replayed_events(ir), replayed_events(active))
+    for field, value in (("state", "unknown"), ("op", "enter")):
+        bad = deepcopy(ir)
+        bad["shots"][1]["frames"]["first"]["events"][0][field] = value
+        with pytest.raises(SpatialIrError) as caught:
+            compile_chapter(bad, plan)
+        assert caught.value.code == "INVALID_IR"
+    frames["last"]["events"] = frames["first"].pop("events")
+    frames["first"]["events"] = []
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir, plan)
+    assert caught.value.code == "INVALID_IR"
+
+
+def test_deceased_speaker_blocked_on_present_even_without_move():
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2.test_chapter import _director2
+
+    ir, plan = _director2()
+    ctx = {"lifecycle": {"deceased_characters": ["值班员甲"]}}
+    script = compile_chapter(ir, plan)
+    for explicit in (plan, None):
+        findings = check_compiled_preaudit_readiness(script, ir, plan=explicit, chapter_context=ctx)
+        assert any(r["code"] == "LIFECYCLE_DECEASED_RESURRECTED" and r["severity"] == "hard" for r in findings)

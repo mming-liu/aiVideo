@@ -214,7 +214,10 @@ _DIRECTOR_AUDIENCE_RULE = (
     "逐项核对节拍的信息目的和必达事实，包括纯画面和画面与声音共同承载的情况。"
     "原文证据、动作描述中提及的命令、谎言、意图等不等于观众听见的台词。"
     "把具体言语内容与实际发声文本、说话人及相邻镜头的可观察结果对照，"
-    "仅在组合证据确实不足时指出缺失的主张与承载镜，保留可由画面证明的表达。"
+    "逐条按事实播出对照核查主体、受事、否定、条件、时间和因果。问句不能替代他人回答；"
+    "手势不能单独证明回答的内容；行动结果不能单独证明借口或指令。画面写了开口也不能证明具体话语。"
+    "逐一对比实际发声人和已播出的分句，联合相邻镜头确能表达的保留。若缺失必要信息，"
+    "用 blocking FACT_MISSING 标明事实编号、缺失分句、对应镜和证据，不能靠给视觉描述补台词消除。"
 )
 _DIRECTOR_STATE_RULE = (
     "有 director_state_delta 时，逐镜把 ff_desc、motion_desc、keyframes、lf_desc 和该状态变化清单并列核对。"
@@ -227,6 +230,16 @@ _DIRECTOR_STATE_RULE = (
     "车身在外部移动不把仍在车内的角色写到道路，也不代表外景能看见车内座位。"
     "不要把未完成意图、合法画外、只改姿态、机位切换或闪回独立初态当成必有状态变化；"
     "列表是支撑合同比较，不是观众已经看见或听见的证据。"
+)
+
+
+_DIRECTOR_PROP_IDENTITY_RULE = (
+    "在提交和跨章交接前核实同一件实物的连续 ID。相邻账本中一个 ID 被放下、另一个 ID 从同一位置拿起，"
+    "仅是待核对证据，不是同一物件的证明。结合原文、节拍和实际动作；"
+    "若原文确认同一物件因泛称、专名揭晓或换持有人被拆成两个 ID，报告 blocking PROP_CONTINUITY，"
+    "指出放置与拾取两镜、两个 ID 及原文证据，修复针对源 IR，不改派生状态；"
+    "若原文支持并存的独立物件，不报错。标签中的前任持有人或来源不证明该人物入画。"
+    "前章已经继承的物件必须保留其实际身份，不能为了换持有人创建副本。"
 )
 
 
@@ -382,6 +395,7 @@ def audit_prompt_version(*, director: bool = False) -> str:
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
          **({"optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          "director_state_rule": _DIRECTOR_STATE_RULE,
+         "director_prop_identity_rule": _DIRECTOR_PROP_IDENTITY_RULE,
          "director_audience_rule": _DIRECTOR_AUDIENCE_RULE,
          "director_unvoiced_focus": _DIRECTOR_UNVOICED_FOCUS,
          "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
@@ -816,6 +830,39 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
 {chr(10).join(other_lines) or "（无）"}"""
 
 
+def director_fact_delivery(plan, script, scope=None):
+    """Bind each claim to the actual windows of its shots, including silent visual carriers."""
+    from shared.speech_execution import resolve_speech_execution
+    from step01_script_gen.plan_feasibility_parts.decl_ops import iter_decl_refs
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import fact_carrier
+
+    if not isinstance(plan, dict) or not plan.get("required_facts"):
+        return []
+    execution = resolve_speech_execution(script, plan=plan)
+    output = []
+    for number, fact in enumerate(plan["required_facts"], 1):
+        carrier = fact_carrier(fact)
+        beats = {str(item[4]) for item in iter_decl_refs(carrier)}
+        if not beats:
+            continue
+        rows = []
+        for shot in script.get("shots") or []:
+            sid = shot.get("index")
+            if scope and sid not in scope:
+                continue
+            refs = (shot.get("plan_refs") or {}).get("beats") or []
+            if not any(str(ref).removeprefix("B") in beats for ref in refs):
+                continue
+            windows = execution["shots"].get(sid, {}).get("windows") or []
+            rows.append({"shot": sid, "heard": [
+                [w.get("voice_ref"), w.get("speaker"), w.get("text")] for w in windows
+            ]})
+        if rows or not scope:
+            output.append({"fact": f"F{number}", "claim": str(fact).split("｜", 1)[0],
+                           "declared": carrier, "shots": rows})
+    return output
+
+
 def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        audit_focus: list[str] | None = None,
                        metadata: dict | None = None,
@@ -829,11 +876,25 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
     director = _uses_director_audit(script)
     if director:
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
+        from step01_script_gen.continuity_guards import director_prop_identity_candidates
+
+        focus_lines += "\n- " + _DIRECTOR_PROP_IDENTITY_RULE
+        prop_pairs = director_prop_identity_candidates(script)
+        scope = changed_shots if verify_only and changed_shots else audit_shot_indices
+        if scope:
+            scoped = {str(item) for item in scope}
+            prop_pairs = [item for item in prop_pairs
+                          if {str(item["placed_shot"]), str(item["pickup_shot"])} & scoped]
+        if prop_pairs:
+            focus_lines += "\n道具身份待核对（不是自动合并或拒收结论）\n" + _dump_compact_json(prop_pairs)
         focus_lines += "\n- " + _DIRECTOR_AUDIENCE_RULE
         if not verify_only:
             from shared.audible_speech import unvoiced_declaration
             from shared.audio_identity import dialogue_speech_text
 
+            deliveries = director_fact_delivery(plan, script, audit_shot_indices)
+            if deliveries:
+                focus_lines += "\n事实播出对照（heard 仅列真实发声，空数组表示无声）\n" + _dump_compact_json(deliveries)
             silent = []
             for shot in script.get("shots") or []:
                 sid = shot.get("index")

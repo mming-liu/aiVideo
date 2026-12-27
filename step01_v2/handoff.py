@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
@@ -125,6 +126,51 @@ def build_bound_handoff(source, plan, chapter_dir):
         "props": {key: {"label": ledger.props[key]["label"], **state} for key, state in props.items()},
         **({"vehicle_locations": vehicles} if vehicles else {}),
     }
+
+
+def native_opening_contract(handoff, prior_source):
+    """Project a verified native handoff into the author's registry and initial-state format."""
+    actors, props = handoff["actors"], handoff["props"]
+    vehicles = handoff.get("vehicle_locations", {})
+    initial = {
+        "actors": {key: row["location"] for key, row in actors.items()},
+        "props": {key: {k: v for k, v in row.items() if k != "label"} for key, row in props.items()},
+        "vehicle_locations": vehicles,
+    }
+    locations = [*initial["actors"].values(), *vehicles.values(),
+                 *(item["location"] for item in initial["props"].values() if "location" in item)]
+    needed = set(vehicles) | {loc["space_id"] for loc in locations if "space_id" in loc}
+    spaces = [row for row in prior_source["spaces"] if row["id"] in needed]
+    assets = {row["scene_object"] for row in spaces if "scene_object" in row}
+    return deepcopy({
+        "initial": initial,
+        "actors": [{"id": key, "name": row["name"]} for key, row in actors.items()],
+        "props": [{"id": key, "label": row["label"]} for key, row in props.items()],
+        "spaces": spaces,
+        "scene_objects": [row for row in prior_source.get("scene_objects", []) if row["id"] in assets],
+    })
+
+
+def native_opening_issues(source, contract):
+    """Report all inherited mismatches before repairs. Bound replay still verifies the first frame."""
+    if not contract or not isinstance(source, dict):
+        return []
+    issues = []
+    initial = source.get("initial")
+    for kind, rows in contract["initial"].items():
+        actual = initial.get(kind) if isinstance(initial, dict) else None
+        registry = source.get(kind)
+        registered = {r["id"]: r for r in registry if isinstance(r, dict) and isinstance(r.get("id"), str)} \
+            if isinstance(registry, list) else {}
+        expected = {r["id"]: r for r in contract.get(kind, [])}
+        for key, value in rows.items():
+            if (not isinstance(actual, dict) or actual.get(key) != value
+                    or (key in expected and registered.get(key) != expected[key])):
+                issues.append({
+                    "code": "HANDOFF_STATE_MISMATCH", "path": f"initial.{kind}.{key}",
+                    "message": f"继承登记 {expected.get(key, key)} 和初态 {value}；场景变化须在首帧之后用事件交代。",
+                })
+    return issues
 
 
 def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir):
@@ -549,7 +595,6 @@ def build_chapter_context_snapshot(
     Never writes to disk, never mutates provided banks, and never guesses unknown identities.
     Preserves deceased status across absent intermediate chapters via ``prior_history``.
     """
-    from copy import deepcopy
 
     novel_sha = hashlib.sha256(str(novel_text or "").encode("utf-8")).hexdigest()
     prior_rev = ""
@@ -731,20 +776,37 @@ def build_chapter_context_snapshot(
     return deepcopy(snapshot)
 
 
-def validate_context_lifecycle_consistency(compiled_ir_or_actors, chapter_context: dict | None) -> list[dict]:
+def _passive_body_arrival(shot: dict, name: str, cast: set[str]) -> bool:
+    """Require visible first-frame evidence attributed to this body, not a bystander."""
+    from step01_script_gen.chapter_handoff import (
+        _attribute, _clauses, _death_hits, _named_living_action_in_text, _shot_text,
+    )
+
+    visible = any(row.get("name") == name and row.get("on_screen") is True
+                  for row in (shot.get("frame_layouts") or {}).get("ff") or [])
+    if not visible or _named_living_action_in_text(_shot_text(shot), name):
+        return False
+    return any(
+        kind == "result" and _attribute(clause, start, end, kind, cast) == name
+        for clause in _clauses(shot.get("ff_desc") or "")
+        for start, end, _, kind in _death_hits(clause)
+    )
+
+
+def validate_context_lifecycle_consistency(
+    compiled_ir_or_actors, chapter_context: dict | None, *, compiled_script=None, voice_index=(),
+) -> list[dict]:
     """Validate that present-timeline entries do not resurrect deceased characters (R11 WP2).
 
     Explicitly permits ``timeline == 'flashback'``, corpses (``state == 'corpse'``),
     and verbal mentions (``mentioned_only`` / ``presence == 'mentioned'``).
     """
     if not isinstance(chapter_context, dict):
-        return []
+        chapter_context = {}
     lifecycle = chapter_context.get("lifecycle")
     if not isinstance(lifecycle, dict):
-        return []
+        lifecycle = {}
     deceased = {str(x).strip() for x in (lifecycle.get("deceased_characters") or []) if str(x).strip()}
-    if not deceased:
-        return []
     alias_map = chapter_context.get("alias_to_canonical") if isinstance(chapter_context.get("alias_to_canonical"), dict) else {}
 
     def _canon(name: str) -> str:
@@ -757,20 +819,37 @@ def validate_context_lifecycle_consistency(compiled_ir_or_actors, chapter_contex
         for act in (compiled_ir_or_actors.get("actors") or []):
             if isinstance(act, dict) and act.get("id"):
                 actor_names[str(act["id"])] = str(act.get("name") or act["id"])
+        projected = (compiled_script or {}).get("shots") or []
+        voices = {row["id"]: row for row in voice_index}
         for s_idx, shot in enumerate(compiled_ir_or_actors.get("shots") or [], 1):
             if not isinstance(shot, dict):
                 continue
             timeline = str(shot.get("timeline") or "present").strip().lower()
-            if timeline != PRESENT:
-                continue
             entries = list(shot.get("actors") or shot.get("frame_actors") or [])
+            spoken = [voices.get(w.get("voice_ref")) for w in shot.get("speech") or [] if isinstance(w, dict)]
+            entries.extend({"name": v["speaker_name"]} for v in spoken if v and v.get("delivery") == "spoken")
             # Director IR carries actor actions on first/sample/last frames. A
             # location or an appearance alone is not evidence of a living actor.
             frames = shot.get("frames") or {}
             for frame in [frames.get("first"), *(frames.get("samples") or []), frames.get("last")]:
                 for event in (frame or {}).get("events") or []:
-                    if event.get("op") in ("enter", "move", "exit") and event.get("actor_id"):
+                    if event.get("op") not in ("enter", "move", "exit") or not event.get("actor_id"):
+                        continue
+                    name = actor_names.get(event["actor_id"], "")
+                    if event.get("state") == "corpse":
+                        if (event["op"] == "move" and frame is frames.get("first") and timeline == PRESENT
+                                and _canon(name) in deceased and s_idx <= len(projected) and all(spoken)
+                                and _passive_body_arrival(projected[s_idx - 1], name, set(actor_names.values()))):
+                            continue
+                        issues.append({
+                            "code": "LIFECYCLE_INVALID_CORPSE_MOVE", "shot_index": s_idx,
+                            "character": _canon(name), "timeline": timeline,
+                            "detail": "Passive relocation requires prior death and visible first-frame evidence",
+                        })
+                    else:
                         entries.append({"id": event["actor_id"]})
+            if timeline != PRESENT:
+                continue
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue

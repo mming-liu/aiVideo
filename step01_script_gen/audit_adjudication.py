@@ -400,6 +400,17 @@ def _match_finding(issue: dict, checks: dict, findings: list) -> "dict | None":
         overlap = bool(finding_evidence and (
             finding_evidence in evidence or (evidence and evidence in finding_evidence)))
         same_field = str(finding.get("field_path") or "") == field_path
+        if finding.get("family") == "state":
+            # A subject can have independent state and performance issues even
+            # within one field. Never confirm a different frame by name alone.
+            subject = str(finding.get("subject") or "")
+            entity = str(issue.get("entity_id") or "").strip()
+            if (same_field and overlap and evidence.strip() and evidence in text
+                    and (not entity or entity == subject)
+                    and (not issue.get("frame_id") or issue["frame_id"] == finding.get("frame_id"))
+                    and _code_family(issue).removeprefix("model_audit_") == str(finding.get("code")).lower()):
+                return finding
+            continue
         if finding.get("code") in ("DUPLICATE_TEXT", "FRAMING_CONFLICT"):
             if same_field and (overlap or (finding_evidence and finding_evidence in text)):
                 return finding
