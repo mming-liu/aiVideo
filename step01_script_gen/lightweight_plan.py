@@ -613,6 +613,14 @@ def answer_problems(
                             else:
                                 _unmatched.append(_mq)
                         _quoted_list = "、".join(f"「{mq[:30]}」" for mq in _missing_quotes)
+                        from step01_script_gen.plan_feasibility_parts.voice_represent import (
+                            is_unrepresentable_voice_text,
+                        )
+                        from step01_script_gen.timecode import active_shot_cap
+                        _unrep_quotes = [
+                            mq for mq in _missing_quotes
+                            if is_unrepresentable_voice_text(mq)[0]
+                        ]
                         if _cand_beat_nums and not _unmatched:
                             _carriers_hint = (
                                 "；同事件 %d 第 %s 条节拍的有声台词已含上述引文，请用 `carriers` "
@@ -633,6 +641,25 @@ def answer_problems(
                                 "；请将缺失引文中的前置语句（提醒、提问、警告、威胁、条件或指令）"
                                 "与回应/结果句完整写入对应节拍 voice_text，并通过 `carriers` 列出"
                                 "全部承载节拍（第一项与顶层 event/beat 一致）")
+                        if _unrep_quotes:
+                            _unrep_cap = float(active_shot_cap())
+                            _unrep_list = "、".join(
+                                f"「{mq[:30]}」" for mq in _unrep_quotes)
+                            _unrep_note = (
+                                "注意：缺失引文 %s 单句估时超 %.0fs 且句内无句末标点，"
+                                "不可完整写入单条 voice_text（会触发不可单镜表示）——请勿强塞进声音，"
+                                '请将该事实改为 carrier="visual"，或拆分事实并在声载体事实的 '
+                                "evidence 中仅保留 ≤%.0fs 的可完整念出引文"
+                                % (_unrep_list, _unrep_cap, _unrep_cap)
+                            )
+                            _all_missing_unrep = len(_unrep_quotes) == len(_missing_quotes)
+                            if _all_missing_unrep and (
+                                "完整写入" in _carriers_hint
+                                or "补写缺失引文" in _carriers_hint
+                            ):
+                                _carriers_hint = "；" + _unrep_note
+                            else:
+                                _carriers_hint = _carriers_hint + "；" + _unrep_note
                         _p.append(_rec(
                             "lightweight_fact_voice_uncovered",
                             _fp + ".carrier",
@@ -1867,6 +1894,25 @@ def _build_regen_feedback(
     _budget_codes = {"lightweight_voice_budget", "budget_infeasible", "budget_unrepresentable"}
     _has_budget_issue = any(str((p or {}).get("code") or "") in _budget_codes for p in (problems or []))
     if _has_budget_issue:
+        if (
+            previous_outline is None
+            and isinstance(voice_ctx, dict)
+            and float(voice_ctx.get("ceiling") or 0) > 0
+            and float(voice_ctx.get("seconds") or 0)
+                <= float(voice_ctx.get("ceiling") or 0) + 0.01
+        ):
+            from step01_script_gen.timecode import active_shot_cap
+            _shot_cap = float(active_shot_cap())
+            return (
+                "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）："
+                "总声音时长未超硬上限，无需盲目删减总篇幅；请聚焦单镜时长上限修正："
+                "不要把超过单镜上限 %.0fs 且无句末标点、不能按句末合法拆分的长句写入 "
+                "`voice_text` 或声载体事实的 `evidence`；请改用 ≤%.0fs 的完整短句，"
+                '或将对应事实改为 `carrier="visual"` 由画面承载，且所有对白逐字取自原文。\n'
+                % (_shot_cap, _shot_cap)
+                + "\n".join(lines)
+                + _ctx_block
+            )
         return (
             "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）："
             "请精简合并次要节拍与声音，使总声音时长控制在上限以内并留出安全余量，"
@@ -2708,13 +2754,22 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _persistent_repeat = bool((_prev_regen_codes & _cur_regen_codes) & _persistent_unanchor_codes)
             _ceiling_val = float(_regen_voice_ctx.get("ceiling") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _seconds_val = float(_regen_voice_ctx.get("seconds") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
+            _unrep_count = sum(
+                1 for r in (_regen_voice_ctx.get("rows") or [])
+                if vr.row_unrepresentable(r)
+            ) if isinstance(_regen_voice_ctx, dict) else 0
+            _has_chapter_blocker = any(
+                str((b or {}).get("id") or "") == "*"
+                for b in ((_regen_voice_ctx or {}).get("blocked") or [])
+                if isinstance(b, dict)
+            )
             _budget_severe_over = (
                 "lightweight_voice_budget" in _cur_regen_codes
                 and isinstance(_regen_voice_ctx, dict)
                 and (
                     (_ceiling_val > 0 and _seconds_val > _ceiling_val + 10.0)
-                    or any(vr.row_unrepresentable(r) for r in (_regen_voice_ctx.get("rows") or []))
-                    or bool(_regen_voice_ctx.get("blocked"))
+                    or _unrep_count >= 3
+                    or _has_chapter_blocker
                 )
             )
             if _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round or _action_kind == ACTION_CARRIER_REPAIR:

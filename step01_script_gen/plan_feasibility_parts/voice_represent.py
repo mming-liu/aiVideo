@@ -269,6 +269,25 @@ def find_legal_split(text: str, cap: float | None = None, *,
         parts.append(body[prev:])
         return [prefix + p for p in parts]
     return None
+
+
+def is_unrepresentable_voice_text(
+        text: str, cap: float | None = None) -> tuple[bool, float]:
+    """Whether one voice text exceeds the cap *and* has no legal sentence split.
+
+    Shared single source for diagnostics: callers must use the same duration
+    estimator and sentence-end splitter as the representability gate.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return False, 0.0
+    eff_cap = float(active_shot_cap() if cap is None else cap)
+    sec = float(_estimate_duration(s))
+    if sec <= eff_cap + 0.01:
+        return False, sec
+    return find_legal_split(s, cap=eff_cap) is None, sec
+
+
 def check_dialogue_representable(line: str, cap: float | None = None, *,
                                  prefix_allowance_chars: int = 0) -> dict:
     """单句台词**可表示性**（A 判据；与拆分器 B 同源，见 `find_legal_split`）.

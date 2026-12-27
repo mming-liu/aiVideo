@@ -342,6 +342,10 @@ def _inner_monologue_narration_indices(plan: dict) -> set[int]:
 def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
     """声载体（台词/旁白）不得从必达事实原文证据的半句处截头或去尾、丢失关键前提或结论."""
     from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        is_unrepresentable_voice_text,
+    )
+    from step01_script_gen.timecode import active_shot_cap
     from step01_script_gen.plan_feasibility import (
         evidence_quotes,
         fact_carrier,
@@ -411,6 +415,16 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
             quotes = [evidence.strip()]
         had_fact_hit = False
         for quote in quotes:
+            _unrep_quote, _unrep_sec = is_unrepresentable_voice_text(quote)
+            _unrep_hint = ""
+            if _unrep_quote:
+                _shot_cap = float(active_shot_cap())
+                _unrep_hint = (
+                    '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
+                    '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请将该事实改为 '
+                    'carrier="visual" 由画面承载，或重选原文中 ≤%.0fs 的完整短句作为证据与声载体'
+                    % (_unrep_sec, _shot_cap, _shot_cap)
+                )
             for hit in evaluate_quote_truncation(carriers, claim, quote):
                 had_fact_hit = True
                 kind, idx, carrier_text = hit["kind"], hit["idx"], hit["text"]
@@ -425,16 +439,22 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
                 if side == "prefix":
                     reason = (
                         "F%d 的声载体 %s 从原文证据的半句处起头，丢失了该必达事实的关键前半段"
-                        "（被截去的开头：「%s」；载体起句：「%s」）。须补全为从完整句首开始的"
-                        "连续原文，或改由能覆盖该事实的载体承载"
+                        "（被截去的开头：「%s」；载体起句：「%s」）。"
                         % (fi, label, disc_show, line_show)
+                    )
+                    reason += (
+                        _unrep_hint if _unrep_quote else
+                        "须补全为从完整句首开始的连续原文，或改由能覆盖该事实的载体承载"
                     )
                 else:
                     reason = (
                         "F%d 的声载体 %s 截去了原文证据的后半段，丢失了该必达事实的关键结论或后续信息"
-                        "（被截去的后文：「%s」；载体正文：「%s」）。须保留覆盖该事实的完整原文，"
-                        "或改由能覆盖该事实的载体承载"
+                        "（被截去的后文：「%s」；载体正文：「%s」）。"
                         % (fi, label, disc_show, line_show)
+                    )
+                    reason += (
+                        _unrep_hint if _unrep_quote else
+                        "须保留覆盖该事实的完整原文，或改由能覆盖该事实的载体承载"
                     )
                 records.append({
                     "code": "carrier_fact_voice_truncated",

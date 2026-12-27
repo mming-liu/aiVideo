@@ -152,8 +152,8 @@ def test_u5_prompts_cover_flashback_initial_and_silent_shot_no_quotes():
     assert "不写入带引号的口语台词" in repair_mod.AUDIT_REPAIR_PROMPT
 
 
-def test_u1_unanchor_triggers_on_row_unrepresentable_and_stays_unanchored(monkeypatch):
-    """U1: row_unrepresentable unanchors immediately and R3->R4 does not re-anchor."""
+def test_u1_local_unrepresentable_anchor_breaks_on_persistent_repeat(monkeypatch):
+    """U1: one local unrepresentable row keeps R2 anchored; repeated budget codes unanchor R3+."""
     from step01_script_gen import lightweight_voice_repair as vr
 
     seen_prompts: list[str] = []
@@ -162,8 +162,8 @@ def test_u1_unanchor_triggers_on_row_unrepresentable_and_stays_unanchored(monkey
     def _fake_generate(req, **_kw):
         call_idx["n"] += 1
         seen_prompts.append(str(getattr(req, "user_prompt", "") or ""))
-        # Return an outline that always triggers lightweight_voice_budget with row_unrepresentable
-        # (different second error code each round so _exact_repeat is False!).
+        # Return an outline that always triggers lightweight_voice_budget with row_unrepresentable.
+        # The same code repeats, so _exact_repeat/_persistent_repeat must break the anchor after R2.
         n = call_idx["n"]
         return type("Resp", (), {
             "success": True,
@@ -215,6 +215,8 @@ def test_u1_unanchor_triggers_on_row_unrepresentable_and_stays_unanchored(monkey
     )
     assert res["acceptance"]["verdict"] != "ok"
     assert len(seen_prompts) == lp.MAX_ATTEMPTS
-    # R2, R3, R4 MUST ALL be unanchored (no "上一版大纲 JSON" injected!).
-    for idx in range(1, len(seen_prompts)):
+    # One local >15s row keeps the previous outline for the targeted R2 fix.
+    assert "上一版大纲 JSON" in seen_prompts[1]
+    # Repeated budget/unrepresentable codes MUST then unanchor R3 onward.
+    for idx in range(2, len(seen_prompts)):
         assert "上一版大纲 JSON" not in seen_prompts[idx], f"round {idx + 1} unexpectedly re-anchored!"
