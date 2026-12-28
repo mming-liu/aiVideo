@@ -70,7 +70,7 @@ spoken 和 inner_monologue 的 anchor_id 与 source_id 同在同一次闭合引�
 id 全章唯一，statement 是这项信息，anchor_id 是能证明它的最小充分原文编号，落在本事实完整来源内。
 delivery 选 spoken（台词）、inner_monologue（内心独白）、narration（旁白）、visual（仅凭动作结果可见），speaker 为台词或内心独白的角色名，其余填空串。
 voice_picks 为每项 narration、spoken、inner_monologue 各写一次 requirement_id、source_id，仅 visual 免选。选能完整覆盖该锚点的独立原文，台词与内心独白取引号内原话。
-原文表 @编号 为整段，带小数点的是同组可选摘录。voice_picks 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段只用于 source_ids 或 visual。
+原文表 @编号 为整段，带小数点的是同组可选摘录，同组择一选用；重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号。voice_picks 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段只用于 source_ids 或 visual。
 按原文连续顺序选材，全章声音总估时控制在预算内，优先精炼对白与关键旁白；程序按选材取文与计时。
 本计划需要原文对白。无法用画面独立交代的主张保留声音。
 结构示例（占位值按本章替换，空数组按需填写）
@@ -242,6 +242,7 @@ def _pick_issues(data, requirements, menu, novel, cap, facts):
 def _timing_issues(error, data, novel, menu, requirements):
     refs = {p["requirement_id"]: p["source_id"] for p in data["voice_picks"]}
     anchors = {q["id"]: q["anchor_id"] for f in data["facts"] for q in f["requirements"]}
+    quotes = [q_span for q_span, _ in quoted_ranges(novel)]
     total = f"全章声音估时 {error.total:.2f}s / 预算 {error.budget:g}s"
     if error.failed:
         total += "（含不可拆段原长）"
@@ -249,25 +250,133 @@ def _timing_issues(error, data, novel, menu, requirements):
     runs = error.failed or [(u.span, u.requirement_ids, u.duration_sec)
                             for u in sorted(error.units, key=lambda u: -u.duration_sec)[:4]]
     for span, ids, seconds in runs:
-        path = "、".join(f"{uid}(anchor_id={anchors[uid]},source_id={refs[uid]})" for uid in ids)
-        reason = f"[{span.start}:{span.end}] {seconds:.2f}s"
-        if error.failed:
-            reason += f" 无法按合法句末拆成至多4段且每段≤{error.cap:g}s"
+        path = "、".join(f"{uid}(anchor_id={anchors.get(uid, '')},source_id={refs.get(uid, '')})" for uid in ids)
+        needs_quote = any(
+            requirements[uid].delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+            for uid in ids if uid in requirements
+        )
+        picked_refs = list(dict.fromkeys(refs[uid] for uid in ids if uid in refs and refs[uid] in menu))
+        picked_refs.sort(key=lambda k: menu[k])
+        if error.failed and len(ids) >= 2 and len(picked_refs) >= 2:
+            parts = [
+                f"{ref}({float(_estimate_duration(novel[menu[ref][0]:menu[ref][1]])):.1f}s)"
+                for ref in picked_refs
+            ]
+            joined_refs = "、".join(parts[:-1]) + " 与 " + parts[-1]
+            has_overlap = False
+            max_end = menu[picked_refs[0]][1]
+            for ref in picked_refs[1:]:
+                r_start, r_end = menu[ref]
+                if r_start < max_end:
+                    has_overlap = True
+                    break
+                if r_end > max_end:
+                    max_end = r_end
+            merge_kind = "重叠合并" if has_overlap else "逗号相邻合并"
+            reason = (
+                f"由 {joined_refs} {merge_kind}为 [{span.start}:{span.end}] {seconds:.2f}s，"
+                f"无法按合法句末拆成至多4段且每段≤{error.cap:g}s"
+            )
+        elif error.failed:
+            reason = f"[{span.start}:{span.end}] {seconds:.2f}s 无法按合法句末拆成至多4段且每段≤{error.cap:g}s"
         else:
-            reason += " 已按合法单元计时"
+            reason = f"[{span.start}:{span.end}] {seconds:.2f}s 已按合法单元计时"
         if not issues:
             reason = total + "。" + reason
-        if len(ids) == 1:
-            anchor = requirements[ids[0]].anchor
+        if error.failed and len(ids) >= 2:
+            group_bases = {ref.split(".", 1)[0] for ref in picked_refs}
+            picked_set = set(picked_refs)
             options = []
             for key, (start, end) in menu.items():
-                if span.start <= start < end <= span.end:
-                    duration = _estimate_duration(novel[start:end])
-                    if duration <= error.cap + 0.01 and duration < seconds:
-                        covers = Span(start, end).contains(anchor)
-                        options.append((not covers, f"{key} {duration:.2f}s" + ("需重审锚点" if not covers else "覆盖锚点")))
+                in_group = key.split(".", 1)[0] in group_bases
+                in_sub = span.start <= start < end <= span.end
+                if not (in_group or in_sub):
+                    continue
+                cand_span = Span(start, end)
+                if cand_span == span:
+                    continue
+                duration = float(_estimate_duration(novel[start:end]))
+                if duration > error.cap + 0.01:
+                    continue
+                if needs_quote and not any(q.contains(cand_span) for q in quotes):
+                    continue
+                covered_cnt = sum(
+                    1 for uid in ids if uid in requirements and cand_span.contains(requirements[uid].anchor)
+                )
+                covers_all = covered_cnt == len(ids)
+                label = f"{key} {duration:.1f}s" + ("(覆盖全部锚点)" if covers_all else "(需同步锚点)")
+                options.append(((not covers_all, key in picked_set, -covered_cnt, start, end), label))
             if options:
-                reason += "。备选 " + "、".join(item for _, item in sorted(options)[:2])
+                options.sort(key=lambda item: item[0])
+                cand_text = "、".join(label for _, label in options[:6])
+                if len(options) > 6:
+                    cand_text += f"等共{len(options)}项"
+                parent_refs = sorted((b for b in group_bases if b in menu), key=lambda b: menu[b])
+                parent_hint = f"含父编号 {'/'.join(parent_refs)} 或新选编号" if parent_refs else "含新选编号"
+                reason += (
+                    f"。同组可选 {cand_text}；多项义务可共用同一合法≤{error.cap:g}s编号，"
+                    f"并同步更新对应 fact.source_ids（{parent_hint}）与各义务 anchor_id，保留全部关键义务"
+                )
+            else:
+                reason += (
+                    f"。同组无合法≤{error.cap:g}s候选，请对照完整事实来源重核义务拆分与独立声段，"
+                    "并同步更新 fact.source_ids 与 anchor_id，保留全部关键义务"
+                )
+        elif len(ids) == 1 and ids[0] in requirements:
+            anchor = requirements[ids[0]].anchor
+            single_group = (
+                picked_refs[0].split(".", 1)[0]
+                if (len(picked_refs) == 1 and "." in picked_refs[0])
+                else None
+            )
+            options = []
+            for key, (start, end) in menu.items():
+                in_sub = span.start <= start < end <= span.end
+                in_group = single_group is not None and key.split(".", 1)[0] == single_group
+                if not (in_sub or in_group):
+                    continue
+                cand_span = Span(start, end)
+                if cand_span == span:
+                    continue
+                duration = float(_estimate_duration(novel[start:end]))
+                if duration > error.cap + 0.01:
+                    continue
+                if not error.failed and duration >= seconds:
+                    continue
+                if needs_quote and not any(q.contains(cand_span) for q in quotes):
+                    continue
+                covers = cand_span.contains(anchor)
+                options.append((
+                    (not covers, start, end),
+                    f"{key} {duration:.2f}s" + ("需重审锚点" if not covers else "覆盖锚点"),
+                ))
+            if options:
+                options.sort(key=lambda item: item[0])
+                reason += "。备选 " + "、".join(label for _, label in options[:2])
+        elif not error.failed and len(ids) >= 2:
+            options = []
+            for key, (start, end) in menu.items():
+                if not (span.start <= start < end <= span.end):
+                    continue
+                cand_span = Span(start, end)
+                if cand_span == span:
+                    continue
+                duration = float(_estimate_duration(novel[start:end]))
+                if duration > error.cap + 0.01 or duration >= seconds:
+                    continue
+                if needs_quote and not any(q.contains(cand_span) for q in quotes):
+                    continue
+                covered_cnt = sum(
+                    1 for uid in ids if uid in requirements and cand_span.contains(requirements[uid].anchor)
+                )
+                covers_all = covered_cnt == len(ids)
+                options.append((
+                    (not covers_all, -covered_cnt, start, end),
+                    f"{key} {duration:.2f}s" + ("覆盖全部锚点" if covers_all else "需重审锚点"),
+                ))
+            if options:
+                options.sort(key=lambda item: item[0])
+                reason += "。备选 " + "、".join(label for _, label in options[:2])
         issues.append((error.code, path, reason))
     return issues
 

@@ -1062,3 +1062,397 @@ def test_ch01_frozen_three_responses_offline_replay():
     assert len(admitted["beats"]) == len(stage2_cf["shot_beats"]) == 35
     assert len(admitted["voice_index"]) == 24
 
+
+def _long_quote_fixture():
+    """Anonymous cross-novel fixture with a >15s comma-only closed quote yielding @G.1..@G.4+."""
+    clauses = [
+        "巡检官核对北侧码头登记簿",
+        "查明三号货舱铅封早已松动",
+        "又翻阅押运人随身通行文书",
+        "发觉原本约定的交接并未备案",
+        "且收货商行从未签署担保凭据",
+        "因此本批货物须暂扣库房待审",
+        "须待明晨复核无误才准予放行",
+    ]
+    quote_body = "，".join(clauses)
+    intro = "巡检官合上账册。"
+    novel = intro + "巡检官宣读：“" + quote_body + "”"
+    menu_text, choices = lpt._source_menu(novel, 15)
+    parent_ref = next(k for k, (s, e) in choices.items() if novel[s:e] == quote_body)
+    alts = sorted(
+        (k for k in choices if k.startswith(parent_ref + ".")),
+        key=lambda k: int(k.split(".", 1)[1]),
+    )
+    return novel, intro, quote_body, menu_text, choices, parent_ref, alts
+
+
+def test_t1_overlap_merge_feedback_candidates_sync_guidance_and_round2_convergence(records):
+    novel, intro, _quote, _menu_text, choices, parent_ref, alts = _long_quote_fixture()
+    assert len(alts) >= 3, f"expected >=3 alternatives in long quote group, got {alts}"
+    ref1, ref2, ref3 = alts[0], alts[1], alts[2]
+    # Verify ref1 and ref2 overlap and merge > 15s, while ref3 extends beyond ref2's end and is <= 15s.
+    s1, e1 = choices[ref1]
+    s2, e2 = choices[ref2]
+    s3, e3 = choices[ref3]
+    assert s2 < e1 and e3 > e2
+    assert lpt._estimate_duration(novel[s1:e2]) > 15.01
+    assert lpt._estimate_duration(novel[s3:e3]) <= 15.01
+    intro_ref = next(k for k, (s, e) in choices.items() if novel[s:e] == intro)
+
+    round1 = dict(
+        characters=["巡检官"],
+        events=[dict(id="E1", summary="巡检官核对账册并宣读暂扣决定。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1",
+            claim="巡检官合上账册，宣读交接未备案且商行从未担保，决定暂扣货物。",
+            source_ids=[intro_ref, parent_ref],
+            requirements=[
+                dict(id="R0", statement="巡检官合上账册。", anchor_id=intro_ref, delivery="visual", speaker=""),
+                dict(id="R1", statement="约定交接并未备案。", anchor_id=ref1, delivery="spoken", speaker="巡检官"),
+                dict(id="R2", statement="收货商行从未签署担保凭据。", anchor_id=ref2, delivery="spoken", speaker="巡检官"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref2),
+        ],
+    )
+    round2 = copy.deepcopy(round1)
+    round2["facts"][0]["requirements"][1]["anchor_id"] = ref3
+    round2["facts"][0]["requirements"][2]["anchor_id"] = ref3
+    round2["voice_picks"] = [
+        dict(requirement_id="R1", source_id=ref3),
+        dict(requirement_id="R2", source_id=ref3),
+    ]
+    stage2 = dict(
+        unsupported_fact_ids=[],
+        shot_beats=[
+            dict(event_id="E1", text="巡检官合上甲板账册。", purpose="收册",
+                 source_id=intro_ref, voice_id="", visual_ids=["R0"], fatal_victims=[]),
+            dict(event_id="E1", text="巡检官当众宣读扣押决定。", purpose="宣读",
+                 source_id=ref3, voice_id="V1", visual_ids=[], fatal_victims=[]),
+        ],
+        end_hook="库房铁门缓缓落锁。",
+        hook_voice_ids=[],
+    )
+
+    result, svc = _run(novel, round1, round2, stage2)
+    assert result["executable"], result.get("failure")
+    assert len(svc.requests) == 3
+    assert records[0]["problems_out"][0]["code"] == "voice_unrepresentable"
+    retry_feedback = svc.requests[1].user_prompt.split("上一轮未通过项")[-1]
+    assert ref1 in retry_feedback and ref2 in retry_feedback
+    assert "重叠合并" in retry_feedback
+    assert ref3 in retry_feedback
+    assert "fact.source_ids" in retry_feedback and "anchor_id" in retry_feedback
+    assert f"含父编号 {parent_ref}" in retry_feedback
+    assert "…" not in retry_feedback.split("[voice_unrepresentable]", 1)[1]
+    assert production.admit_production_plan(result["plan"], novel)["admitted"]
+
+
+def test_t2_comma_adjacent_merge_feedback_and_same_group_candidates():
+    left_clause = "值班记录员仔细核对了东侧仓库近三个月全部出入库单据的签收日期与经手印鉴"
+    right_clause = "同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单"
+    quote_body = left_clause + "，" + right_clause
+    novel = "值班记录员汇报：“" + quote_body + "”"
+    _, choices = lpt._source_menu(novel, 15)
+    parent_ref = next(k for k, (s, e) in choices.items() if novel[s:e] == quote_body)
+    ref1 = next(k for k, (s, e) in choices.items() if novel[s:e] == left_clause)
+    ref2 = next(k for k, (s, e) in choices.items() if novel[s:e] == right_clause)
+    assert choices[ref1][1] <= choices[ref2][0]
+    assert lpt._estimate_duration(left_clause) <= 15.01
+    assert lpt._estimate_duration(right_clause) <= 15.01
+    assert lpt._estimate_duration(quote_body) > 15.01
+
+    stage1 = dict(
+        characters=["值班记录员"],
+        events=[dict(id="E1", summary="值班记录员汇报核查情况。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="值班记录员核对入库单据并复查岗哨登记。",
+            source_ids=[parent_ref],
+            requirements=[
+                dict(id="R1", statement="核对仓库出入库单据签收印鉴。", anchor_id=ref1,
+                     delivery="spoken", speaker="值班记录员"),
+                dict(id="R2", statement="复查南门岗哨车辆与核验名单。", anchor_id=ref2,
+                     delivery="spoken", speaker="值班记录员"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref2),
+        ],
+    )
+    with pytest.raises(route.PickErrors) as exc_info:
+        route.prepare(stage1, novel, choices, 15, 680)
+    code, _path, reason = exc_info.value.issues[0]
+    assert code == "voice_unrepresentable"
+    assert ref1 in reason and ref2 in reason
+    assert "逗号相邻合并" in reason and "重叠合并" not in reason
+    assert "同组可选" in reason and "fact.source_ids" in reason and "anchor_id" in reason
+
+
+@pytest.mark.parametrize("delivery", ["spoken", "inner_monologue"])
+def test_t3_closed_quote_filtering_for_spoken_inner_and_fail_closed_empty_candidates(delivery):
+    novel, _intro, _quote, _menu_text, choices, parent_ref, alts = _long_quote_fixture()
+    ref1, ref2, ref3 = alts[0], alts[1], alts[2]
+    # Inject a synthetic out-of-quote <=15s menu entry in the same group to verify strict closed-quote filtering.
+    out_of_quote_key = f"{parent_ref}.99"
+    menu_with_outside = dict(choices)
+    menu_with_outside[out_of_quote_key] = (0, 8)  # "巡检官合上账册。" outside quotes, <=15s
+
+    stage1 = dict(
+        characters=["巡检官"],
+        events=[dict(id="E1", summary="巡检官核查暂扣。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="巡检官核查交接未备案与商行未担保。",
+            source_ids=[parent_ref],
+            requirements=[
+                dict(id="R1", statement="交接未备案。", anchor_id=ref1, delivery=delivery, speaker="巡检官"),
+                dict(id="R2", statement="商行未担保。", anchor_id=ref2, delivery=delivery, speaker="巡检官"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref2),
+        ],
+    )
+    with pytest.raises(route.PickErrors) as exc_info:
+        route.prepare(stage1, novel, menu_with_outside, 15, 680)
+    code, _path, reason = exc_info.value.issues[0]
+    assert code == "voice_unrepresentable"
+    assert ref3 in reason
+    assert out_of_quote_key not in reason
+
+    # Fail-closed when NO legal <=cap candidate exists inside closed quotes:
+    # keep only parent_ref (over cap), picked refs (over tight cap=10s), and out-of-quote key (outside quotes).
+    tight_menu = {
+        parent_ref: choices[parent_ref],
+        ref1: choices[ref1],
+        ref2: choices[ref2],
+        out_of_quote_key: (0, 8),
+    }
+    with pytest.raises(route.PickErrors) as empty_exc:
+        route.prepare(stage1, novel, tight_menu, 10, 680)
+    e_code, _e_path, e_reason = empty_exc.value.issues[0]
+    assert e_code == "voice_unrepresentable"
+    assert "同组无合法≤10s候选" in e_reason
+    assert out_of_quote_key not in e_reason
+    assert "保留全部关键义务" in e_reason
+
+    # Contrast: narration allows out-of-quote <=15s candidates.
+    narr_stage1 = copy.deepcopy(stage1)
+    for req in narr_stage1["facts"][0]["requirements"]:
+        req.update(delivery="narration", speaker="")
+    with pytest.raises(route.PickErrors) as narr_exc:
+        route.prepare(narr_stage1, novel, menu_with_outside, 15, 680)
+    _n_code, _n_path, n_reason = narr_exc.value.issues[0]
+    assert out_of_quote_key in n_reason
+
+
+def test_t4_feedback_truncation_removed_for_voice_route_and_preserved_for_legacy():
+    long_diag = (
+        "全章声音估时 283.69s / 预算 680s（含不可拆段原长）。"
+        "由 @28.1(13.7s) 与 @28.2(14.2s) 重叠合并为 [1393:1460] 15.36s，"
+        "无法按合法句末拆成至多4段且每段≤15s。"
+        "同组可选 @28.3 14.9s(需同步锚点)、@28.4 14.8s(需同步锚点)、"
+        "@28.1 13.7s(需同步锚点)、@28.2 14.2s(需同步锚点)；"
+        "多项义务可共用同一合法≤15s编号，并同步更新对应 fact.source_ids（含父编号 @28 或新选编号）与各义务 anchor_id，保留全部关键义务"
+    )
+    assert len(long_diag) > 260
+    probs = [dict(code="voice_unrepresentable", path="R11、R10", reason=long_diag)]
+
+    v2_fb = lpt._feedback_block(probs, stage1=True, draft=None, voice_route=True)
+    assert "…" not in v2_fb
+    assert "@28.1(13.7s)" in v2_fb and "@28.3 14.9s" in v2_fb and "保留全部关键义务" in v2_fb
+    assert "同组多项义务可共用同一合法编号" in v2_fb
+
+    # Legacy voice_route=False retains exact 160-char middle truncation with tail preserved.
+    legacy_probs = [dict(code="new_gate", path="other[2]", reason="头" + "长" * 5000 + "尾")]
+    legacy_fb = lpt._feedback_block(legacy_probs, stage1=False, draft=None, voice_route=False)
+    assert "长" * 161 not in legacy_fb and "…" in legacy_fb and "尾" in legacy_fb
+
+    # Extreme 5000-char string on voice_route=True is still safely bounded at 800 chars.
+    extreme_fb = lpt._feedback_block(legacy_probs, stage1=True, draft=None, voice_route=True)
+    assert "长" * 801 not in extreme_fb and "…" in extreme_fb and "尾" in extreme_fb
+
+
+def test_t5_single_requirement_compat_quote_filter_and_pure_budget_distinction():
+    novel, _intro, _quote, _menu_text, choices, parent_ref, alts = _long_quote_fixture()
+    ref1 = alts[0]
+    # 1) Single-requirement spoken voice_unrepresentable preserves 备选/需重审锚点 and filters out-of-quote keys.
+    out_key = f"{parent_ref}.99"
+    menu_ext = dict(choices)
+    menu_ext[out_key] = (0, 8)
+    single_spoken = dict(
+        characters=["巡检官"],
+        events=[dict(id="E1", summary="巡检官宣读长句。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="巡检官宣读完整决定。",
+            source_ids=[parent_ref],
+            requirements=[
+                dict(id="R1", statement="巡检官宣读完整决定。", anchor_id=parent_ref,
+                     delivery="spoken", speaker="巡检官"),
+            ],
+        )],
+        voice_picks=[dict(requirement_id="R1", source_id=parent_ref)],
+    )
+    with pytest.raises(route.PickErrors) as single_exc:
+        route.prepare(single_spoken, novel, menu_ext, 15, 680)
+    s_code, _s_path, s_reason = single_exc.value.issues[0]
+    assert s_code == "voice_unrepresentable"
+    assert "备选 " in s_reason and "需重审锚点" in s_reason and ref1 in s_reason
+    assert out_key not in s_reason
+
+    # 2) Pure BUDGET_INFEASIBLE on a legal multi-requirement shared <=15s unit does NOT report merge overflow.
+    shared_ok = dict(
+        characters=["巡检官"],
+        events=[dict(id="E1", summary="巡检官宣读扣押。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="巡检官宣读交接未备案与商行未担保。",
+            source_ids=[parent_ref],
+            requirements=[
+                dict(id="R1", statement="交接未备案。", anchor_id=ref1, delivery="spoken", speaker="巡检官"),
+                dict(id="R2", statement="商行未担保。", anchor_id=ref1, delivery="spoken", speaker="巡检官"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref1),
+        ],
+    )
+    with pytest.raises(route.PickErrors) as budget_exc:
+        route.prepare(shared_ok, novel, choices, 15, 5)
+    b_code, _b_path, b_reason = budget_exc.value.issues[0]
+    assert b_code == "BUDGET_INFEASIBLE"
+    assert "已按合法单元计时" in b_reason
+    assert "重叠合并" not in b_reason and "逗号相邻合并" not in b_reason and "不可拆段" not in b_reason
+
+
+def test_t6_fail_closed_rejections_no_cap_relaxation_and_sync_guards():
+    novel, _intro, _quote, _menu_text, choices, parent_ref, alts = _long_quote_fixture()
+    ref1, ref2, ref3 = alts[0], alts[1], alts[2]
+
+    def _base(source_ids, a1, a2, p1, p2):
+        return dict(
+            characters=["巡检官"],
+            events=[dict(id="E1", summary="巡检官核查暂扣。", kind="推进")],
+            fatal_victims=[],
+            facts=[dict(
+                id="F1", event_id="E1", claim="巡检官核查交接未备案与商行未担保。",
+                source_ids=source_ids,
+                requirements=[
+                    dict(id="R1", statement="交接未备案。", anchor_id=a1, delivery="spoken", speaker="巡检官"),
+                    dict(id="R2", statement="商行未担保。", anchor_id=a2, delivery="spoken", speaker="巡检官"),
+                ],
+            )],
+            voice_picks=[
+                dict(requirement_id="R1", source_id=p1),
+                dict(requirement_id="R2", source_id=p2),
+            ],
+        )
+
+    # 1) Overlap merge > 15s at standard cap=15 (and barely over cap, e.g. +0.15s: never relax 15s cap).
+    with pytest.raises(route.PickErrors) as exc1_std:
+        route.prepare(_base([parent_ref], ref1, ref2, ref1, ref2), novel, choices, 15, 680)
+    assert exc1_std.value.issues[0][0] == "voice_unrepresentable"
+    barely_over_cap = lpt._estimate_duration(novel[choices[ref1][0]:choices[ref2][1]]) - 0.15
+    assert barely_over_cap > 0
+    with pytest.raises(route.PickErrors) as exc1:
+        route.prepare(_base([parent_ref], ref1, ref2, ref1, ref2), novel, choices, barely_over_cap, 680)
+    assert exc1.value.issues[0][0] == "voice_unrepresentable"
+
+    # 2) Comma-adjacent merge > 15s at cap=15 is rejected fail-closed.
+    adj_left = "值班记录员仔细核对了东侧仓库近三个月全部出入库单据的签收日期与经手印鉴"
+    adj_right = "同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单"
+    adj_quote = adj_left + "，" + adj_right
+    adj_novel = "值班记录员汇报：“" + adj_quote + "”"
+    _, adj_choices = lpt._source_menu(adj_novel, 15)
+    adj_parent = next(k for k, (s, e) in adj_choices.items() if adj_novel[s:e] == adj_quote)
+    adj_r1 = next(k for k, (s, e) in adj_choices.items() if adj_novel[s:e] == adj_left)
+    adj_r2 = next(k for k, (s, e) in adj_choices.items() if adj_novel[s:e] == adj_right)
+    adj_s1 = dict(
+        characters=["值班记录员"],
+        events=[dict(id="E1", summary="值班记录员汇报核查情况。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="值班记录员核对单据并复查岗哨。",
+            source_ids=[adj_parent],
+            requirements=[
+                dict(id="R1", statement="核对入库单据。", anchor_id=adj_r1, delivery="spoken", speaker="值班记录员"),
+                dict(id="R2", statement="复查岗哨登记。", anchor_id=adj_r2, delivery="spoken", speaker="值班记录员"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=adj_r1),
+            dict(requirement_id="R2", source_id=adj_r2),
+        ],
+    )
+    with pytest.raises(route.PickErrors) as exc_adj:
+        route.prepare(adj_s1, adj_novel, adj_choices, 15, 680)
+    assert exc_adj.value.issues[0][0] == "voice_unrepresentable"
+
+    # 3) Directly picking "仅来源" whole segment is rejected (without falsely claiming overlap merge).
+    with pytest.raises(route.PickErrors) as exc2:
+        route.prepare(_base([parent_ref], ref1, ref2, parent_ref, parent_ref), novel, choices, 15, 680)
+    assert exc2.value.issues[0][0] == "voice_unrepresentable"
+    assert "重叠合并" not in exc2.value.issues[0][2] and "同组可选" in exc2.value.issues[0][2]
+
+    # 4) Switching voice_picks to ref3 without syncing anchor_id triggers voice_missing_anchor.
+    with pytest.raises(route.PickErrors) as exc3:
+        route.prepare(_base([parent_ref], ref1, ref2, ref3, ref3), novel, choices, 15, 680)
+    assert {c for c, _, _ in exc3.value.issues} == {"voice_missing_anchor"}
+
+    # 5) Syncing anchor_id & voice_picks to ref3 without parent_ref or ref3 in fact.source_ids fails closed.
+    with pytest.raises((route.PickErrors, route.VoiceCompileError)) as exc4:
+        route.prepare(_base([ref1], ref3, ref3, ref3, ref3), novel, choices, 15, 680)
+    if isinstance(exc4.value, route.PickErrors):
+        assert "voice_outside_fact" in {c for c, _, _ in exc4.value.issues}
+    else:
+        assert exc4.value.code == "anchor_outside_fact"
+
+    # 6) Large group (>6 candidates) caps displayed alternatives at 6 with 等共N项 suffix.
+    big_menu = dict(choices)
+    base_span = choices[ref3]
+    for extra_idx in range(10, 18):
+        big_menu[f"{parent_ref}.{extra_idx}"] = (base_span[0], base_span[1] - (extra_idx - 9))
+    with pytest.raises(route.PickErrors) as exc_many:
+        route.prepare(_base([parent_ref], ref1, ref2, ref1, ref2), novel, big_menu, 15, 680)
+    many_reason = exc_many.value.issues[0][2]
+    assert "等共" in many_reason and "项；" in many_reason
+
+
+def test_t7_fact_prompt_bounds_positive_rules_and_example_schema():
+    assert len(route.FACT_PROMPT) < 1800
+    assert len(route.BEAT_PROMPT) <= 2200
+    assert "同组择一选用" in route.FACT_PROMPT
+    assert "重叠或逗号相邻" in route.FACT_PROMPT
+    assert "共用同一合法编号" in route.FACT_PROMPT
+    assert "仅来源" in route.FACT_PROMPT
+    assert "可拆" not in route.FACT_PROMPT
+    forbidden_negatives = ("严禁", "禁止", "不得", "不要", "不可", "不能", "勿", "避免", "拒绝", "无需")
+    for word in forbidden_negatives:
+        assert word not in route.FACT_PROMPT, f"forbidden negative word found in FACT_PROMPT: {word}"
+    example = json.loads(route.FACT_PROMPT[route.FACT_PROMPT.index("{"):])
+    route._shape(example, route.FACT_SCHEMA["schema"], "example")
+
+
+def test_t8_source_menu_choices_invariance_on_anonymous_long_quote():
+    novel, intro, quote_body, menu_text, choices, parent_ref, alts = _long_quote_fixture()
+    assert f"{parent_ref} 仅来源 {quote_body}" in menu_text
+    assert alts == [f"{parent_ref}.{i}" for i in range(1, len(alts) + 1)]
+    for key, (start, end) in choices.items():
+        assert 0 <= start < end <= len(novel)
+        excerpt = novel[start:end]
+        assert excerpt == excerpt.strip()
+        if key in alts:
+            sec = float(lpt._estimate_duration(excerpt))
+            assert sec <= 15.01
+            assert f"  或 {key} {sec:.1f}s {excerpt}" in menu_text
+    intro_ref = next(k for k, (s, e) in choices.items() if novel[s:e] == intro)
+    assert f"{intro_ref} 仅来源" not in menu_text
+

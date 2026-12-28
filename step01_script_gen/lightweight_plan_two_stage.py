@@ -2023,7 +2023,7 @@ def _build_stage2_prompt(
     return prompt
 
 
-def _stage2_feedback_groups(problems: list[dict]) -> list[str]:
+def _stage2_feedback_groups(problems: list[dict], *, max_reason_len: int = 160) -> list[str]:
     """Keep all distinct findings. Bound free text, never the number of paths."""
     groups: dict[str, dict[tuple[str, str, str], None]] = {}
     for p in problems:
@@ -2048,7 +2048,17 @@ def _stage2_feedback_groups(problems: list[dict]) -> list[str]:
             continue
         lines.append(f"[{code}] ×{len(groups[code])}")
         for path, identity, reason in groups[code]:
-            excerpt = reason if len(reason) <= 160 else reason[:112] + "…" + reason[-47:]
+            if max_reason_len > 0 and len(reason) > max_reason_len:
+                if max_reason_len == 160:
+                    excerpt = reason[:112] + "…" + reason[-47:]
+                elif max_reason_len <= 4:
+                    excerpt = reason[:max_reason_len]
+                else:
+                    tail = min(80, max_reason_len // 4)
+                    head = max_reason_len - tail - 1
+                    excerpt = reason[:head] + "…" + reason[-tail:]
+            else:
+                excerpt = reason
             lines.append(f"- {path} {identity} {excerpt}".rstrip())
     return lines
 
@@ -2070,10 +2080,11 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
             lines.append("依据原文表修正来源、信息义务或声音选材，保留全部关键信息和人物归属。返回完整 Stage 1 JSON。")
             if _code_set(problems) & {"voice_unrepresentable", "BUDGET_INFEASIBLE"}:
                 lines.append("保留完整事实来源和逐字原文。备选仅供重新划分独立义务，先核实语义充分性，再同步选锚点和声段。"
-                             "每项单一载体，仅可见动作可独立归画面，抽象意义保留声音。重叠或逗号相邻按整体计时。")
+                             "每项单一载体，仅可见动作可独立归画面，抽象意义保留声音。重叠或逗号相邻按整体计时。"
+                             "同组多项义务可共用同一合法编号，并同步更新 fact.source_ids 与 anchor_id。")
         else:
             lines.append("固定声音与事实保持原样，只修订镜头及其编号绑定。返回完整 Stage 2 JSON。")
-        lines.extend(_stage2_feedback_groups(problems)[1:])
+        lines.extend(_stage2_feedback_groups(problems, max_reason_len=800)[1:])
         return "\n".join(lines)
     if stage1:
         lines.append("事实尚未锁定。依据原文和下列路径修正问题，保留有效内容与全部关键信息，输出完整 Stage 1 JSON。")
