@@ -178,16 +178,133 @@ def _check_picks(novel, picks, owners):
     return selected
 
 
+_RUN_GAP_CHARS = " ，,、\r\n\t　"
+
+
+def _spans_merge_in_run(novel: str, left: Span, right: Span) -> tuple[bool, str]:
+    """Single source of truth for compiler run merging/adjacency classification."""
+    if right.start < left.end:
+        return True, "overlap"
+    gap = novel[left.end:right.start]
+    if (not gap.strip(_RUN_GAP_CHARS)
+            and not is_sentence_end_terminated(novel[left.start:right.start])):
+        return True, "comma_adjacent"
+    return False, "disjoint"
+
+
+def _evaluate_merged_span(novel: str, span: Span, *, cap: float,
+                          max_parts: int = 4) -> tuple[bool, int, float]:
+    if not (isinstance(span, Span) and type(span.start) is int and type(span.end) is int
+            and 0 <= span.start < span.end <= len(novel)):
+        return False, 0, 0.0
+    text = novel[span.start:span.end]
+    if not norm_carrier_text(text):
+        return False, 0, 0.0
+    estimate = float(_estimate_duration(text))
+    if not estimate > 0:
+        return False, 0, 0.0
+    if estimate <= cap + 0.01:
+        return True, 1, estimate
+    cuts = find_legal_split(text, cap=cap, max_parts=max_parts, source_spans=True)
+    if not cuts:
+        return False, 0, estimate
+    parts = 0
+    for left, right in cuts:
+        body = novel[span.start + left:span.start + right]
+        seconds = float(_estimate_duration(body))
+        if not norm_carrier_text(body) or not 0 < seconds <= cap + 0.01:
+            return False, 0, estimate
+        parts += 1
+    return True, parts, estimate
+
+
+def evaluate_span_pair_compatibility(novel: str, span_a: Span, span_b: Span, *,
+                                     cap: float, max_parts: int = 4) -> dict:
+    """Read-only pure query: would compiling these two spans together be legal?
+
+    Mirrors `_voice_runs` + `compile_voice_units` part validation exactly, so the
+    menu/timing diagnostics and the compiler can never disagree.
+    """
+    left, right = sorted((span_a, span_b))
+    merges, merge_kind = _spans_merge_in_run(novel, left, right)
+    if not merges:
+        ok_a, parts_a, _ = _evaluate_merged_span(novel, left, cap=cap, max_parts=max_parts)
+        ok_b, parts_b, _ = _evaluate_merged_span(novel, right, cap=cap, max_parts=max_parts)
+        compatible = ok_a and ok_b
+        return {
+            "compatible": compatible,
+            "relation": "disjoint_separate" if compatible else "merged_overflow",
+            "merge_kind": "disjoint",
+            "merged_span": None,
+            "merged_sec": None,
+            "split_parts": parts_a + parts_b if compatible else 0,
+        }
+    merged = Span(left.start, max(left.end, right.end))
+    ok, parts, seconds = _evaluate_merged_span(novel, merged, cap=cap, max_parts=max_parts)
+    return {
+        "compatible": ok,
+        "relation": "merged_legal" if ok else "merged_overflow",
+        "merge_kind": merge_kind,
+        "merged_span": merged,
+        "merged_sec": seconds,
+        "split_parts": parts if ok else 0,
+    }
+
+
+def menu_group_compatibility(novel: str, menu: dict[str, tuple[int, int]], *,
+                             cap: float, max_parts: int = 4) -> dict[str, dict]:
+    """Per-group read-only compatibility map for menu keys carrying decimal alternatives."""
+    groups: dict[str, list[str]] = {}
+    for key in menu:
+        base, dot, suffix = key.partition(".")
+        if dot and suffix.isdigit():
+            groups.setdefault(base, []).append(key)
+    report: dict[str, dict] = {}
+    for base, alt_keys in groups.items():
+        def menu_pos(key: str) -> tuple[int, int, int]:
+            start, end = menu[key]
+            return (start, end, int(key.split(".", 1)[1]))
+
+        ordered_alts = sorted(alt_keys, key=menu_pos)
+        group_keys = ([base] if base in menu else []) + ordered_alts
+        single_keys = [
+            key for key in group_keys
+            if float(_estimate_duration(novel[menu[key][0]:menu[key][1]])) <= cap + 0.01
+        ]
+        overflow_pairs = []
+        legal_pairs = []
+        for i, left_key in enumerate(ordered_alts):
+            for right_key in ordered_alts[i + 1:]:
+                result = evaluate_span_pair_compatibility(
+                    novel, Span(*menu[left_key]), Span(*menu[right_key]),
+                    cap=cap, max_parts=max_parts,
+                )
+                entry = {
+                    "left": left_key,
+                    "right": right_key,
+                    "relation": result["relation"],
+                    "merge_kind": result["merge_kind"],
+                    "merged_sec": result["merged_sec"],
+                    "split_parts": result["split_parts"],
+                }
+                (legal_pairs if result["compatible"] else overflow_pairs).append(entry)
+        report[base] = {
+            "alternatives": ordered_alts,
+            "single_keys": single_keys,
+            "legal_pairs": legal_pairs,
+            "overflow_pairs": overflow_pairs,
+        }
+    return report
+
+
 def _voice_runs(novel, selected):
     """Combine shared coverage before timing. Never turn one comma into two shots."""
     runs = []
     for span, identity, ids in sorted(selected):
         if runs:
             prev, prior_identity, prior_ids = runs[-1]
-            gap = novel[prev.end:span.start]
-            adjacent = (not gap.strip(" ，,、\r\n\t　")
-                        and not is_sentence_end_terminated(novel[prev.start:span.start]))
-            if span.start < prev.end or adjacent:
+            merges, _kind = _spans_merge_in_run(novel, prev, span)
+            if merges:
                 _require(identity == prior_identity, "voice_source_conflict", ids[0])
                 runs.pop()
                 span = Span(prev.start, max(prev.end, span.end))

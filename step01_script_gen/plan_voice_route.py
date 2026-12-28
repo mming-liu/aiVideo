@@ -11,7 +11,7 @@ from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidenc
 from step01_script_gen.timecode import _estimate_duration
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError, compile_voice_units,
-    source_union,
+    evaluate_span_pair_compatibility, source_union,
 )
 
 ENV = "LIGHTWEIGHT_PLAN_VOICE_LOCK"
@@ -70,7 +70,7 @@ spoken 和 inner_monologue 的 anchor_id 与 source_id 同在同一次闭合引�
 id 全章唯一，statement 是这项信息，anchor_id 是能证明它的最小充分原文编号，落在本事实完整来源内。
 delivery 选 spoken（台词）、inner_monologue（内心独白）、narration（旁白）、visual（仅凭动作结果可见），speaker 为台词或内心独白的角色名，其余填空串。
 voice_picks 为每项 narration、spoken、inner_monologue 各写一次 requirement_id、source_id，仅 visual 免选。选能完整覆盖该锚点的独立原文，台词与内心独白取引号内原话。
-原文表 @编号 为整段，带小数点的是同组可选摘录，同组择一选用；重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号。voice_picks 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段只用于 source_ids 或 visual。
+原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。voice_picks 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段只用于 source_ids 或 visual。
 按原文连续顺序选材，全章声音总估时控制在预算内，优先精炼对白与关键旁白；程序按选材取文与计时。
 本计划需要原文对白。无法用画面独立交代的主张保留声音。
 结构示例（占位值按本章替换，空数组按需填写）
@@ -161,8 +161,9 @@ class Prepared:
 
 
 class PickErrors(VoiceCompileError):
-    def __init__(self, issues):
+    def __init__(self, issues, problems=None):
         self.issues = list(issues)
+        self.problems = list(problems or [])
         code, path, _ = self.issues[0]
         super().__init__(code, path)
 
@@ -170,6 +171,40 @@ class PickErrors(VoiceCompileError):
         head = super().__str__()
         details = "；".join(f"[{c}] {p}: {msg}" for c, p, msg in self.issues[:6])
         return f"{head} {details}" if details else head
+
+
+def _structured_problems(issues, data, menu, novel, cap, *, owner=None):
+    """Attach unified StructuredProblem records to legacy (code, path, reason) tuples."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    out = []
+    for issue in issues or ():
+        code, path, reason = issue[0], issue[1], issue[2]
+        rec = pvr.enrich_problem(
+            {"code": code, "path": path, "reason": reason, "detail": reason,
+             **({"owner": owner} if owner else {})},
+            data if isinstance(data, dict) else None,
+            menu=menu, novel=novel, cap=cap,
+        )
+        out.append(rec)
+    return out
+
+
+def _bind_structured_data(prepared) -> dict:
+    facts = [
+        {
+            "id": f.uid, "event_id": f.event_id,
+            "requirements": [{"id": q.uid} for q in f.requirements],
+        }
+        for f in prepared.lock.facts
+    ]
+    projected = prepared.projected if isinstance(prepared.projected, dict) else {}
+    return {
+        "characters": list(projected.get("characters") or []),
+        "events": list(projected.get("events") or []),
+        "fatal_victims": list(projected.get("fatal_victims") or []),
+        "facts": facts,
+    }
 
 
 def _pick_issues(data, requirements, menu, novel, cap, facts):
@@ -239,9 +274,75 @@ def _pick_issues(data, requirements, menu, novel, cap, facts):
     return issues
 
 
+def _timing_resplit_scope(ids, fact_by_req, fact_sources):
+    fact_ids = list(dict.fromkeys(fact_by_req[uid] for uid in ids if uid in fact_by_req))
+    if not fact_ids:
+        return "；需重拆义务范围：请对照完整事实来源重核义务拆分与独立声段"
+    parts = []
+    for fid in fact_ids:
+        sources = ",".join(fact_sources.get(fid, ())) or "无"
+        parts.append(f"fact_id={fid} source_ids={sources}")
+    return "；需重拆义务范围：" + "；".join(parts)
+
+
+def _legal_pair_candidates(novel, menu, requirements, ids, *, span, group_bases,
+                           source_keys, needs_quote, quotes, cap):
+    anchors = [requirements[uid].anchor for uid in ids if uid in requirements]
+    if not anchors or len(anchors) != len(ids):
+        return []
+    pool = []
+    for key, (start, end) in menu.items():
+        in_group = key.split(".", 1)[0] in group_bases
+        in_sub = span.start <= start < end <= span.end
+        if not (in_group or in_sub or key in source_keys):
+            continue
+        cand = Span(start, end)
+        if float(_estimate_duration(novel[start:end])) > cap + 0.01:
+            continue
+        if needs_quote and not any(q.contains(cand) for q in quotes):
+            continue
+        pool.append((key, cand))
+    precise = []
+    fallback = []
+    for i, (key_a, span_a) in enumerate(pool):
+        for key_b, span_b in pool[i + 1:]:
+            if key_a == key_b:
+                continue
+            compat = evaluate_span_pair_compatibility(novel, span_a, span_b, cap=cap)
+            if not compat["compatible"]:
+                continue
+            left, right = sorted((key_a, key_b), key=lambda k: (menu[k], k))
+            paired = (left, right, compat["relation"])
+            cov_a = sum(1 for anchor in anchors if span_a.contains(anchor))
+            cov_b = sum(1 for anchor in anchors if span_b.contains(anchor))
+            jointly = all(span_a.contains(anchor) or span_b.contains(anchor) for anchor in anchors)
+            if 0 < cov_a < len(anchors) and 0 < cov_b < len(anchors) and jointly:
+                precise.append(paired)
+                continue
+            base_a, dot_a, _suffix_a = key_a.partition(".")
+            base_b, dot_b, _suffix_b = key_b.partition(".")
+            if dot_a and dot_b and base_a == base_b and base_a in group_bases:
+                fallback.append(paired)
+
+    def order(item):
+        left, right, _relation = item
+        return (menu[left], menu[right], left, right)
+
+    if precise:
+        precise.sort(key=order)
+        return [(left, right, relation, False) for left, right, relation in precise[:4]]
+    fallback.sort(key=order)
+    return [(left, right, relation, True) for left, right, relation in fallback[:4]]
+
+
 def _timing_issues(error, data, novel, menu, requirements):
     refs = {p["requirement_id"]: p["source_id"] for p in data["voice_picks"]}
     anchors = {q["id"]: q["anchor_id"] for f in data["facts"] for q in f["requirements"]}
+    fact_by_req = {
+        q["id"]: f["id"]
+        for f in data["facts"] for q in f["requirements"]
+    }
+    fact_sources = {f["id"]: list(f.get("source_ids") or []) for f in data["facts"]}
     quotes = [q_span for q_span, _ in quoted_ranges(novel)]
     total = f"全章声音估时 {error.total:.2f}s / 预算 {error.budget:g}s"
     if error.failed:
@@ -306,6 +407,14 @@ def _timing_issues(error, data, novel, menu, requirements):
                 covers_all = covered_cnt == len(ids)
                 label = f"{key} {duration:.1f}s" + ("(覆盖全部锚点)" if covers_all else "(需同步锚点)")
                 options.append(((not covers_all, key in picked_set, -covered_cnt, start, end), label))
+            pairs = _legal_pair_candidates(
+                novel, menu, requirements, ids, span=span, group_bases=group_bases,
+                source_keys={
+                    key for uid in ids
+                    for key in fact_sources.get(fact_by_req.get(uid, ""), ())
+                },
+                needs_quote=needs_quote, quotes=quotes, cap=error.cap,
+            )
             if options:
                 options.sort(key=lambda item: item[0])
                 cand_text = "、".join(label for _, label in options[:6])
@@ -322,6 +431,24 @@ def _timing_issues(error, data, novel, menu, requirements):
                     f"。同组无合法≤{error.cap:g}s候选，请对照完整事实来源重核义务拆分与独立声段，"
                     "并同步更新 fact.source_ids 与 anchor_id，保留全部关键义务"
                 )
+            if pairs:
+                if any(needs_sync for *_, needs_sync in pairs):
+                    pair_text = "、".join(
+                        f"{left}+{right}" + ("(需同步锚点)" if needs_sync else "")
+                        for left, right, _relation, needs_sync in pairs
+                    )
+                    reason += (
+                        f"。同组合法可分段双选组合：{pair_text}；各组合经编译器兼容性校验，"
+                        "需同步更新对应 fact.source_ids 与各义务 anchor_id 使锚点落入所选摘录，保留全部关键义务"
+                    )
+                else:
+                    pair_text = "、".join(f"{left}+{right}" for left, right, _relation, _sync in pairs)
+                    reason += (
+                        f"。合法可分段双选组合：{pair_text}；各组合经编译器兼容性校验，"
+                        "可按合并与合法句末规则编译并保持全部关键义务"
+                    )
+            if not options and not pairs:
+                reason += _timing_resplit_scope(ids, fact_by_req, fact_sources)
         elif len(ids) == 1 and ids[0] in requirements:
             anchor = requirements[ids[0]].anchor
             single_group = (
@@ -353,6 +480,8 @@ def _timing_issues(error, data, novel, menu, requirements):
             if options:
                 options.sort(key=lambda item: item[0])
                 reason += "。备选 " + "、".join(label for _, label in options[:2])
+            elif error.failed:
+                reason += _timing_resplit_scope(ids, fact_by_req, fact_sources)
         elif not error.failed and len(ids) >= 2:
             options = []
             for key, (start, end) in menu.items():
@@ -503,7 +632,7 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
                               tuple(_span(ref, menu) for ref in f["source_ids"]), tuple(obligations)))
     issues = _pick_issues(data, requirements, menu, novel, cap, facts)
     if issues:
-        raise PickErrors(issues)
+        raise PickErrors(issues, _structured_problems(issues, data, menu, novel, cap))
     picks = []
     for pick in data["voice_picks"]:
         uid = pick["requirement_id"]
@@ -516,7 +645,8 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
             picks=tuple(picks), characters=tuple(data["characters"]), budget_max=budget, shot_cap=cap,
         )
     except VoiceTimingError as exc:
-        raise PickErrors(_timing_issues(exc, data, novel, menu, requirements)) from exc
+        timing_issues = _timing_issues(exc, data, novel, menu, requirements)
+        raise PickErrors(timing_issues, _structured_problems(timing_issues, data, menu, novel, cap)) from exc
     _check(any(u.delivery == DELIVERY_SPOKEN for u in lock.units), "plan_no_dialogue_lines", "voice_picks")
     post_issues = check_voice_event_order(data["events"], lock.units)
     for idx, fv in enumerate(data["fatal_victims"]):
@@ -534,7 +664,7 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
         if fb_ref:
             _span(fb_ref, menu)
     if post_issues:
-        raise PickErrors(post_issues)
+        raise PickErrors(post_issues, _structured_problems(post_issues, data, menu, novel, cap))
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}
     rows = []
     for f in lock.facts:
@@ -549,31 +679,54 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
     return Prepared(lock, projected, snapshot)
 
 
-SEMANTIC_ISSUE_CODES = (
-    "speaker_attribution_error",
-    "negation_polarity_error",
-    "delivery_mode_mismatch",
-    "anchor_omits_key_conclusion",
-    "death_evidence_missing",
+SEMANTIC_DIMENSIONS = ("source_to_fact", "fact_to_requirement", "requirement_to_carrier")
+SEMANTIC_DIMENSION_CODES = {
+    "source_to_fact": (
+        "fact_omits_key_plot", "negation_polarity_error", "death_evidence_missing",
+    ),
+    "fact_to_requirement": (
+        "requirement_omits_key_obligation", "negation_polarity_error", "death_evidence_missing",
+    ),
+    "requirement_to_carrier": (
+        "speaker_attribution_error", "delivery_mode_mismatch",
+        "anchor_omits_key_conclusion", "negation_polarity_error",
+    ),
+}
+SEMANTIC_ISSUE_CODES = tuple(dict.fromkeys(
+    code for dimension in SEMANTIC_DIMENSIONS
+    for code in SEMANTIC_DIMENSION_CODES[dimension]
+))
+SEMANTIC_PROTOCOL_ERROR = "semantic_review_protocol_error"
+SEMANTIC_PROTOCOL_INVALID = "semantic_review_protocol_invalid"
+SEMANTIC_FINDING_FIELDS = (
+    "dimension", "code", "fact_id", "requirement_id",
+    "source_excerpt", "reason", "suggestion",
 )
 
 SEMANTIC_REVIEW_SCHEMA = {"name": "voice_lock_semantic_review", "strict": True, "schema": _obj(
     findings=_many(_obj(
+        dimension={"type": "string", "enum": list(SEMANTIC_DIMENSIONS)},
         code={"type": "string", "enum": list(SEMANTIC_ISSUE_CODES)},
-        requirement_id=_TEXT,
         fact_id=_TEXT,
+        requirement_id=_TEXT,
+        source_excerpt=_TEXT,
         reason=_TEXT,
         suggestion=_TEXT,
     )),
 )}
 
 SEMANTIC_REVIEW_PROMPT = """独立核验已编译的事实来源、必达义务与固定声音，只输出 JSON。
-逐项对照完整事实来源与原文，重点确认四类语义准确性：
-1. 说话人归属准确（speaker_attribution_error）：每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致。
-2. 否定、条件与因果极性准确（negation_polarity_error）：statement 与锚点完整保留原文的否定、条件与转折结论。
-3. 发声方式准确（delivery_mode_mismatch）：出口台词标 spoken，心里想法标 inner_monologue，叙述标 narration，纯可见动作标 visual。
-4. 锚点、复合义务与死亡依据完整（anchor_omits_key_conclusion / death_evidence_missing）：每项锚点及编译声音覆盖该义务核心结论；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息，标为 visual 的义务须能仅由画面锚点独立承载，确定死亡者具备对应死亡依据编号。
-全部核验通过返回 {"findings":[]}；存在语义缺陷时在 findings 中列出具体 requirement_id 或 fact_id、reason 与正向修订依据 suggestion。"""
+按三维度逐项对照本章原文与锁定记录，复核只针对影响剧情推进、因果转折、主体、受事、否定、条件、时间、说话人与载体准确性的实质缺口，装饰性环境描写与重复修饰维持原样：
+1. 维度 source_to_fact（原文 → 核心事实）：核对每条事实是否遗漏主线核心剧情（fact_omits_key_plot）、否定或条件极性（negation_polarity_error）、确定死亡依据（death_evidence_missing）。
+2. 维度 fact_to_requirement（核心事实 → 必达义务）：核对事实内义务是否遗漏关键信息（requirement_omits_key_obligation）、否定或条件极性（negation_polarity_error）、死亡依据（death_evidence_missing）；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息。
+3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致）、delivery_mode_mismatch（出口台词标 spoken，心里想法标 inner_monologue，叙述标 narration，纯可见动作标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖该义务核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。
+每条 finding 必须写全以下 7 个字段：
+dimension 取 source_to_fact / fact_to_requirement / requirement_to_carrier；
+code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attribution_error / delivery_mode_mismatch / anchor_omits_key_conclusion / negation_polarity_error / death_evidence_missing；
+fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；
+source_excerpt 为本章原文中逐字依据片段；reason 为缺陷说明；suggestion 为正向修订依据。
+全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
+{"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
 
 
 def semantic_review_packet(prepared, novel):
@@ -607,40 +760,161 @@ def semantic_review_packet(prepared, novel):
     )
 
 
-def validate_semantic_findings(findings, prepared):
-    """Convert independent semantic-review findings into actionable Stage 1 PickErrors tuples (fail-closed)."""
+def _normalized_excerpt_text(text) -> str:
+    return "".join(str(text or "").split())
+
+
+def _protocol_issue(path: str, reason: str):
+    return (SEMANTIC_PROTOCOL_ERROR, path, reason)
+
+
+def _semantic_finding_errors(item: dict, facts: dict, req_owner: dict,
+                             normalized_novel: str | None) -> list[str]:
+    errors: list[str] = []
+    for field in SEMANTIC_FINDING_FIELDS:
+        if field not in item:
+            errors.append(f"缺少必填字段 {field}")
+    dimension = item.get("dimension")
+    code = item.get("code")
+    fact_id = item.get("fact_id")
+    requirement_id = item.get("requirement_id")
+    if "dimension" in item and dimension not in SEMANTIC_DIMENSIONS:
+        errors.append(f"dimension={dimension!r} 不属于 {list(SEMANTIC_DIMENSIONS)}")
+    if "code" in item and code not in SEMANTIC_ISSUE_CODES:
+        errors.append(f"code={code!r} 不属于 SEMANTIC_ISSUE_CODES")
+    if (
+        isinstance(dimension, str) and dimension in SEMANTIC_DIMENSIONS
+        and isinstance(code, str) and code in SEMANTIC_ISSUE_CODES
+        and code not in SEMANTIC_DIMENSION_CODES[dimension]
+    ):
+        errors.append(f"code={code} 与 dimension={dimension} 不匹配")
+    if "fact_id" in item:
+        if not isinstance(fact_id, str) or not fact_id.strip():
+            errors.append("fact_id 须为非空锁定事实编号")
+        elif fact_id not in facts:
+            errors.append(f"fact_id={fact_id!r} 不在锁定事实集合中")
+    if "requirement_id" in item:
+        if not isinstance(requirement_id, str):
+            errors.append("requirement_id 须为字符串")
+        elif not requirement_id:
+            if dimension in ("fact_to_requirement", "requirement_to_carrier"):
+                errors.append(f"维度 {dimension} 须填写非空 requirement_id")
+        elif requirement_id not in req_owner:
+            errors.append(f"requirement_id={requirement_id!r} 不在锁定义务集合中")
+        elif isinstance(fact_id, str) and fact_id in facts and req_owner[requirement_id] != fact_id:
+            errors.append(f"requirement_id={requirement_id} 不属于事实 {fact_id}")
+    for field in ("source_excerpt", "reason", "suggestion"):
+        if field not in item:
+            continue
+        value = item.get(field)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{field} 须为非空字符串")
+    if isinstance(item.get("source_excerpt"), str) and item["source_excerpt"].strip() and normalized_novel is not None:
+        excerpt = _normalized_excerpt_text(item["source_excerpt"])
+        if not excerpt or excerpt not in normalized_novel:
+            errors.append("source_excerpt 不在本章原文中")
+    return errors
+
+
+def validate_semantic_findings(findings, prepared, *, novel_text=None):
+    """Strictly convert independent semantic-review findings into Stage 1 or protocol issues.
+
+    A protocol violation never turns into a fabricated Stage 1 defect and never
+    equals a legal empty `[]`; every invalid payload yields
+    `semantic_review_protocol_error` with owner `semantic_review`.
+    """
     if findings is None:
-        return []
+        return [_protocol_issue("semantic_review", "语义复核返回空载荷，缺少 findings 数组")]
     if not isinstance(findings, (list, tuple)):
-        return [(
-            "stage1_semantic_insufficient",
+        return [_protocol_issue(
             "semantic_review",
-            f"语义复核返回格式无效（期望数组，实际为 {type(findings).__name__}）",
+            f"语义复核返回格式无效（期望 findings 数组，实际为 {type(findings).__name__}）",
         )]
     if not findings:
         return []
-    fact_ids = {f.uid for f in prepared.lock.facts}
-    req_ids = {q.uid for f in prepared.lock.facts for q in f.requirements}
-    issues = []
+    facts = {f.uid: f for f in prepared.lock.facts}
+    req_owner = {q.uid: f.uid for f in prepared.lock.facts for q in f.requirements}
+    normalized_novel = (
+        _normalized_excerpt_text(novel_text) if isinstance(novel_text, str) else None
+    )
+    protocol: list[tuple] = []
+    issues: list[tuple] = []
     for idx, item in enumerate(findings):
+        path = f"finding[{idx}]"
         if not isinstance(item, dict):
-            issues.append((
-                "stage1_semantic_insufficient",
-                f"finding[{idx}]",
-                f"语义复核条目格式无效（期望对象，实际为 {type(item).__name__}）",
+            protocol.append(_protocol_issue(
+                path, f"语义复核条目格式无效（期望对象，实际为 {type(item).__name__}）",
             ))
             continue
-        code = str(item.get("code") or "stage1_semantic_insufficient").strip()
-        if code not in SEMANTIC_ISSUE_CODES:
-            code = "stage1_semantic_insufficient"
-        target = str(item.get("requirement_id") or item.get("fact_id") or f"finding[{idx}]").strip()
-        if target not in req_ids and target not in fact_ids:
-            target = str(item.get("path") or f"finding[{idx}]").strip()
-        reason = str(item.get("reason") or item.get("detail") or "语义复核未通过，请对照完整事实来源重核锚点、说话人与发声方式").strip()
-        suggestion = str(item.get("suggestion") or "").strip()
-        full_msg = f"{reason}。修订依据：{suggestion}" if suggestion else reason
+        errors = _semantic_finding_errors(item, facts, req_owner, normalized_novel)
+        if errors:
+            protocol.append(_protocol_issue(path, "；".join(errors)))
+            continue
+        dimension = str(item["dimension"])
+        code = str(item["code"])
+        fact_id = str(item["fact_id"])
+        requirement_id = str(item["requirement_id"])
+        target = requirement_id or fact_id
+        reason = str(item["reason"]).strip()
+        suggestion = str(item["suggestion"]).strip()
+        excerpt = str(item["source_excerpt"]).strip()
+        full_msg = (
+            f"[{dimension}/{code}] {reason}。原文依据：「{excerpt}」。修订依据：{suggestion}"
+        )
         issues.append((code, target, full_msg))
+    if protocol:
+        return protocol
     return issues
+
+
+def evaluate_semantic_review_payload(
+    payload, prepared, *, novel_text=None, allow_bare_list: bool = True,
+) -> dict:
+    """Strictly classify semantic-review output into protocol errors, findings, or legal empty.
+
+    Accepts an explicit `{"findings": [...]}` dict; bare list/tuple findings are
+    accepted only for callable reviewers (`allow_bare_list=True`).  LLM output
+    must be a dict, so anything else (including a bare `[]`) is a protocol
+    error, never a legal empty pass.
+    """
+    if isinstance(payload, dict):
+        if "findings" not in payload:
+            return {
+                "protocol_errors": [_protocol_issue("semantic_review", "语义复核载荷缺少 findings 数组")],
+                "issues": [], "is_legal_empty": False,
+            }
+        findings = payload.get("findings")
+        if not isinstance(findings, list):
+            return {
+                "protocol_errors": [_protocol_issue(
+                    "semantic_review",
+                    f"findings 须为数组，实际为 {type(findings).__name__}",
+                )],
+                "issues": [], "is_legal_empty": False,
+            }
+    elif isinstance(payload, (list, tuple)) and allow_bare_list:
+        findings = list(payload)
+    elif payload is None:
+        return {
+            "protocol_errors": [_protocol_issue("semantic_review", "语义复核返回空载荷")],
+            "issues": [], "is_legal_empty": False,
+        }
+    else:
+        return {
+            "protocol_errors": [_protocol_issue(
+                "semantic_review",
+                f"语义复核载荷须为含 findings 数组的对象，实际为 {type(payload).__name__}",
+            )],
+            "issues": [], "is_legal_empty": False,
+        }
+    validated = validate_semantic_findings(findings, prepared, novel_text=novel_text)
+    protocol = [item for item in validated if item[0] == SEMANTIC_PROTOCOL_ERROR]
+    if protocol:
+        return {"protocol_errors": protocol, "issues": [], "is_legal_empty": False}
+    return {
+        "protocol_errors": [], "issues": list(validated),
+        "is_legal_empty": not validated,
+    }
 
 
 def beat_context(prepared, novel=""):
@@ -687,14 +961,26 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
     """Two-phase declared-index binder: separate existence/duplicate/missing/order/event/type/joint coverage."""
     _shape(data, BEAT_SCHEMA["schema"], "stage2")
     locked_facts = {f.uid for f in prepared.lock.facts}
+    _bind_cap = None
+    try:
+        from step01_script_gen.plan_feasibility import active_shot_cap
+        _bind_cap = active_shot_cap()
+    except Exception:  # noqa: BLE001 - cap only feeds evidence text
+        _bind_cap = None
     if data["unsupported_fact_ids"]:
         bad_ids = [fid for fid in data["unsupported_fact_ids"] if fid not in locked_facts]
         if bad_ids:
-            raise PickErrors([(
+            _issues = [(
                 "stage2_unsupported_fact_id_invalid",
                 "unsupported_fact_ids",
                 f"unsupported_fact_ids 含未知编号 {bad_ids}；合法事实编号：{', '.join(sorted(locked_facts))}，全部支持填 []",
-            )])
+            )]
+            raise PickErrors(
+                _issues,
+                _structured_problems(
+                    _issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
+                ),
+            )
         raise VoiceCompileError("voice_contract_unsupported", ",".join(data["unsupported_fact_ids"])[:180])
     refs = {q.uid: [] for f in prepared.lock.facts for q in f.requirements}
     req_meta = {q.uid: (f.event_id, q.delivery, q.speaker, q.anchor)
@@ -933,7 +1219,12 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     f"hook_voice_ids 错误值 {vid!r} 不存在；合法 spoken 编号：{', '.join(legal_spoken_vids) or '无'}，若无需指定对白则填 []",
                 ))
     if issues:
-        raise PickErrors(issues)
+        raise PickErrors(
+            issues,
+            _structured_problems(
+                issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
+            ),
+        )
     return dict(shot_beats=beats, dialogue_lines=lines, narration_lines=narrations,
                 beat_fatal_victims=deaths, end_hook=data["end_hook"],
                 hook_spoken=[mounted_spoken[v] for v in hooks],

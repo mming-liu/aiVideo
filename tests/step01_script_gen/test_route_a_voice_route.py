@@ -81,9 +81,9 @@ def test_fresh_production_plan_budget_and_preset_readback(records, tmp_path, mon
     assert restored["voice_index"] == bundle["voice_index"] and budget.total_model_calls == 2
     monkeypatch.setenv(route.ENV, "1")
     limited = _Svc([first])
-    with pytest.raises(production.CallBudgetExhausted):
+    with pytest.raises(ValueError, match="planning_budget_insufficient"):
         production.prepare_frozen_plan(novel, service=limited, budget=production.CallBudget(1))
-    assert len(limited.requests) == 1
+    assert len(limited.requests) == 0
 
 
 def test_nested_wire_examples_and_misplaced_requirements(records):
@@ -711,30 +711,38 @@ def test_wp3_semantic_reviewer_blocks_all_four_semantic_classes(records):
         if len(seen_packets) == 1:
             return [
                 {
+                    "dimension": "requirement_to_carrier",
                     "code": "speaker_attribution_error",
                     "requirement_id": "B",
                     "fact_id": "F",
+                    "source_excerpt": "只有复核完成后才能放行。",
                     "reason": "说话人误归给名册内另一角色，需按原文核对归属",
                     "suggestion": "改为实际发声者值班员",
                 },
                 {
+                    "dimension": "requirement_to_carrier",
                     "code": "negation_polarity_error",
                     "requirement_id": "C",
                     "fact_id": "F",
+                    "source_excerpt": "此前从未有船获准通行。",
                     "reason": "否定极性翻转，漏掉从未二字",
                     "suggestion": "保留此前从未获准通行的否定结论",
                 },
                 {
+                    "dimension": "requirement_to_carrier",
                     "code": "delivery_mode_mismatch",
                     "requirement_id": "B",
                     "fact_id": "F",
+                    "source_excerpt": "只有复核完成后才能放行。",
                     "reason": "出口对白误标为内心独白",
                     "suggestion": "改为 spoken",
                 },
                 {
+                    "dimension": "requirement_to_carrier",
                     "code": "anchor_omits_key_conclusion",
                     "requirement_id": "C",
                     "fact_id": "F",
+                    "source_excerpt": "此前从未有船获准通行。",
                     "reason": "锚点遗漏关键结论，需补全来源句",
                     "suggestion": "改选含完整结论的原文编号",
                 },
@@ -762,18 +770,20 @@ def test_wp3_llm_semantic_review_closed_loop_fail_closed_and_archive_rounds(reco
 
     # Fail-closed: non-dict item inside findings or non-list findings MUST NOT return [].
     bad_item_issues = route.validate_semantic_findings(["speaker is wrong"], prepared)
-    assert bad_item_issues and bad_item_issues[0][0] == "stage1_semantic_insufficient"
+    assert bad_item_issues and bad_item_issues[0][0] == "semantic_review_protocol_error"
     bad_type_issues = route.validate_semantic_findings("not_a_list", prepared)
-    assert bad_type_issues and bad_type_issues[0][0] == "stage1_semantic_insufficient"
+    assert bad_type_issues and bad_type_issues[0][0] == "semantic_review_protocol_error"
 
     # Unified env-driven activation across prepare_frozen_plan (even with non-None service) + archive round monotonicity.
     monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
     reject_review = {
         "findings": [
             {
+                "dimension": "requirement_to_carrier",
                 "code": "speaker_attribution_error",
                 "requirement_id": "B",
                 "fact_id": "F",
+                "source_excerpt": "只有复核完成后才能放行。",
                 "reason": "名册内说话人归属错误",
                 "suggestion": "核对原文发声者",
             }
@@ -1429,7 +1439,7 @@ def test_t6_fail_closed_rejections_no_cap_relaxation_and_sync_guards():
 def test_t7_fact_prompt_bounds_positive_rules_and_example_schema():
     assert len(route.FACT_PROMPT) < 1800
     assert len(route.BEAT_PROMPT) <= 2200
-    assert "同组择一选用" in route.FACT_PROMPT
+    assert "菜单标明可分段并选的无重叠摘录可分别选用" in route.FACT_PROMPT
     assert "重叠或逗号相邻" in route.FACT_PROMPT
     assert "共用同一合法编号" in route.FACT_PROMPT
     assert "仅来源" in route.FACT_PROMPT
@@ -1459,9 +1469,11 @@ def test_t8_source_menu_choices_invariance_on_anonymous_long_quote():
 
 def _sem_reject_finding(reason="名册内说话人归属与本镜来源不符", suggestion="按原文核对发声者并保留修订依据"):
     return {
+        "dimension": "requirement_to_carrier",
         "code": "speaker_attribution_error",
         "requirement_id": "B",
         "fact_id": "F",
+        "source_excerpt": "只有复核完成后才能放行。",
         "reason": reason,
         "suggestion": suggestion,
     }
@@ -1670,9 +1682,9 @@ def test_r12_sem_reselect_guard_malformed_second_review_fails_closed(records, mo
     reject_review = {"findings": [_sem_reject_finding()]}
     result, svc = _run(novel, bad, first, reject_review, first, {"findings": "bad"}, second)
     assert result["executable"] is False
-    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert result["failure"]["code"] == "semantic_review_protocol_invalid"
     assert len(svc.requests) == 5
-    assert "stage1_semantic_insufficient" in result["acceptance"]["codes"]
+    assert "semantic_review_protocol_error" in result["acceptance"]["codes"]
     assert records[-1]["next_action"] == "stop"
 
 
@@ -1681,10 +1693,39 @@ def test_r12_sem_reselect_guard_budget_cap_blocks_side_channel(records, monkeypa
     novel, first, second = _case()
     bad = _det_invalid_stage1(first)
     reject_review = {"findings": [_sem_reject_finding()]}
+    # Preflight stops before sending the 4th call: after 3 sends only 1 call remains,
+    # while the next Stage 1 request must reserve Stage 1 + review + Stage 2 (3 calls).
     svc = _Svc([bad, first, reject_review, first, {"findings": []}, second])
     budget = production.CallBudget(max_total_calls=4)
+    result, _ = _run_with_precheck_budget(novel, svc, budget)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "planning_budget_insufficient"
+    assert result["revision"]["stop_reason"] == "planning_budget_insufficient"
+    assert len(svc.requests) == 3
+    assert budget.total_model_calls == 3
+
+
+def _run_with_precheck_budget(novel, svc, budget):
+    from step01_script_gen import lightweight_plan as lw
+
+    wrapped = production._BudgetedTextService(svc, budget, kind="lightweight_plan")
+    result = lw.generate_lightweight_outline_result(
+        novel, service=wrapped, budget_max=None,
+        remaining_calls_fn=lambda: budget.remaining,
+    )
+    return result, svc
+
+
+def test_budgeted_service_still_hard_rejects_exhaustion_without_side_channel():
+    novel, first, second = _case()
+    budget = production.CallBudget(max_total_calls=1)
+    inner = _Svc([first, second])
+    wrapped = production._BudgetedTextService(inner, budget, kind="lightweight_plan")
+    from _text_gen import TextGenerationRequest
+
+    req = TextGenerationRequest(system_prompt="s", user_prompt="u", max_tokens=8)
+    assert wrapped.generate(req).success is True
     with pytest.raises(production.CallBudgetExhausted):
-        production.prepare_frozen_plan(novel, service=svc, budget=budget)
-    assert len(svc.requests) == 4
-    assert budget.total_model_calls == 4
+        wrapped.generate(req)
+    assert len(inner.requests) == 1 and budget.total_model_calls == 1
 

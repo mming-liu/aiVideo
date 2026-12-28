@@ -620,6 +620,7 @@ def prepare_frozen_plan(
             "known_characters": known_characters,
             "character_address_forms": character_address_forms,
             "semantic_reviewer": semantic_reviewer,
+            "remaining_calls_fn": (lambda: budget.remaining) if budget is not None else None,
         }
         if chapter_budget_sec is not None:
             outline_kwargs["budget_max"] = chapter_budget_sec

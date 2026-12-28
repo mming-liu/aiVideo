@@ -938,6 +938,327 @@ def plan_episodes(
     }
 
 
+def _diagnose_voice_only_units(
+    events: list[str],
+    buckets: list[list[dict]],
+    voice_map: dict[tuple[str, str], dict],
+    *,
+    visual_beat_sec: float,
+) -> tuple[list[dict], float]:
+    units: list[dict] = []
+    total_voice = 0.0
+    for ei, (ev_summary, ev_beats) in enumerate(zip(events, buckets)):
+        voice_sec = 0.0
+        dialogue = narration = 0
+        for beat in ev_beats:
+            cost = _estimate_beat_cost(beat, voice_map, visual_beat_sec=visual_beat_sec)
+            if cost["kind"] == "dialogue":
+                dialogue += 1
+                voice_sec += float(cost["voice_sec"])
+            elif cost["kind"] == "narration":
+                narration += 1
+                voice_sec += float(cost["voice_sec"])
+        total_voice += voice_sec
+        units.append({
+            "event_index": int(ei),
+            "event_summary": ev_summary,
+            "beats": [],
+            "split_voice_units": {},
+            "beat_uids": [],
+            "voice_sec": round(voice_sec, 3),
+            "visual_sec": round(float(DEFAULT_EVENT_BOUNDARY_SEC), 3),
+            "est_sec": round(voice_sec + float(DEFAULT_EVENT_BOUNDARY_SEC), 3),
+            "dialogue_count": dialogue,
+            "narration_count": narration,
+            "split_origin": False,
+        })
+    return units, round(total_voice, 3)
+
+
+def _visual_fact_uids(plan: dict, view: dict) -> set[str]:
+    modes = plan.get("fact_carrier_modes")
+    if not isinstance(modes, dict):
+        locks = plan.get("fact_locks")
+        modes = {
+            k: (v.get("carrier_mode") if isinstance(v, dict) else "")
+            for k, v in (locks or {}).items()
+        } if isinstance(locks, dict) else {}
+    visual = {str(k) for k, mode in modes.items() if mode == "visual"}
+    if visual:
+        return visual
+    contract = plan.get("voice_contract")
+    if isinstance(contract, dict):
+        stage1 = contract.get("stage1") if isinstance(contract.get("stage1"), dict) else {}
+        fact_uids = {
+            str(row.get("id") or ""): f"f{i:02d}"
+            for i, row in enumerate(stage1.get("facts") or (), 1) if isinstance(row, dict)
+        }
+        for row in stage1.get("facts") or ():
+            if not isinstance(row, dict):
+                continue
+            reqs = row.get("requirements") or ()
+            if reqs and all(isinstance(q, dict) and q.get("delivery") == "visual" for q in reqs):
+                uid = fact_uids.get(str(row.get("id") or ""))
+                if uid:
+                    visual.add(uid)
+    return visual
+
+
+def _diagnose_essential_beat_uids(plan: dict, view: dict, voice_map: dict[tuple[str, str], dict]) -> set[str]:
+    essential: set[str] = set()
+    for beat in view.get("beats") or ():
+        ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+        kind = str(ref.get("kind") or pc.KIND_VISUAL)
+        uid = str(ref.get("uid") or "")
+        if kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION) and (kind, uid) in voice_map:
+            essential.add(str(beat.get("uid") or ""))
+    visual_facts = _visual_fact_uids(plan, view)
+    for binding in view.get("fact_bindings") or ():
+        if not isinstance(binding, dict) or str(binding.get("fact_uid") or "") not in visual_facts:
+            continue
+        for carrier in binding.get("carriers") or ():
+            if isinstance(carrier, dict) and carrier.get("kind") == pc.KIND_VISUAL:
+                lid = str(carrier.get("uid") or "")
+                if lid:
+                    essential.add(lid)
+    fatal_refs = plan.get("fatal_beat_refs")
+    if isinstance(fatal_refs, dict):
+        essential.update(str(uid) for uid in fatal_refs.values() if str(uid or ""))
+    return essential
+
+
+def _diagnose_pressure_events(
+    plan: dict,
+    view: dict,
+    buckets: list[list[dict]],
+    events: list[str],
+    minimal_units: list[dict],
+) -> list[dict]:
+    summary_to_id = {ev: f"E{ei + 1}" for ei, ev in enumerate(events)}
+    contract = plan.get("voice_contract")
+    if isinstance(contract, dict) and isinstance(contract.get("stage1"), dict):
+        for ev in contract["stage1"].get("events") or ():
+            if isinstance(ev, dict) and str(ev.get("summary") or "") in summary_to_id:
+                summary_to_id[str(ev["summary"])] = str(ev.get("id") or summary_to_id[str(ev["summary"])])
+    by_event_voice: dict[str, float] = {}
+    for unit in minimal_units:
+        ei = int(unit.get("event_index") or 0)
+        if 0 <= ei < len(events):
+            eid = summary_to_id[events[ei]]
+            by_event_voice[eid] = round(by_event_voice.get(eid, 0.0) + float(unit.get("voice_sec") or 0), 3)
+    contributions: dict[str, dict] = {}
+    for ei, ev in enumerate(events):
+        eid = summary_to_id[ev]
+        contributions[eid] = {
+            "event_id": eid, "event_summary": ev,
+            "voice_sec": by_event_voice.get(eid, 0.0),
+            "fact_ids": [], "requirement_ids": [],
+        }
+    if isinstance(contract, dict) and isinstance(contract.get("lock"), dict) and isinstance(contract.get("stage1"), dict):
+        stage1 = contract["stage1"]
+        req_to_fact = {
+            str(q.get("id") or ""): str(f.get("id") or "")
+            for f in stage1.get("facts") or () if isinstance(f, dict)
+            for q in f.get("requirements") or () if isinstance(q, dict)
+        }
+        for unit in contract["lock"].get("units") or ():
+            if not isinstance(unit, dict):
+                continue
+            rec = contributions.get(str(unit.get("event_id") or ""))
+            if rec is None:
+                continue
+            for rid in unit.get("requirement_ids") or ():
+                rid = str(rid)
+                fid = req_to_fact.get(rid)
+                if rid and rid not in rec["requirement_ids"]:
+                    rec["requirement_ids"].append(rid)
+                if fid and fid not in rec["fact_ids"]:
+                    rec["fact_ids"].append(fid)
+    else:
+        uid_to_event: dict[str, str] = {}
+        for ei, ev_beats in enumerate(buckets):
+            eid = summary_to_id.get(events[ei], f"E{ei + 1}")
+            for beat in ev_beats:
+                uid = str(beat.get("uid") or "")
+                if uid:
+                    uid_to_event[uid] = eid
+                ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+                ref_uid = str(ref.get("uid") or "")
+                if ref_uid:
+                    uid_to_event[ref_uid] = eid
+        for binding in view.get("fact_bindings") or ():
+            if not isinstance(binding, dict):
+                continue
+            fid = str(binding.get("fact_uid") or "")
+            for carrier in binding.get("carriers") or ():
+                if not isinstance(carrier, dict):
+                    continue
+                eid = uid_to_event.get(str(carrier.get("uid") or ""))
+                if eid and eid in contributions and fid and fid not in contributions[eid]["fact_ids"]:
+                    contributions[eid]["fact_ids"].append(fid)
+    for rec in contributions.values():
+        rec["fact_ids"].sort()
+        rec["requirement_ids"].sort()
+        rec["fact_id"] = rec["fact_ids"][0] if rec["fact_ids"] else ""
+    return sorted(contributions.values(), key=lambda r: (-float(r.get("voice_sec") or 0), r["event_id"]))
+
+
+def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, schedule: dict) -> dict[str, Any]:
+    """Deterministic tier-1/2/3 attribution for an actual episode-capacity overflow."""
+    cfg = episode_split_settings()
+    bounds = schedule.get("bounds") if isinstance(schedule.get("bounds"), dict) else {}
+    c_sec = float(bounds.get("target_comfort_sec", cfg["target_comfort_sec"]))
+    h_sec = float(bounds.get("hard_max_sec", cfg["hard_max_sec"]))
+    m_sec = float(bounds.get("min_sec", cfg["min_sec"]))
+    m_cnt = int(bounds.get("max_count", cfg["max_count"]))
+    episodes = list(schedule.get("episodes") or [])
+    ep_summaries = [
+        {
+            "episode_index": int(ep.get("episode_index") or 0),
+            "event_indices": list(ep.get("event_indices") or []),
+            "est_sec": float(ep.get("est_sec") or 0.0),
+            "voice_sec": float(ep.get("voice_sec") or 0.0),
+            "visual_sec": float(ep.get("visual_sec") or 0.0),
+            "beat_count": int(ep.get("beat_count") or 0),
+            "dialogue_count": int(ep.get("dialogue_count") or 0),
+            "narration_count": int(ep.get("narration_count") or 0),
+        }
+        for ep in episodes
+    ]
+    overflow = bool(
+        schedule.get("over_max_count_cap")
+        or len(episodes) > m_cnt
+        or any(float(ep.get("est_sec") or 0.0) > h_sec + 1e-6 for ep in episodes)
+    )
+    if not overflow:
+        return {
+            "overflow": False,
+            "owner": None,
+            "code": None,
+            "episode_count": len(episodes),
+            "max_count": m_cnt,
+            "hard_max_sec": h_sec,
+            "comfort_sec": c_sec,
+            "over_max_count_cap": bool(schedule.get("over_max_count_cap")),
+            "episodes": ep_summaries,
+            "actual_bins": len(episodes),
+            "minimal_bins": len(episodes),
+            "voice_only_bins": len(episodes),
+            "excess_episodes": 0,
+            "required_reduction_sec": 0.0,
+            "redundant_silent_beats": [],
+            "pressure_events": [],
+        }
+
+    view, view_errs = pc.view_from_plan(copy.deepcopy(candidate_plan))
+    if view_errs or not isinstance(view, dict):
+        raise ValueError(f"diagnose_episode_capacity_overflow: plan projection failed: {view_errs}")
+    events = [str(e) for e in (view.get("frozen_events") or []) if str(e).strip()]
+    beats = list(view.get("beats") or [])
+    voice_map = _voice_unit_map(view)
+    require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+    buckets = _assign_beats_to_events(events, beats, causal_chain=candidate_plan.get("causal_chain"))
+    essential_uids = _diagnose_essential_beat_uids(candidate_plan, view, voice_map)
+
+    redundant_counts: dict[int, int] = {}
+    redundant_beats: list[dict] = []
+    minimal_units: list[dict] = []
+    visual_beat_sec = float(DEFAULT_VISUAL_BEAT_SEC)
+    for ei, (ev_summary, ev_beats) in enumerate(zip(events, buckets)):
+        kept: list[dict] = []
+        silent_nonessential = []
+        for beat in ev_beats:
+            uid = str(beat.get("uid") or "")
+            cost = _estimate_beat_cost(beat, voice_map, visual_beat_sec=visual_beat_sec)
+            if uid in essential_uids or cost["kind"] != "visual":
+                kept.append(copy.deepcopy(beat))
+            else:
+                silent_nonessential.append((beat, cost))
+        if not kept and silent_nonessential:
+            first_beat, _ = silent_nonessential.pop(0)
+            kept.append(copy.deepcopy(first_beat))
+        for beat, cost in silent_nonessential:
+            redundant_beats.append({
+                "beat_uid": str(beat.get("uid") or ""),
+                "event_id": ev_summary,
+                "est_sec": round(float(cost.get("est_sec") or 0.0), 3),
+            })
+        redundant_counts[ei] = len(silent_nonessential)
+        raw_items = [{"beat": beat, "split_part": None} for beat in kept]
+        whole = _make_pack_unit(
+            ei, ev_summary, raw_items, voice_map,
+            visual_beat_sec=visual_beat_sec,
+            boundary_overhead_sec=DEFAULT_EVENT_BOUNDARY_SEC,
+            split_origin=False,
+        )
+        if whole["est_sec"] > h_sec + 1e-6 and kept:
+            minimal_units.extend(_decompose_giant_event(
+                ei, ev_summary, kept, voice_map,
+                target_cap=c_sec, hard_max=h_sec,
+                visual_beat_sec=visual_beat_sec,
+            ))
+        else:
+            minimal_units.append(whole)
+
+    voice_only_units, voice_only_sec = _diagnose_voice_only_units(
+        events, buckets, voice_map, visual_beat_sec=visual_beat_sec,
+    )
+
+    def _pack_units(units: list[dict]) -> tuple[list[list[dict]], bool]:
+        bins, over_cap = _pack_units_sequential(
+            units,
+            comfort_sec=c_sec, hard_max_sec=h_sec, min_sec=m_sec,
+            max_count=m_cnt, require_dialogue=require_dialogue,
+        )
+        if (require_dialogue and candidate_plan.get("evidence_locked") is True
+                and any(not _bin_stats(group)[1] for group in bins)):
+            try:
+                bins = _pack_with_dialogue(units, h_sec)
+                over_cap = len(bins) > m_cnt
+            except ValueError:
+                pass
+        return bins, over_cap
+
+    minimal_bins, minimal_over = _pack_units(minimal_units)
+    voice_only_bins, _voice_over = _pack_units(voice_only_units)
+    max_unit_est = max([0.0] + [float(u.get("est_sec") or 0.0) for u in minimal_units])
+    fits_minimal = (len(minimal_bins) <= m_cnt) and (not minimal_over) and (max_unit_est <= h_sec + 1e-6)
+    owner = "stage2" if fits_minimal else "stage1"
+    code = "stage2_episode_capacity_overflow" if owner == "stage2" else "stage1_episode_capacity_overflow"
+    minimal_total = round(sum(float(u.get("est_sec") or 0.0) for u in minimal_units), 3)
+    required_reduction = max(0.0, minimal_total - m_cnt * h_sec, max_unit_est - h_sec)
+    if len(minimal_bins) > m_cnt and len(minimal_units) > 1:
+        pair_sums = [
+            float(minimal_units[i].get("est_sec") or 0.0) + float(minimal_units[i + 1].get("est_sec") or 0.0)
+            for i in range(len(minimal_units) - 1)
+        ]
+        if pair_sums:
+            required_reduction = max(required_reduction, min(pair_sums) - h_sec)
+    pressure_events = _diagnose_pressure_events(candidate_plan, view, buckets, events, minimal_units)
+    return {
+        "overflow": True,
+        "tier": 2 if owner == "stage2" else 3,
+        "owner": owner,
+        "code": code,
+        "episode_count": len(episodes),
+        "max_count": m_cnt,
+        "hard_max_sec": h_sec,
+        "comfort_sec": c_sec,
+        "over_max_count_cap": bool(schedule.get("over_max_count_cap")),
+        "episodes": ep_summaries,
+        "actual_bins": len(episodes),
+        "minimal_bins": len(minimal_bins),
+        "voice_only_bins": len(voice_only_bins),
+        "minimal_total_sec": minimal_total,
+        "voice_only_sec": voice_only_sec,
+        "excess_episodes": max(1, len(minimal_bins) - m_cnt) if owner == "stage1" else max(1, len(episodes) - m_cnt),
+        "required_reduction_sec": round(max(0.0, required_reduction), 3),
+        "redundant_silent_beats": redundant_beats,
+        "pressure_events": pressure_events,
+        "redundant_silent_beat_count": len(redundant_beats),
+    }
+
+
 def _episode_causal_chain(
     ep_events: list[str],
     ep_beats: list[dict],

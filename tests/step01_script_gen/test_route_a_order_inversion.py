@@ -508,9 +508,11 @@ def test_t12_and_t13_semantic_review_compound_obligations_and_negation_conclusio
     svc_t12 = _Svc([
         draft_missing_cmd,
         {"findings": [{
+            "dimension": "requirement_to_carrier",
             "code": "anchor_omits_key_conclusion",
             "requirement_id": "R1",
             "fact_id": "F1",
+            "source_excerpt": "把备用钥匙交出来。",
             "reason": "复合义务仅保留保管员回应，缺失科长下达交钥匙命令的前半部分",
             "suggestion": "拆分为科长命令与保管员回应两项 spoken 义务分别锚定",
         }]},
@@ -526,9 +528,11 @@ def test_t12_and_t13_semantic_review_compound_obligations_and_negation_conclusio
     svc_t13 = _Svc([
         draft_complete,
         {"findings": [{
+            "dimension": "fact_to_requirement",
             "code": "negation_polarity_error",
             "requirement_id": "R2",
             "fact_id": "F1",
+            "source_excerpt": "除非收到书面调令，否则绝不交出。",
             "reason": "删去了「除非收到书面调令否则绝不交出」的否定条件结论",
             "suggestion": "在 statement 与锚点中保留完整否定条件",
         }]},

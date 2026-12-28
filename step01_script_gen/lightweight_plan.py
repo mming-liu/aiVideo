@@ -2170,7 +2170,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         character_address_forms: "dict[str, list[dict]] | None" = None,
                                         replan_feedback: "list[dict] | None" = None,
                                         stop_on_stagnation: bool = False,
-                                        semantic_reviewer=None) -> dict:
+                                        semantic_reviewer=None,
+                                        remaining_calls_fn=None) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -2187,7 +2188,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         known_characters=known_characters,
         character_address_forms=character_address_forms,
         replan_feedback=replan_feedback, stop_on_stagnation=stop_on_stagnation,
-        semantic_reviewer=semantic_reviewer)
+        semantic_reviewer=semantic_reviewer, remaining_calls_fn=remaining_calls_fn)
     if _two_stage_result is not None:
         return _two_stage_result
     from _text_gen import TextGenerationRequest, create_service
