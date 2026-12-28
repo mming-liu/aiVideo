@@ -7,6 +7,7 @@ _LedgeredService 的 call_id/台账、真实投影、真实提交点与真实产
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -216,6 +217,19 @@ if os.environ.get("STEP01_STUB_PREPFAIL") == "1":
 '''
 
 
+@lru_cache(maxsize=8)
+def _current_prompt_version(band_key: tuple[tuple[str, str], ...]) -> str:
+    """按包内生效配置在子进程中计算当前 audit_prompt_version，避免受父进程 config 缓存污染。"""
+    env = dict(os.environ)
+    env.update({k: str(v) for k, v in band_key})
+    env.update({"PYTHONIOENCODING": "utf-8", "OUTPUT_BASE": os.environ.get("OUTPUT_BASE", "")})
+    code = "from step01_script_gen.audit import audit_prompt_version; print(audit_prompt_version())"
+    proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=str(ROOT), env=env,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return next(line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip())
+
+
 def _pin_stub_channel(data: dict) -> dict:
     """把包副本钉回 **DeepSeek 通道 + 一次性额度**.
 
@@ -230,14 +244,13 @@ def _pin_stub_channel(data: dict) -> dict:
         channel.update({"provider": "deepseek", "model": "deepseek-flash"})
         data["audit_channel"] = channel
     data["budget"].pop("unlimited", None)
-    # 规则身份也要钉到**当前源码**：包是历史冻结件（旧规则指纹），而入口会拿
-    # 包内声明与当前源码比对。夹具若不钉，任何规则修正都会让整套入口用例
-    # 以 rule_identity_mismatch 全军覆没——那不是"修法错了"。
-    # 只钉**规则源码指纹**（静态）；提示版本依赖生效配置，必须由入口自己算，
-    # 在测试进程里算会与子进程不一致。读取失败要**明确报错**，不能静默放过。
+    # 规则与提示词身份统一钉到**当前源码**：包是历史冻结件，而入口会拿包内声明与当前源码比对。
+    # 故意测 rule_identity_mismatch 的用例在 _run(..., mutate=...) 中于此步之后再篡改，不会被覆盖。
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
     data.setdefault("audit_contract", {})
     data["audit_contract"]["rule_source_fingerprint"] = RULE_SOURCE_FINGERPRINT
+    band = tuple(sorted((str(k), str(v)) for k, v in (data.get("effective_config") or {}).items()))
+    data["audit_contract"]["audit_prompt_version"] = _current_prompt_version(band)
     return data
 
 

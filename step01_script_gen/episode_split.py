@@ -494,6 +494,9 @@ def _split_long_beat(
         return [{"beat": copy.deepcopy(beat), "split_part": None}]
 
     out: list[dict] = []
+    from step01_script_gen.plan_feasibility import norm_carrier_text
+
+    offset = 0
     for idx, part_txt in enumerate(parts, 1):
         new_beat = copy.deepcopy(beat)
         if idx != len(parts):
@@ -505,6 +508,8 @@ def _split_long_beat(
         new_unit = copy.deepcopy(unit)
         new_unit["uid"] = new_vuid
         new_unit["text"] = part_txt
+        new_unit["split_offset"] = offset
+        offset += len(norm_carrier_text(part_txt))
         new_unit["source"] = {"text": part_txt}
         if new_unit.get("adapted"):
             new_unit["base_text"] = part_txt
@@ -739,6 +744,33 @@ def _pack_units_sequential(
     return bins, True
 
 
+def _pack_with_dialogue(units, hard_max_sec):
+    """Recover a legal contiguous partition when a greedy bin has no dialogue."""
+    # A neighbour may have to give up only its last unit. Whole-bin merges
+    # cannot find that cut. Store a minimum-count predecessor per prefix.
+    count = [0] + [len(units) + 1] * len(units)
+    previous = {}
+    for end in range(1, len(units) + 1):
+        seconds = dialogue = 0
+        for start in range(end - 1, -1, -1):
+            seconds += units[start]["est_sec"]
+            if seconds > hard_max_sec + 1e-6:
+                break
+            dialogue += units[start]["dialogue_count"]
+            if dialogue and count[start] + 1 < count[end]:
+                count[end] = count[start] + 1
+                previous[end] = start
+    end = len(units)
+    if end not in previous:
+        raise ValueError("plan_no_dialogue_lines: 在单集硬上限内无法按顺序为每集保留原有对白")
+    bins = []
+    while end:
+        start = previous[end]
+        bins.append(units[start:end])
+        end = start
+    return bins[::-1]
+
+
 def plan_episodes(
     novel_text: str,
     outline_plan: dict,
@@ -823,6 +855,12 @@ def plan_episodes(
             require_dialogue=require_dialogue,
         )
         split_reason = "event_boundary_bin_pack"
+
+    if (require_dialogue and outline_plan.get("evidence_locked") is True
+            and any(not _bin_stats(group)[1] for group in bins)):
+        bins = _pack_with_dialogue(event_units, h_sec)
+        over_cap = len(bins) > m_cnt
+        split_reason = "dialogue_boundary_repack"
 
     episodes: list[dict[str, Any]] = []
     for ep_idx, b_units in enumerate(bins, 1):
@@ -934,6 +972,47 @@ def _filter_episode_characters(
     return matched or list(base_chars)
 
 
+def _episode_voice_spans(spans, parent_refs, local_refs, voice_map):
+    """Intersect the locked excerpt with this episode's actual speech interval."""
+    from step01_script_gen.plan_feasibility import norm_carrier_text
+
+    if parent_refs == local_refs:
+        return list(spans)
+    selected = {(r["kind"], r["uid"]) for r in local_refs}
+    intervals = []
+    speech = ""
+    for ref in parent_refs:
+        key = ref["kind"], ref["uid"]
+        text = norm_carrier_text(voice_map[key]["text"])
+        start = len(speech)
+        speech += text
+        if key in selected:
+            intervals.append((start, len(speech)))
+        else:
+            for kind, uid in sorted(selected, key=lambda k: voice_map[k].get("split_offset", 0)):
+                if kind != key[0] or uid.rsplit("_s", 1)[0] != key[1]:
+                    continue
+                part = voice_map[kind, uid]
+                offset = part["split_offset"]
+                part_text = norm_carrier_text(part["text"])
+                if text[offset:offset + len(part_text)] != part_text:
+                    raise ValueError("拆拍声音与原始声音不匹配")
+                intervals.append((start + offset, start + offset + len(part_text)))
+    evidence = "".join(norm_carrier_text(s) for s in spans)
+    cursor = speech.find(evidence)
+    if cursor < 0 or not intervals or any(x[1] != y[0] for x, y in zip(intervals, intervals[1:])):
+        raise ValueError("分集声音未连续覆盖锁定证据")
+    result = []
+    for span in spans:
+        indices = [i for i, ch in enumerate(span) if norm_carrier_text(ch)]
+        lo = max(0, intervals[0][0] - cursor)
+        hi = min(len(indices), intervals[-1][1] - cursor)
+        if lo < hi:
+            result.append(span[indices[lo] if lo else 0:indices[hi] if hi < len(indices) else len(span)])
+        cursor += len(indices)
+    return result
+
+
 def build_episode_subplan(
     base_plan: dict,
     episode_spec: dict,
@@ -956,6 +1035,12 @@ def build_episode_subplan(
     base_view, view_errs = pc.view_from_plan(copy.deepcopy(base_plan))
     if view_errs or not isinstance(base_view, dict):
         raise ValueError(f"基线计划无法投影为视图: {view_errs}")
+    _base_lp = base_plan.get("lightweight_plan")
+    _base_lp = _base_lp if isinstance(_base_lp, dict) else {}
+    _route_a_locked = (
+        base_plan.get("evidence_locked") is True
+        and _base_lp.get("route") in ("two_stage_v1", "two_stage_v2")
+    )
 
     speakers = _speaker_lookup(base_plan)
     voice_map = _voice_unit_map(base_view)
@@ -1025,11 +1110,10 @@ def build_episode_subplan(
         if rk in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
             if ru in ep_voice_uids:
                 return [copy.deepcopy(ref)]
-            for b in ep_beats:
-                vr = b.get("voice_ref") if isinstance(b.get("voice_ref"), dict) else {}
-                vru = str(vr.get("uid") or "")
-                if vr.get("kind") == rk and vru.rsplit("_s", 1)[0] == ru:
-                    return [{"kind": rk, "uid": vru}]
+            children = [b.get("voice_ref") or {} for b in ep_beats]
+            matches = [copy.deepcopy(vr) for vr in children if vr.get("kind") == rk
+                       and str(vr.get("uid") or "").rsplit("_s", 1)[0] == ru]
+            return matches if _route_a_locked else matches[:1]
         return []
 
     for f_row in base_view.get("frozen_facts") or []:
@@ -1043,6 +1127,7 @@ def build_episode_subplan(
             ep_facts.append(copy.deepcopy(old_facts[fuid]))
             ep_binds.append({"fact_uid": fuid, "carriers": remapped})
 
+    fallback_mode = None
     if not ep_facts:
         anchor_beat = ep_beats[0]
         anchor_ref = anchor_beat.get("voice_ref") if isinstance(anchor_beat.get("voice_ref"), dict) else {}
@@ -1053,9 +1138,42 @@ def build_episode_subplan(
         v_ev = str((voice_map.get((ark, aru)) or {}).get("text") or "").strip()
         # 没有跨集继承的事实时，以实际载体为锚。镜头说明里的动作不属于人物原话。
         fallback_claim = v_ev or str(anchor_beat.get("text") or ep_events[0]).strip()
-        fallback_ev = v_ev or str(anchor_beat.get("evidence") or fallback_claim).strip()
-        ep_facts.append({"uid": "f99", "claim": fallback_claim, "evidence": fallback_ev})
-        ep_binds.append({"fact_uid": "f99", "carriers": [copy.deepcopy(anchor_ref)]})
+        fallback_ev = v_ev or str(anchor_beat.get("evidence") or "").strip()
+        if not fallback_ev and not _route_a_locked:
+            fallback_ev = fallback_claim
+        fallback_mode = "voice" if v_ev else "visual"
+        from step01_script_gen.plan_voice_route import episode_anchor_uid
+        anchor_uid = episode_anchor_uid(old_facts)
+        ep_facts.append({"uid": anchor_uid, "claim": fallback_claim, "evidence": fallback_ev})
+        ep_binds.append({"fact_uid": anchor_uid, "carriers": [copy.deepcopy(anchor_ref)]})
+
+    # Keep the original lock for intact facts. A split voice fact may only
+    # intersect its original evidence, never acquire extra carrier prose.
+    local_locks = {}
+    if _route_a_locked:
+        from step01_script_gen.lightweight_plan_two_stage import render_locked_evidence
+        from step01_script_gen.plan_feasibility_parts.voice_represent import source_contains
+
+        parent_locks = base_plan.get("fact_locks")
+        if not isinstance(parent_locks, dict) or set(parent_locks) != set(old_facts):
+            raise ValueError("evidence_lock_invalid: 章级锁定记录与事实身份不一致")
+        for fact, binding in zip(ep_facts, ep_binds, strict=True):
+            uid = fact["uid"]
+            if fallback_mode:
+                # Synthetic anchor for an event with no inherited fact.
+                if not source_contains(novel_text, fact["evidence"]):
+                    raise ValueError("evidence_lock_source_not_in_novel: 分集锚点缺少原文依据")
+                lock = {"claim": fact["claim"], "carrier_mode": fallback_mode, "evidence_spans": [fact["evidence"]]}
+            else:
+                lock = copy.deepcopy(parent_locks[uid])
+                if lock["carrier_mode"] == "voice":
+                    spans = _episode_voice_spans(
+                        lock["evidence_spans"], old_binds[uid]["carriers"], binding["carriers"], voice_map)
+                    if not spans:
+                        raise ValueError(f"evidence_lock_uncovered: {uid} 在本集无锁定证据")
+                    lock["evidence_spans"] = spans
+                    fact["evidence"] = render_locked_evidence(spans)
+            local_locks[uid] = lock
 
     base_basis = copy.deepcopy(base_view.get("plan_basis") or {})
     base_basis.pop("fatal_beat_refs", None)
@@ -1103,7 +1221,14 @@ def build_episode_subplan(
         "end_hook": ep_hook,
         "key_scenes": list(ep_events),
     })
+    if _route_a_locked:
+        base_basis["fact_locks"] = local_locks
+        base_basis["fact_carrier_modes"] = {uid: lock["carrier_mode"] for uid, lock in local_locks.items()}
 
+    hook_refs = []
+    if _base_lp.get("route") == "two_stage_v2":
+        hook_refs = [ref for ref in base_view["hook_bindings"]["carriers"]
+                     if ref["kind"] == pc.KIND_DIALOGUE and ref["uid"] in seen_dlg]
     ep_view: dict[str, Any] = {
         "schema": base_view.get("schema") or pc.PRESENTATION_SCHEMA,
         "mode": base_view.get("mode") or pc.MODE_LEGACY,
@@ -1115,7 +1240,7 @@ def build_episode_subplan(
         "narration_units": ep_nar,
         "screen_cards": copy.deepcopy(base_view.get("screen_cards") or []),
         "fact_bindings": ep_binds,
-        "hook_bindings": {"spoken_uids": [], "carriers": []},
+        "hook_bindings": {"spoken_uids": [ref["uid"] for ref in hook_refs], "carriers": hook_refs},
         "evidence_updates": [],
         "plan_basis": base_basis,
     }
@@ -1142,6 +1267,8 @@ def build_episode_subplan(
         "novel_digest": _novel_digest(novel_text),
         "content_verification": "not_run",
     }
+    if _route_a_locked and _base_lp.get("route"):
+        sub_plan["lightweight_plan"]["route"] = str(_base_lp["route"])
     if base_plan.get("prop_state_candidates"):
         sub_plan["prop_state_candidates"] = copy.deepcopy(base_plan["prop_state_candidates"])
 
@@ -1170,14 +1297,13 @@ def build_episode_subplan(
                 text_deliv[(ekind, etext)] = vd
         ep_deliveries: dict[str, str] = {}
         ep_uids: dict[str, str] = {}
-        uid_by_text = {
-            ("dialogue" if vu["source_kind"] == "novel_speech" else "narration", vu["echo_text"]): vu["unit_uid"]
-            for vu in sub_plan["voice_units"]
-        }
+        # Local line indices are assigned by plan_from_view in unit order.
+        # Text is not an identity: the same words may occur more than once.
+        local_units = {"dialogue": ep_dlg, "narration": ep_nar}
         for entry in plan_voice_entries(sub_plan):
-            ekind = str(entry.get("kind") or "")
-            etext = str(entry.get("text") or "")
-            vuid = uid_by_text.get((ekind, etext), "")
+            ekind = entry["kind"]
+            etext = entry["text"]
+            vuid = local_units[ekind][entry["index"] - 1]["uid"]
             base_vuid = vuid.rsplit("_s", 1)[0] if vuid else ""
             vd = (
                 uid_deliv.get((ekind, vuid))
@@ -1202,6 +1328,9 @@ def build_episode_subplan(
         deferred = [name for name in _plan_fatal_victims(base_plan, base_view) if name not in projected]
         if deferred:
             sub_plan["episode_context"]["deferred_fatal_victims"] = deferred
+    if _base_lp.get("route") == "two_stage_v2":
+        from step01_script_gen.plan_voice_route import project_episode
+        project_episode(base_plan, sub_plan, episode_spec)
     sub_plan = mark_plan(sub_plan)
     try:
         rep = evaluate_plan(sub_plan, novel_text=novel_text,

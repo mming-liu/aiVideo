@@ -37,13 +37,13 @@ def _run(tmp_path, *, mode, out="run", timeout_sec=None, auth_id=None, extra_env
     data = json.loads(PACKAGE.read_text(encoding="utf-8-sig"))
     # 本套件验证"无限额度"路径：夹具包本身是一次性额度，这里显式打开
     data.setdefault("budget", {})["unlimited"] = True
-    # 规则身份钉到当前源码（同 entry 夹具）：包是历史冻结件，规则修正后旧指纹不再匹配。
-    try:
-        from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
-        data.setdefault("audit_contract", {})
-        data["audit_contract"]["rule_source_fingerprint"] = RULE_SOURCE_FINGERPRINT
-    except Exception:
-        pass
+    # 规则与提示词身份钉到当前源码（同 entry 夹具）：包是历史冻结件，修正后旧指纹不再匹配。
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
+    from tests.step01_script_gen.test_audit_entry_subprocess import _current_prompt_version
+    data.setdefault("audit_contract", {})
+    data["audit_contract"]["rule_source_fingerprint"] = RULE_SOURCE_FINGERPRINT
+    band = tuple(sorted((str(k), str(v)) for k, v in (data.get("effective_config") or {}).items()))
+    data["audit_contract"]["audit_prompt_version"] = _current_prompt_version(band)
     if auth_id:
         data["budget"]["new_authorization"]["authorization_id"] = auth_id
     pkg = tmp_path / ("pkg_%s.json" % tag)

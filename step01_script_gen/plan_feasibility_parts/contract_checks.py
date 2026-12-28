@@ -680,10 +680,13 @@ def plan_contract_records(plan, *, novel_text: str = "") -> list:
     problems.extend(_narration_field_records(plan))
     _decls, _hc_problems = _hook_carrier_decls(plan, beats, lines)
     problems.extend(_hc_problems)
-    if _hqs:
-        _named = {d[2] for d in _decls if d[1] == "台词"}
-        for _q in _hqs:
-            _hk = hook_carried_line(plan, _q)
+    from shared.presentation_contract import declared_hook_indices
+    _named = {d[2] for d in _decls if d[1] == "台词"}
+    _occurrences = declared_hook_indices(plan, lines, _named)
+    _pairs = ([(lines[i - 1], i) for i in _occurrences] if _occurrences is not None
+              else [(_q, hook_carried_line(plan, _q)) for _q in _hqs])
+    if _pairs:
+        for _q, _hk in _pairs:
             if not _hk:
                 _add("carrier_hook_line_missing", "hook", None, "hook_spoken", 
                     "钩子要求说出口的「%s」不在选用台词里——必须先**整句**进入 "
@@ -705,7 +708,7 @@ def plan_contract_records(plan, *, novel_text: str = "") -> list:
     # 多声明（**无条件**）：`hook_carrier` 里出现的每一句台词都必须在 `hook_spoken` 里。
     # 复核第 4 轮点名：没有说出口要求时，声明 `B1/台词1` 这种「多余但对得上」的条目
     # 此前完全不核（`_hqs` 为空就整段跳过）——声明与要求必须一一对应。
-    _required = {hook_carried_line(plan, _q) for _q in _hqs}
+    _required = {i for _, i in _pairs}
     _extra = sorted(d[2] for d in _decls if d[1] == "台词" and d[2] not in _required)
     if _extra:
         _add("carrier_hook_extra_decl", "hook", None, "hook_carrier", 

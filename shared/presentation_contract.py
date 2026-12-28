@@ -998,6 +998,22 @@ def _legacy_fact_uids(plan, n: int, problems: list):
     return [str(x) for x in _table]
 
 
+def declared_hook_indices(plan, lines, indices):
+    """Resolve equal dialogue by explicit carrier, only on an exact locked projection.
+
+    The caller still validates the beat and the frozen contract checks the actual
+    occurrence. Keep legacy text matching for unbound or inconsistent inputs.
+    """
+    if plan.get("evidence_locked") is not True or not isinstance(plan.get("voice_contract"), dict):
+        return None
+    selected = sorted(set(indices))
+    if any(not 1 <= i <= len(lines) for i in selected):
+        return None
+    if [lines[i - 1] for i in selected] != plan.get("hook_spoken"):
+        return None
+    return selected
+
+
 def _view_from_legacy_plan(plan: dict, *, mode: str = MODE_LEGACY) -> tuple:
     """版本 5 的**旧形状**计划 → 可编辑视图（关系读 `｜载体：` / `｜承载：` 文案）."""
     _probs: list = plan_beat_body_problems(plan)
@@ -1100,6 +1116,12 @@ def _view_from_legacy_plan(plan: dict, *, mode: str = MODE_LEGACY) -> tuple:
                               else {"kind": KIND_INVALID, "uid": "", "raw": _d})
     _spoken = [str(x) for x in (plan.get("hook_spoken") or [])]
     _spoken_uids = [u["uid"] for u in _units_d if u["text"] in _spoken]
+    _hook_ids = {ref_uid(ref) for ref in _hook_carriers if ref.get("kind") == KIND_DIALOGUE}
+    _occurrences = declared_hook_indices(
+        plan, [u["text"] for u in _units_d],
+        (i for i, u in enumerate(_units_d, 1) if u["uid"] in _hook_ids))
+    if _occurrences is not None:
+        _spoken_uids = [_units_d[i - 1]["uid"] for i in _occurrences]
 
     _view = {
         "schema": PRESENTATION_SCHEMA,

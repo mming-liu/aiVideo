@@ -38,6 +38,17 @@ F1_B4_TRUNCATED_HEAD = "财富像滚雪团一般暴增，"
 F1_SWAPPED_SUBJECT_TEXT = "把兴步维艰的的家当一股脑儿交到了他年仅十六岁的独生子周某手中"
 F1_NEGATED_TEXT = "并未把兴步维艰的的家当一股脑儿交到了他年仅十六岁的独生子杨旭手中"
 
+#: Batch 2 replay: a verbatim spoken line lets the legacy (v5) plan satisfy its
+#: "must select at least one dialogue line" gate while keeping F1's summary-vs-
+#: verbatim gap identical to Run 8 R3.
+F1_DIALOGUE_SOURCE = "账房先生在一旁低声道"
+F1_DIALOGUE_TEXT = "账本都在柜里。"
+F1_DEATH_TEXT = "老太爷在卧榻上咽了气。"
+NOVEL_TEXT_WITH_DIALOGUE = (
+    NOVEL_TEXT + "\n" + F1_DIALOGUE_SOURCE + "：“" + F1_DIALOGUE_TEXT + "”"
+    + "\n" + F1_DEATH_TEXT
+)
+
 
 def make_legacy_plan_for_r3() -> dict:
     """Compiled plan dict reproducing Run 8 R3 (shortened evidence + B3/B4 carriers)."""
@@ -155,3 +166,53 @@ def make_tampered_evidence_stage2() -> dict:
     s2["shot_beats"] = [s2["shot_beats"][0]]
     s2["fact_bindings"] = [{"fact_id": "F1", "carriers": ["B1/旁白1"]}]
     return s2
+
+
+def make_two_stage_stage1() -> dict:
+    """Batch 2 replay Stage 1: identical lock plus the dialogue speaker."""
+    s1 = copy.deepcopy(make_valid_stage1())
+    s1["characters"] = [s1["characters"][0], "账房先生"]
+    return s1
+
+
+def make_two_stage_stage2() -> dict:
+    """Batch 2 replay Stage 2: verbatim evidence carriers + one spoken line."""
+    return {
+        "shot_beats": [
+            {
+                "event_id": "E1",
+                "text": "老太爷卧榻前将账本交到年仅十六岁的他手中。",
+                "purpose": "交代家业交接",
+                "source": F1_B3_TEXT,
+                "carrier": "旁白1",
+                "speaker": "",
+            },
+            {
+                "event_id": "E1",
+                "text": "商行铺面连年扩张，财富滚雪团般暴增。",
+                "purpose": "交代发家结果",
+                "source": F1_B4_TEXT,
+                "carrier": "旁白2",
+                "speaker": "",
+            },
+            {
+                "event_id": "E1",
+                "text": "账房先生低声提醒账本所在。",
+                "purpose": "交代账本保管位置",
+                "source": F1_DIALOGUE_SOURCE,
+                "carrier": "台词1",
+                "speaker": "账房先生",
+            },
+        ],
+        "dialogue_lines": [F1_DIALOGUE_TEXT],
+        "narration_lines": [
+            {"text": F1_B3_TEXT, "source": F1_B3_TEXT},
+            {"text": F1_B4_TEXT, "source": F1_B4_TEXT},
+        ],
+        "fact_bindings": [
+            {"fact_id": "F1", "carriers": ["B1/旁白1", "B2/旁白2"]},
+        ],
+        "beat_fatal_victims": [],
+        "end_hook": "",
+        "hook_spoken": [],
+    }

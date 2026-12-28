@@ -448,6 +448,13 @@ def plan_voice_floor_budget(plan_bundle: dict) -> dict:
     }
 
 
+def _requires_evidence_lock(plan: dict) -> bool:
+    identity = plan.get("lightweight_plan")
+    return (plan.get("evidence_locked") is True or "fact_locks" in plan or "fact_carrier_modes" in plan
+            or "voice_contract" in plan
+            or isinstance(identity, dict) and identity.get("route") in ("two_stage_v1", "two_stage_v2"))
+
+
 def admit_production_plan(
     frozen_plan: dict,
     novel_text: str,
@@ -498,7 +505,16 @@ def admit_production_plan(
     from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
 
     planning = {} if chapter_budget_sec is None else {"budget_max": chapter_budget_sec}
-    acc_problems = plan_acceptance_problems(frozen_plan, novel_text, **planning)
+    # Route A plans carry an evidence lock: honor `evidence_locked=True` only
+    # after re-verifying the route marker and verbatim coverage from the plan.
+    if _requires_evidence_lock(frozen_plan):
+        acc_problems = plan_acceptance_problems(
+            frozen_plan, novel_text, evidence_locked=True, **planning
+        )
+        if any(p.get("code", "").startswith("evidence_lock_") for p in acc_problems):
+            raise ValueError(f"Frozen plan failed evidence-lock contract: {acc_problems}")
+    else:
+        acc_problems = plan_acceptance_problems(frozen_plan, novel_text, **planning)
     if acc_problems:
         raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
 
@@ -629,7 +645,7 @@ def prepare_frozen_plan(
             raise ValueError("Supplied frozen plan must be a non-empty dict")
         frozen_plan = deepcopy(plan)
 
-    if use_strict_admission:
+    if use_strict_admission or _requires_evidence_lock(frozen_plan):
         return admit_production_plan(
             frozen_plan,
             novel_text,

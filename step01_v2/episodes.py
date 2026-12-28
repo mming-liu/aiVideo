@@ -38,6 +38,18 @@ def verify_partition(base, schedule, subplans):
     positions = {beat["uid"]: i for i, beat in enumerate(beats, 1)}
     facts = {f["uid"]: f for f in parent["frozen_facts"]}
     seen_facts = set()
+    # Voice evidence can be cut at an episode boundary, but it must reconstruct
+    # the exact chapter evidence, including punctuation, in playback order.
+    locked = base.get("evidence_locked") is True
+    locks = base["fact_locks"] if locked else {}
+    voice_locks = {uid: lock for uid, lock in locks.items() if lock["carrier_mode"] == "voice"}
+    parent_voice_ids = {}
+    if locked:
+        from step01_script_gen.lightweight_plan_two_stage import render_locked_evidence
+
+        for row in authoring_voice_index(base):
+            parent_voice_ids[tuple(row["beats"])] = base["speech"]["voices"][row["id"]]["unit_uid"]
+    fragments = {uid: [] for uid in voice_locks}
     order = []
     projected_uids = set()
     voices = []
@@ -48,6 +60,11 @@ def verify_partition(base, schedule, subplans):
 
     for spec, plan in zip(schedule["episodes"], subplans, strict=True):
         view = _view(plan)
+        if "voice_contract" in base and (
+            plan.get("voice_contract") != base["voice_contract"]
+            or plan.get("episode_context", {}).get("parent_beats") != spec["beat_uids"]
+        ):
+            raise ValueError("Episode voice contract changed")
         if (view["frozen_events"] != spec["events"]
                 or spec["events"] != [parent["frozen_events"][i] for i in spec["event_indices"]]):
             raise ValueError("Episode event projection changed")
@@ -65,11 +82,27 @@ def verify_partition(base, schedule, subplans):
             order.append(pos)
         for f in view["frozen_facts"]:
             if f["uid"] in facts:
-                if facts[f["uid"]] != f:
+                uid = f["uid"]
+                if uid in voice_locks:
+                    lock = plan.get("fact_locks", {}).get(uid, {})
+                    if (lock.get("carrier_mode") != "voice" or f["claim"] != facts[uid]["claim"]
+                            or not lock.get("evidence_spans")
+                            or f["evidence"] != render_locked_evidence(lock["evidence_spans"])):
+                        raise ValueError(f"Episode fact changed: {uid}")
+                    fragments[uid].extend(lock["evidence_spans"])
+                elif facts[uid] != f:
                     raise ValueError(f"Episode fact changed: {f['uid']}")
                 seen_facts.add(f["uid"])
         for row in authoring_voice_index(plan):
-            voices.append((tuple(local[b] for b in row["beats"]), signature(row), row["text"]))
+            location = tuple(local[b] for b in row["beats"])
+            if locked:
+                child_uid = plan["speech"]["voices"][row["id"]]["unit_uid"]
+                if parent_voice_ids.get(location) != re.sub(r"_s[0-9]+$", "", child_uid):
+                    raise ValueError(f"Episode voice identity changed: {child_uid}")
+            voices.append((location, signature(row), row["text"]))
+    for uid, lock in voice_locks.items():
+        if "".join(fragments[uid]) != "".join(lock["evidence_spans"]):
+            raise ValueError(f"Episode fact changed: {uid}")
     if (seen_facts != facts.keys() or sorted(set(order)) != list(positions.values())
             or order != sorted(order) or events != sorted(events)
             or sorted(set(events)) != list(range(len(parent["frozen_events"])))):
@@ -164,7 +197,13 @@ def verify_child(directory, plan, identity, novel_digest, prior_revision):
         raise ValueError(f"Missing or mismatched episode subplan: {directory}")
     path = directory.parent / paths.EPISODE_PLAN_FILENAME
     schedule = _read(path)
-    spec = schedule["episodes"][index - 1]
+    if plan.get("evidence_locked") is True and "v2" not in schedule:
+        raise ValueError("Missing V2 episode plan binding")
+    specs = schedule.get("episodes")
+    if (not isinstance(specs, list) or len(specs) != context["episode_count"]
+            or not isinstance(specs[index - 1], dict)):
+        raise ValueError("Invalid episode schedule or position")
+    spec = specs[index - 1]
     if (schedule["episode_count"] != context["episode_count"] or schedule["novel_sha256"] != novel_digest
             or any(context.get(k) != spec[k] for k in ("episode_index", "event_indices", "events"))):
         raise ValueError("Episode source or position mismatch")
@@ -186,6 +225,8 @@ def verify_published_episode(directory, plan, handoff):
     schedule = _read(directory.parent / paths.EPISODE_PLAN_FILENAME)
     index = episode_index_of(directory)
     context = plan.get("episode_context") or {}
+    if plan.get("evidence_locked") is True and "v2" not in schedule:
+        raise ValueError("Missing V2 episode plan binding")
     if (context.get("episode_index") != index or context.get("episode_count") != schedule["episode_count"]
             or handoff != _read(directory / DIRECTOR_HANDOFF_FILENAME)):
         raise ValueError(f"Invalid published episode: {directory}")

@@ -12,16 +12,14 @@
 【内容质量铁律 · 最高优先级】
 
 RULE-1  **忠于原文铁律**：分镜剧情必须严格来自小说原文，禁止编造。
-   - 台词（narration_segment）必须是原文中出现过的句子，**禁止编造原文没有的对白**
-   - 反例：「神秘人：受死吧」（原文无此台词，编造台词 = 拒收）
-   - 正例：从原文台词池中挑选，角色名+台词均有出处（如「角色丙：说，谁指使你的！」）
+   - 台词（narration_segment）必须逐字取自原文中出现过的句子，角色名与台词均有原文出处
+   - 示例：从原文台词池中挑选，角色名+台词均有出处（如「角色丙：说，谁指使你的！」）
    - 角色名必须逐字取自顶层 `characters[].identifier`，禁止自造名册外角色名。
    - 关键剧情（刺杀/对峙/反转）必须按原文顺序拍，不能改结局、不能加原文没有的事件
 
 RULE-2  **高潮完整性铁律**：高潮动作必须拍完，禁止停在"威胁态"。
-   - 刺杀场景必须拍到：武器接触身体 + 受害者反应 + 伤害可视化（3 选 2 才算合格）
-   - 反例：lf_desc=袭击者举刃逼近（只有威胁，没拍到刺中 = 拒收）
-   - 正例：lf_desc=匕首刺入胸口，角色甲闷哼后仰，白衣暗红洇开（动作完成+结果）
+   - 刺杀场景必须拍到动作完成与结果：武器接触身体 + 受害者反应 + 伤害可视化（3 选 2 才算合格）
+   - 示例：lf_desc=匕首刺入胸口，角色甲闷哼后仰，白衣暗红洇开（动作完成+结果）
    - 对峙/质问场景必须拍到：对方回话/反应，不能只有单方面发问
    - 每个 climax 关键帧对应的镜头，**lf_desc 一定是动作完成后的状态**
 
@@ -62,7 +60,7 @@ RULE-13 **kf t_sec 范围**：0.05 ≤ t_sec < duration_sec，超界即非法。
 RULE-13b **mid 阶段 kf 与 ff 拉开差异**：approach/climax/react 帧 desc 与 ff_desc 不得雷同（姿态/手臂/角度/头部朝向 ≥2 项可量化不同）；写不出差异就 keyframes=[]（无 kf 合法），禁止 ff 复读帧（高相似 kf 生图必复刻 ff）。pre 可近 ff、after/exit 可近 lf。
 RULE-14 **kf desc 自我完备**：禁止"同上/动作相同/参考前镜"等占位模板。
 RULE-15 **frame_layouts 6 字段必填**：name / on_screen / position / pose / gaze_target / props 缺一即拒。
-        - **`on_screen` 正反例**：当 `ff_desc` 或 `lf_desc` 明确写角色隐于门内/退入室内/尚未入画/没入水中/驾车远去大门空荡，或该帧为空镜无人时，该角色**必须**置 `"on_screen": false` 且清空画内 `props: []`（✅ `lf_desc` 角色甲退离画面 → `on_screen: false, props: []`；❌ 隐于门内/远去大门空荡仍标 `on_screen: true` 会触发硬阻断）。
+        - **`on_screen` 正向写法**：当 `ff_desc` 或 `lf_desc` 明确写角色隐于门内/退入室内/尚未入画/没入水中/驾车远去大门空荡，或该帧为空镜无人时，该角色**必须**置 `"on_screen": false` 且清空画内 `props: []`（示例：`lf_desc` 角色甲退离画面 → `on_screen: false, props: []`；否则会触发 `frame_layout_desc_contradiction` 硬阻断）。
 RULE-15b **不要输出 `char_layout` 字段**：它已归档为派生只读视图，解析后由代码从 `frame_layouts.ff` 确定性派生（模型写了也会被覆盖）；把 token 留给 frame_layouts / 描述字段。
 RULE-16 **角色锚点填 main_subject**：有人物出镜时必填「角色名+动作」（如"角色甲垂钓"），从 characters.identifier 挑选。
          禁止 main_subject="群演/人群/路人/某男子/某女子/某"等泛化指代，**严禁把景别/状态词（"空镜"/"全景"/"远景"/"近景"/"特写"/"无人"）填入 `main_subject`**；空镜 `main_subject` 留空 `""` 或填写核心场景物体名（如"木船"/"大门匾额"）。
@@ -265,121 +263,15 @@ stage 枚举：pre / approach / climax / react / exit / after
 ```
 </example>
 
-<example id="ex3_anti_pattern">
-反例（**禁止输出这种结构**）：
-```json
-{
-  "title": "不合格分镜",
-  "shots": [
-    {
-      "index": 1,
-      "scene": "金殿",
-      "main_subject": "纣王",
-      "prompt": "中景, 纣王在金殿",
-      "ff_desc": "纣王端坐",
-      "lf_desc": "纣王起身离开, 一切圆满结束。",
-      "keyframes": [],
-      "frame_layouts": {"ff": [], "lf": [], "kfs": []},
-      "narration_segment": "",
-      "subtitle": "",
-      "audio_cue": "BGM=古风",
-      "duration_sec": 5,
-      "variation_type": "primary"
-    }
-  ]
-}
-```
-错误点（**全部命中即拒收**）：
-1. ❌ `lf_desc` 含"圆满结束"（违反 F 未完结约束）
-2. ❌ `core_keywords / fx_effect / clip_transition / context_bridge` 全缺（违反 M 业务必填）
-3. ❌ `frame_layouts` 全空（违反 R8 六字段必填）
-4. ❌ `narration_segment / subtitle` 双空 + `main_subject="纣王"`（主含"纣王"无对话关键词，但 R1 强制对白镜必须填——本镜是 intro 镜可豁免，但若有人物对话意图必填）
-5. ❌ `variation_type=primary`（违反 enum small/large）
-6. ❌ `characters/ hook` 缺（违反顶层必填）
-7. ❌ `prompt` 缺角色/构图/光位等图片信息，或错误塞入运镜/转场/视频防崩描述
-</example>
-
-<example id="ex4_quality_anti_pattern">
-反例（**格式正确但内容质量差 = 不合格**）：
-`json
-{
-  "title": "庭院对峙（反面示例）",
-  "shots": [
-    {
-      "index": 1,
-      "scene": "庭院",
-      "location": "庭院空地",
-      "main_subject": "空镜·晨光",
-      "prompt": "远景, 晨光初照, 庭院全景, 树影斑驳。",
-      "ff_desc": "晨光初照, 庭院全景, 树影斑驳。",
-      "lf_desc": "阳光照在庭树上, 树影摇动。",
-      "motion_desc": "前2秒: 晨光渐亮 / 2-4秒: 风吹树梢 / 4-6秒: 树影摇动。",
-      "keyframes": [...],
-      "frame_layouts": {"ff": [], "lf": [], "kfs": [...]},
-      "narration_segment": "",
-      "subtitle": "",
-      ...
-    },
-    {
-      "index": 2,
-      "scene": "庭院",
-      "location": "廊下",
-      "main_subject": "空镜·廊下",
-      ...
-      "narration_segment": "",
-      ...
-    },
-    {
-      "index": 3,
-      "scene": "庭院",
-      "location": "庭院深处",
-      "main_subject": "空镜·花木",
-      ...
-      "narration_segment": "",
-      ...
-    },
-    {
-      "index": 7,
-      "scene": "庭院",
-      "location": "墙后",
-      "main_subject": "袭击者潜伏墙后",
-      ...
-      "narration_segment": "",
-      ...
-    },
-    {
-      "index": 9,
-      "scene": "庭院",
-      "location": "回廊",
-      "main_subject": "袭击者暴起举刀",
-      "prompt": "近景, 袭击者从墙后探出, 举刀逼近角色甲...",
-      "ff_desc": "袭击者自墙后暴起, 匕首高举。",
-      "lf_desc": "袭击者举刃逼近角色甲, 刀光凛冽。",
-      "motion_desc": "前2秒: 暴起 / 2-5秒: 欺近举刀 / 5-8秒: 逼近角色甲。",
-      "keyframes": [{"stage": "climax", "t_sec": 6.0, "desc": "袭击者举刀逼近, 刀光映在角色甲脸上。"}],
-      "narration_segment": "神秘人：你逃不掉了",
-      "subtitle": "神秘人：你逃不掉了",
-      ...
-    },
-    ...
-  ],
-  "characters": [...],
-  "hook": null
-}
-`
-内容质量错误（**这些比格式错误更严重，直接拒收**）：
-1. ❌ **开头节奏差**：前 3 镜全是空镜（晨光/廊下/庭院深处），第 4 镜才有人物，抖音用户早划走了
-2. ❌ **高潮不完整**：唯一的 climax 镜停在"举刃逼近"，那一刀始终没落下（只有威胁态，没有刺中/反应/伤害）
-3. ❌ **编造台词**：「神秘人：受死吧」原文没有，是编造的（RULE-1 铁律违反）
-4. ❌ **对白太少**：12 镜只有 1-2 镜有对白，远低于 40% 要求
-5. ❌ **角色名编造**：「神秘人」不是原文角色名，应该用原文出现的名字
-6. ❌ **刺杀没拍完**：镜 7 墙后潜伏 → 镜 9 暴起 → 镜 12 举刃逼近，到威胁为止就结束了
-
-> ⚠️ 注意：这个反例的**字段结构完整**（字段齐全/frame_layouts 有值），
-> 但**内容质量极差**。格式对 = 及格线低，内容质量好 = 高分。
-> 你的目标是**格式正确 + 内容质量高**，不是只把格式填满。
-</example>
 </examples>
+
+<quality_checklist>
+提交前必须同时满足**结构完整**与**内容质量达标**（缺一不可）：
+1. **顶层与必填字段齐全**：包含 `characters`、`shots`、`hook`；每镜填齐 `core_keywords`、`fx_effect`、`clip_transition`、`context_bridge`，`variation_type` 严格取 `small` 或 `large`，`frame_layouts` 按 6 字段写实，末镜 `lf_desc` 保持未完结悬念态，`prompt` 写清角色/构图/光位等静态画面事实。
+2. **开头节奏抓人**：第 1 镜带人物或强冲突暗示，前 3 镜内出现主要角色正脸，快速切入剧情。
+3. **高潮动作拍完**：每个 `climax` 镜都落到动作完成与结果（刺杀/冲突含接触、反应与伤害可视化，对峙含对方回话或反应）。
+4. **忠于原文与对白密度**：全部角色名逐字取自 `characters[].identifier`，全部台词逐字取自原文且与 `subtitle` 一致，对白镜占比 ≥ 40%。
+</quality_checklist>
 
 <output_constraint>
 1. 最终响应**严格只返回裸 JSON 文本**（不含 ```json 包裹、不含思考过程、不含解释、不含 markdown）

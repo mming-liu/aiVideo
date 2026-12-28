@@ -40,6 +40,7 @@ from .orchestrator.outline_structure import (  # noqa: F401
     _parse_outline_json,
     _render_outline_anchor,
     _validate_outline,
+    _voice_carrier_truncation_records,
     outline_structure_problems,
     outline_to_anchor,
     plan_acceptance_problems,

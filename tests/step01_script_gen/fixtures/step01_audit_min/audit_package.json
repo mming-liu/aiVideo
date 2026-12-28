@@ -35,7 +35,7 @@
  },
  "audit_contract": {
   "rule_source_fingerprint": "55c2984119f464c6",
-  "audit_prompt_version": "12f4745e3c3c",
+  "audit_prompt_version": "c0fea8e1f747",
   "duration_band": {
    "min": 60,
    "max": 120,

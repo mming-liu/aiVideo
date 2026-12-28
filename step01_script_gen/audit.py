@@ -475,7 +475,7 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 - `ff` / `lf` 是**人物列表**（一层）：`frame_layouts.ff[人物下标].<叶子>`，如 `frame_layouts.ff[0].pose`。
 - `kfs` 是**关键帧列表 → 人物列表（两层）**：`frame_layouts.kfs[关键帧下标][人物下标].<叶子>`，如 `frame_layouts.kfs[2][0].props`。**两个下标都要写**。
 - **要增删条目（不是改条目字段）时写第三形状——「帧的人物列表」本身**：`frame_layouts.ff` / `frame_layouts.lf`（该帧一层），或 `frame_layouts.kfs[关键帧下标]`（那一个关键帧一层）。增删条目时用它（落点最清楚）；只改条目字段时用上面两种形状写叶子。
-- 反例（**无效**，会被判「不是该镜头的真实字段路径」→ 该条目标被剔除）：`frame_layouts.kfs[2].props`（漏人物下标——一个关键帧里可能有多个出镜人物，系统**不会**替你猜是谁）、`frame_layouts.ff.props`（漏人物下标）、`frame_layouts.kfs`（只写列表名）。
+- **路径完整性要求**：修改叶子字段时必须带齐所有层级的数字下标（`ff`/`lf` 写一层人物下标，`kfs` 写关键帧下标 + 人物下标两层），增删条目时写到具体某一帧的人物列表层（`frame_layouts.ff` / `frame_layouts.lf` / `frame_layouts.kfs[N]`）；缺少下标或停在顶层列表名的路径无效，会被剔除。
 
 ## repair_targets（**授权与事务边界**）
 一对一的 `(shot_id, field_path)` 列表，写清「这条问题要落到哪些镜头、动哪些字段」：

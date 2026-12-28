@@ -2175,6 +2175,19 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
     由 `_stop_if_outline_unavailable` 按既有诊断停在计划层。
     """
+    # Route A Batch 2：默认关闭的独立两阶段入口；单体循环保持原样。
+    from step01_script_gen.lightweight_plan_two_stage import (
+        maybe_run_two_stage_lightweight_plan,
+    )
+    _two_stage_result = maybe_run_two_stage_lightweight_plan(
+        novel_text, model=model, cache_path=cache_path,
+        deadline_monotonic=deadline_monotonic, run_deadline_at=run_deadline_at,
+        service=service, prior_handoff=prior_handoff, budget_max=budget_max,
+        known_characters=known_characters,
+        character_address_forms=character_address_forms,
+        replan_feedback=replan_feedback, stop_on_stagnation=stop_on_stagnation)
+    if _two_stage_result is not None:
+        return _two_stage_result
     from _text_gen import TextGenerationRequest, create_service
     from step01_script_gen.outline import (_OUTLINE_SYSTEM_PROMPT, _fail,
                                            _outline_max_tokens, _outline_result_skeleton,

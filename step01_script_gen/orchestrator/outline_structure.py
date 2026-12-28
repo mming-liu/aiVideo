@@ -552,6 +552,11 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
                                        "index": None, "path": "",
                                        "reason": "计划缺失或不是 JSON 对象",
                                        "basis": "计划结构：事件/节拍/台词字段必须存在"}])
+    if evidence_locked:
+        from step01_script_gen.lightweight_plan_two_stage import evidence_lock_plan_problems
+        lock_problems = evidence_lock_plan_problems(plan, novel_text)
+        if lock_problems:
+            return _with_protocol_fields(lock_problems)
     # ---- 结构：**先跑、并短路**（工作包 §3：结构无法安全遍历时不强行调用下游）----
     # 复核第 36 轮实测：`shot_beats=7` / `required_facts=7` / `dialogue_lines=7` 时先调
     # 承载检查会抛 `TypeError`；"只按 code 后缀判断能否继续"不足以保证可安全遍历，
