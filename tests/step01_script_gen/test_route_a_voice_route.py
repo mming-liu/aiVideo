@@ -1456,3 +1456,235 @@ def test_t8_source_menu_choices_invariance_on_anonymous_long_quote():
     intro_ref = next(k for k, (s, e) in choices.items() if novel[s:e] == intro)
     assert f"{intro_ref} 仅来源" not in menu_text
 
+
+def _sem_reject_finding(reason="名册内说话人归属与本镜来源不符", suggestion="按原文核对发声者并保留修订依据"):
+    return {
+        "code": "speaker_attribution_error",
+        "requirement_id": "B",
+        "fact_id": "F",
+        "reason": reason,
+        "suggestion": suggestion,
+    }
+
+
+def _det_invalid_stage1(first):
+    bad = copy.deepcopy(first)
+    bad["characters"] = ["旁人"]
+    return bad
+
+
+def test_r12_sem_reselect_llm_scenario1_reselect_converges(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    reject_review = {"findings": [_sem_reject_finding()]}
+    pass_review = {"findings": []}
+    svc = _Svc([bad, first, reject_review, first, pass_review, second])
+    budget = production.CallBudget(max_total_calls=24)
+    bundle = production.prepare_frozen_plan(novel, service=svc, budget=budget)
+    assert bundle["admitted"] is True
+    assert budget.total_model_calls == len(svc.requests) == 6
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.BEAT_SCHEMA["name"],
+    ]
+    a3_prompt = svc.requests[3].user_prompt
+    assert "speaker_attribution_error" in a3_prompt
+    assert "修订依据" in a3_prompt
+    assert "按原文核对发声者并保留修订依据" in a3_prompt
+    assert [(r["round"], r["stage"], r["stage_attempt"], r["kind"], r["next_action"]) for r in records] == [
+        (1, "stage1_lock", 1, "illegal", "retry_stage1"),
+        (2, "stage1_lock", 2, "ok", "stage1_semantic_review"),
+        (3, "stage1_semantic_review", 2, "illegal", "retry_stage1"),
+        (4, "stage1_lock", 3, "ok", "stage1_semantic_review"),
+        (5, "stage1_semantic_review", 3, "ok", "stage2_fill"),
+        (6, "stage2_fill", 1, "ok", "accept"),
+    ]
+
+
+def test_r12_sem_reselect_callable_scenario1_reselect_converges(records):
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        if len(seen_packets) == 1:
+            return [_sem_reject_finding()]
+        return []
+
+    result, svc = _run(novel, bad, first, first, second, semantic_reviewer=reviewer)
+    assert result["executable"] is True, result.get("failure")
+    admission = production.admit_production_plan(result["plan"], novel)
+    assert admission["admitted"] is True
+    assert len(svc.requests) == 4
+    assert len(seen_packets) == 2
+    a3_prompt = svc.requests[2].user_prompt
+    assert "speaker_attribution_error" in a3_prompt
+    assert "修订依据" in a3_prompt
+    assert [r["next_action"] for r in records] == [
+        "retry_stage1", "retry_stage1", "stage2_fill", "accept",
+    ]
+
+
+def test_r12_sem_reselect_llm_scenario2_second_review_failure_stops(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    reject_one = {"findings": [_sem_reject_finding()]}
+    reject_two = {"findings": [_sem_reject_finding(reason="二次复核仍发现归属问题", suggestion="再次核对原文")]}
+    result, svc = _run(novel, bad, first, reject_one, first, reject_two, second)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 5
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+    ]
+    assert result["failure"]["attempts"][-1]["stage"] == "stage1_semantic_review"
+    assert result["failure"]["attempts"][-1]["next_action"] == "stop"
+    assert records[-1]["stage"] == "stage1_semantic_review"
+    assert records[-1]["next_action"] == "stop"
+    assert "3 次尝试" in result["failure"]["detail"]
+
+
+def test_r12_sem_reselect_callable_scenario2_second_review_failure_stops(records):
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        return [_sem_reject_finding(suggestion="再次核对原文")]
+
+    result, svc = _run(novel, bad, first, first, second, semantic_reviewer=reviewer)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 3
+    assert len(seen_packets) == 2
+    assert records[-1]["stage_attempt"] == 3
+    assert records[-1]["next_action"] == "stop"
+
+
+def test_r12_sem_reselect_llm_scenario3_reselect_broken_deterministic_stops(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    reject_review = {"findings": [_sem_reject_finding()]}
+    result, svc = _run(novel, bad, first, reject_review, bad, {"findings": []}, second)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 4
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+    ]
+    assert records[-1]["stage"] == "stage1_lock"
+    assert records[-1]["stage_attempt"] == 3
+    assert records[-1]["next_action"] == "stop"
+    assert "invalid_speaker" in result["acceptance"]["codes"]
+
+
+def test_r12_sem_reselect_callable_scenario3_reselect_broken_deterministic_stops(records):
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        return [_sem_reject_finding()]
+
+    result, svc = _run(novel, bad, first, bad, second, semantic_reviewer=reviewer)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 3
+    assert len(seen_packets) == 1
+    assert records[-1]["stage_attempt"] == 3
+    assert records[-1]["next_action"] == "stop"
+
+
+def test_r12_sem_reselect_guard_deterministic_failures_never_extend_limit(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, _second = _case()
+    bad = _det_invalid_stage1(first)
+    result, svc = _run(novel, bad, bad)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 2
+    assert svc.schemas == [route.FACT_SCHEMA["name"], route.FACT_SCHEMA["name"]]
+
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        return []
+
+    result2, svc2 = _run(novel, bad, bad, semantic_reviewer=reviewer)
+    assert result2["executable"] is False
+    assert result2["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc2.requests) == 2
+    assert seen_packets == []
+
+
+def test_r12_sem_reselect_guard_semantic_retry_hard_cap(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    reject_review = {"findings": [_sem_reject_finding()]}
+    result, svc = _run(novel, first, reject_review, first, reject_review, second)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 4
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+    ]
+
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        return [_sem_reject_finding()]
+
+    result2, svc2 = _run(novel, first, first, semantic_reviewer=reviewer)
+    assert result2["executable"] is False
+    assert result2["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc2.requests) == 2
+    assert len(seen_packets) == 2
+
+
+def test_r12_sem_reselect_guard_malformed_second_review_fails_closed(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    reject_review = {"findings": [_sem_reject_finding()]}
+    result, svc = _run(novel, bad, first, reject_review, first, {"findings": "bad"}, second)
+    assert result["executable"] is False
+    assert result["failure"]["code"] == "stage1_lock_invalid"
+    assert len(svc.requests) == 5
+    assert "stage1_semantic_insufficient" in result["acceptance"]["codes"]
+    assert records[-1]["next_action"] == "stop"
+
+
+def test_r12_sem_reselect_guard_budget_cap_blocks_side_channel(records, monkeypatch):
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    novel, first, second = _case()
+    bad = _det_invalid_stage1(first)
+    reject_review = {"findings": [_sem_reject_finding()]}
+    svc = _Svc([bad, first, reject_review, first, {"findings": []}, second])
+    budget = production.CallBudget(max_total_calls=4)
+    with pytest.raises(production.CallBudgetExhausted):
+        production.prepare_frozen_plan(novel, service=svc, budget=budget)
+    assert len(svc.requests) == 4
+    assert budget.total_model_calls == 4
+

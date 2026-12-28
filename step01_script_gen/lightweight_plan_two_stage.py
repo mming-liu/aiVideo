@@ -12,7 +12,8 @@ Batch 1 (pure, 0-LLM validators):
 
 Batch 2 (opt-in orchestration):
 - `STAGE1_LOCK_PROMPT` / `STAGE2_FILL_PROMPT`: concise, positive-only prompts.
-- `run_two_stage_lightweight_plan(...)`: Stage 1 (max 2 attempts) -> Stage 2
+- `run_two_stage_lightweight_plan(...)`: Stage 1 (max 2 deterministic attempts;
+  after a semantic-review rejection, at most 1 reselect attempt) -> Stage 2
   (max 2 attempts), sharing the existing `service` accounting, round archive
   writer and deadline control.  It only runs when
   `LIGHTWEIGHT_PLAN_TWO_STAGE=1` (default off).
@@ -2214,7 +2215,8 @@ def run_two_stage_lightweight_plan(
     stop_on_stagnation: bool = False,
     semantic_reviewer=None,
 ) -> dict:
-    """Route A two-stage planning: Stage 1 lock (max 2) -> Stage 2 fill (max 2).
+    """Route A two-stage planning: Stage 1 lock (max 2 deterministic attempts;
+    at most 1 semantic-review reselect) -> Stage 2 fill (max 2).
 
     Reuses the injected `service` (one `generate()` call per attempt, no hidden
     calls), the shared round archive writer (`round_archive_writer`) and the
@@ -2330,7 +2332,11 @@ def run_two_stage_lightweight_plan(
     stage1_problems: list[dict] = []
     stage1_draft = None
     locked: LockedStage1 | None = None
-    for attempt_no in (1, 2):
+    attempt_no = 0
+    stage1_limit = 2
+    sem_retries = 0
+    while attempt_no < stage1_limit:
+        attempt_no += 1
         if _deadline_expired():
             return _finish_fail(
                 "deadline_exhausted",
@@ -2393,6 +2399,11 @@ def run_two_stage_lightweight_plan(
                 if sem_issues:
                     _locked_cand = None
                     stage1_problems = [_problem(*issue) for issue in sem_issues]
+                    if sem_retries < 1:
+                        sem_retries += 1
+                        stage1_limit = max(stage1_limit, attempt_no + 1)
+                    else:
+                        stage1_limit = attempt_no
             else:
                 attempts.append({
                     "stage": "stage1_lock", "code": "ok", "call_id": cid,
@@ -2447,7 +2458,11 @@ def run_two_stage_lightweight_plan(
                 else:
                     sem_issues = vr2.validate_semantic_findings(_rev_data["findings"], prepared)
                 _rev_probs = _tag_problem_owners([_problem(*issue) for issue in sem_issues], stage1=True)
-                _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if attempt_no < 2 else "stop")
+                can_retry_sem = bool(_rev_probs) and sem_retries < 1
+                if can_retry_sem:
+                    sem_retries += 1
+                    stage1_limit = max(stage1_limit, attempt_no + 1)
+                _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if can_retry_sem else "stop")
                 attempts.append({
                     "stage": "stage1_semantic_review",
                     "code": "ok" if not _rev_probs else "illegal",
@@ -2468,6 +2483,8 @@ def run_two_stage_lightweight_plan(
                     break
                 stage1_problems = _rev_probs
                 stage1_draft = _data if isinstance(_data, dict) else None
+                if not can_retry_sem:
+                    break
                 continue
         stage1_problems = _tag_problem_owners(stage1_problems, stage1=True)
         if _locked_cand is not None and not stage1_problems:
@@ -2484,7 +2501,7 @@ def run_two_stage_lightweight_plan(
                             attempt_no=attempt_no, next_action="stage2_fill",
                             plan_in=stage1_draft, record_round=stage1_round)
             break
-        _next = "retry_stage1" if attempt_no < 2 else "stop"
+        _next = "retry_stage1" if attempt_no < stage1_limit else "stop"
         attempts.append({
             "stage": "stage1_lock", "code": "illegal", "call_id": cid,
             "problems": sorted(_code_set(stage1_problems)),
