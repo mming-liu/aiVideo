@@ -163,8 +163,15 @@ def _place_handoffs(base, schedule, plans):
 
 
 def prepare_episodes(base, novel, identity, prior_revision):
+    from step01_script_gen import plan_voice_route as vr2
     from .production import admit_production_plan
 
+    if isinstance(base, dict) and isinstance(base.get("voice_contract"), dict):
+        order_issues = vr2.check_contract_event_order(base["voice_contract"])
+        if order_issues:
+            raise ValueError(
+                f"Episode voice contract event order infeasible: {order_issues[0][0]}: {order_issues[0][2]}"
+            )
     schedule = split.plan_episodes(novel, base)
     count = schedule["episode_count"]
     if schedule["over_max_count_cap"] or count > schedule["bounds"]["max_count"]:

@@ -1550,6 +1550,171 @@ def check_compiled_preaudit_readiness(
     return findings
 
 
+def _resolve_hook_voice_refs(
+    outline: dict,
+    plan_bundle: dict,
+    hook_spoken: list[str],
+    hook_carrier: str,
+) -> list[dict]:
+    """Resolve hook dialogue refs using local episode dialogue indices with parent-UID verification (fail-closed)."""
+    if not hook_spoken and not hook_carrier:
+        return []
+    from shared import presentation_contract as pc
+
+    dialogue_by_id: dict[str, dict] = {}
+    for row in plan_bundle.get("voice_index") or []:
+        if isinstance(row, dict) and row.get("kind") == "dialogue":
+            rid = str(row.get("id") or "").strip()
+            if rid:
+                dialogue_by_id[rid] = row
+    try:
+        view_obj, view_errs = pc.view_from_plan(outline)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"hook_voice_refs_unresolvable: 无法解析钩子展示视图（{type(exc).__name__}: {exc}）") from exc
+    if view_errs or not isinstance(view_obj, dict) or not isinstance(view_obj.get("hook_bindings"), dict):
+        raise ValueError(f"hook_voice_refs_unresolvable: 钩子展示视图无效（{view_errs}）")
+
+    local_uid_to_vid: dict[str, str] = {}
+    local_uid_to_text: dict[str, str] = {}
+    for idx, unit in enumerate(view_obj.get("dialogue_units") or [], 1):
+        if isinstance(unit, dict):
+            luid = str(unit.get("uid") or "").strip()
+            if luid:
+                local_uid_to_vid[luid] = f"D{idx}"
+                local_uid_to_text[luid] = str(unit.get("text") or "")
+
+    hb = view_obj["hook_bindings"]
+    carrier_refs = hb.get("carriers") or []
+    for cref in carrier_refs:
+        if isinstance(cref, dict) and cref.get("kind") == pc.KIND_INVALID:
+            raise ValueError(f"hook_voice_refs_unresolvable: hook_carrier 含非法载体声明 {cref.get('raw')!r}")
+    spoken_uids = [str(u).strip() for u in (hb.get("spoken_uids") or []) if str(u).strip()]
+    carrier_dlg_uids = [
+        str(cref.get("uid") or "").strip()
+        for cref in carrier_refs
+        if isinstance(cref, dict) and cref.get("kind") == pc.KIND_DIALOGUE and str(cref.get("uid") or "").strip()
+    ]
+    if spoken_uids and carrier_refs and set(spoken_uids) != set(carrier_dlg_uids):
+        raise ValueError(
+            f"hook_voice_refs_conflict: hook_spoken 映射 {spoken_uids} 与 hook_carrier 映射 {carrier_dlg_uids} 不一致"
+        )
+    target_local_uids = list(dict.fromkeys(spoken_uids or carrier_dlg_uids))
+    if not target_local_uids:
+        if not hook_spoken and carrier_refs and all(
+            isinstance(cref, dict) and cref.get("kind") in (pc.KIND_VISUAL, pc.KIND_NARRATION)
+            for cref in carrier_refs
+        ):
+            return []
+        raise ValueError("hook_voice_refs_unresolvable: 声明了有声钩子但无法在本集对白表中解析对应条目")
+
+    local_beats_by_uid: dict[str, list[int]] = {}
+    for b_idx, beat in enumerate(view_obj.get("beats") or [], 1):
+        if not isinstance(beat, dict):
+            continue
+        vref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+        if vref.get("kind") == pc.KIND_DIALOGUE:
+            luid = str(vref.get("uid") or "").strip()
+            if luid:
+                local_beats_by_uid.setdefault(luid, []).append(b_idx)
+
+    speech_voices = ((outline.get("speech") or {}).get("voices") or {}) if isinstance(outline, dict) else {}
+    dialogue_voice_units = [
+        r for r in (outline.get("voice_units") or [])
+        if isinstance(r, dict) and str(r.get("unit_uid") or "").startswith("d")
+    ]
+    allowed_parent_locked_uids: set[str] = set()
+    vc = outline.get("voice_contract") if isinstance(outline, dict) else None
+    if isinstance(vc, dict):
+        vc_hook_vids = list(((vc.get("stage2") or {}).get("hook_voice_ids")) or [])
+        vc_units_by_vid = {
+            f"V{u['sequence']}": u
+            for u in (((vc.get("lock") or {}).get("units")) or [])
+            if isinstance(u, dict) and u.get("sequence") is not None
+        }
+        allowed_parent_locked_uids = {
+            str(vc_units_by_vid[v].get("unit_uid") or "").strip()
+            for v in vc_hook_vids
+            if v in vc_units_by_vid and str(vc_units_by_vid[v].get("unit_uid") or "").strip()
+        }
+
+    selected_vids: list[str] = []
+    for luid in target_local_uids:
+        vid = local_uid_to_vid.get(luid)
+        if not vid or vid not in dialogue_by_id:
+            raise ValueError(f"hook_voice_refs_unresolvable: 局部钩子 {luid!r} 不在本集对白表中")
+        row = dialogue_by_id[vid]
+        row_text = str(row.get("text") or "")
+        if local_uid_to_text.get(luid) != row_text:
+            raise ValueError(f"hook_voice_refs_text_mismatch: 局部钩子 {luid}({vid}) 文本与 voice_index 不一致")
+        expected_beats = local_beats_by_uid.get(luid) or []
+        row_beats = list(row.get("beats") or [])
+        if expected_beats and row_beats != expected_beats:
+            raise ValueError(f"hook_voice_refs_beat_mismatch: 局部钩子 {luid}({vid}) 节拍 {row_beats} 与视图 {expected_beats} 不一致")
+        d_idx = int(vid[1:])
+        vu_row = dialogue_voice_units[d_idx - 1] if 1 <= d_idx <= len(dialogue_voice_units) else None
+        vmeta = speech_voices.get(vid) if isinstance(speech_voices, dict) else None
+        if isinstance(vc, dict):
+            if vu_row is None:
+                raise ValueError(f"hook_voice_refs_parent_mismatch: {vid} 缺少 voice_units 父身份记录")
+            speech_uid = str(vmeta.get("unit_uid") or "").strip() if isinstance(vmeta, dict) else ""
+            vu_uid = str(vu_row.get("unit_uid") or "").strip()
+            if not speech_uid or not vu_uid or speech_uid != vu_uid:
+                raise ValueError(
+                    f"hook_voice_refs_parent_mismatch: {vid} speech.unit_uid={speech_uid!r} 与 voice_units={vu_uid!r} 缺失或不一致"
+                )
+            locked_uid = str(vu_row.get("locked_unit_uid") or "").strip()
+            if not locked_uid or locked_uid not in allowed_parent_locked_uids:
+                raise ValueError(f"hook_voice_refs_parent_mismatch: {vid} 父锁定身份 {locked_uid!r} 缺失或不在父章锁定钩子集合中")
+        elif isinstance(vmeta, dict) and vmeta.get("unit_uid") and vu_row is not None:
+            if str(vmeta.get("unit_uid") or "").strip() != str(vu_row.get("unit_uid") or "").strip():
+                raise ValueError(
+                    f"hook_voice_refs_parent_mismatch: {vid} speech.unit_uid={vmeta.get('unit_uid')!r} 与 voice_units={vu_row.get('unit_uid')!r} 不一致"
+                )
+        if vu_row is not None:
+            if str(vu_row.get("echo_text") or "") and str(vu_row.get("echo_text") or "") != row_text:
+                raise ValueError(f"hook_voice_refs_text_mismatch: {vid} voice_units 文本与 voice_index 不一致")
+            if str(vu_row.get("speaker") or "") and str(row.get("speaker_name") or "") and str(vu_row.get("speaker") or "") != str(row.get("speaker_name") or ""):
+                raise ValueError(f"hook_voice_refs_speaker_mismatch: {vid} 说话人与 voice_index 不一致")
+        selected_vids.append(vid)
+
+    if hook_spoken:
+        resolved_texts = [str(dialogue_by_id[vid].get("text") or "").strip() for vid in selected_vids]
+        if sorted(resolved_texts) != sorted(hook_spoken):
+            raise ValueError(
+                f"hook_voice_refs_text_mismatch: 本集解析钩子对白 {resolved_texts} 与声明 hook_spoken {hook_spoken} 不一致"
+            )
+
+    return [
+        {
+            "id": vid,
+            "beats": list(dialogue_by_id[vid].get("beats") or []),
+            "speaker_name": str(dialogue_by_id[vid].get("speaker_name") or ""),
+            "text": str(dialogue_by_id[vid].get("text") or ""),
+        }
+        for vid in selected_vids
+    ]
+
+
+def _attach_chapter_hook_payload(payload: dict, outline: dict, plan_bundle: dict) -> None:
+    end_hook = str(outline.get("end_hook") or "").strip()
+    raw_hook_spoken = outline.get("hook_spoken")
+    if isinstance(raw_hook_spoken, list):
+        hook_spoken = [str(s).strip() for s in raw_hook_spoken if str(s).strip()]
+    elif isinstance(raw_hook_spoken, str) and raw_hook_spoken.strip():
+        hook_spoken = [raw_hook_spoken.strip()]
+    else:
+        hook_spoken = []
+    hook_carrier = str(outline.get("hook_carrier") or "").strip()
+    if end_hook or hook_spoken or hook_carrier:
+        hook_voice_refs = _resolve_hook_voice_refs(outline, plan_bundle, hook_spoken, hook_carrier)
+        payload["chapter_hook"] = {
+            "end_hook": end_hook,
+            "hook_spoken": hook_spoken,
+            "hook_carrier": hook_carrier,
+            "hook_voice_refs": hook_voice_refs,
+        }
+
+
 def build_author_user_prompt(
     *,
     identity: dict,
@@ -1574,62 +1739,7 @@ def build_author_user_prompt(
         "single_shot_max_sec": single_shot_max_sec,
     }
     outline = plan_bundle.get("plan") or {}
-    end_hook = str(outline.get("end_hook") or "").strip()
-    raw_hook_spoken = outline.get("hook_spoken")
-    if isinstance(raw_hook_spoken, list):
-        hook_spoken = [str(s).strip() for s in raw_hook_spoken if str(s).strip()]
-    elif isinstance(raw_hook_spoken, str) and raw_hook_spoken.strip():
-        hook_spoken = [raw_hook_spoken.strip()]
-    else:
-        hook_spoken = []
-    hook_carrier = str(outline.get("hook_carrier") or "").strip()
-    if end_hook or hook_spoken or hook_carrier:
-        from shared import presentation_contract as pc
-
-        dialogue_by_id: dict[str, dict] = {}
-        for row in plan_bundle.get("voice_index") or []:
-            if isinstance(row, dict) and row.get("kind") == "dialogue":
-                rid = str(row.get("id") or "").strip()
-                if rid:
-                    dialogue_by_id[rid] = row
-        uid_to_vid: dict[str, str] = {}
-        speech_voices = ((outline.get("speech") or {}).get("voices") or {}) if isinstance(outline, dict) else {}
-        if isinstance(speech_voices, dict):
-            for vid, meta in speech_voices.items():
-                if vid in dialogue_by_id and isinstance(meta, dict):
-                    u_uid = str(meta.get("unit_uid") or "").strip()
-                    if u_uid:
-                        uid_to_vid[u_uid] = vid
-        selected_vids: list[str] = []
-        try:
-            view_obj, view_errs = pc.view_from_plan(outline)
-        except Exception:  # noqa: BLE001
-            view_obj, view_errs = None, ["view_failed"]
-        if not view_errs and isinstance(view_obj, dict) and isinstance(view_obj.get("hook_bindings"), dict):
-            for uid in view_obj["hook_bindings"].get("spoken_uids") or []:
-                vid = uid_to_vid.get(str(uid).strip())
-                if vid and vid in dialogue_by_id:
-                    selected_vids.append(vid)
-        if not selected_vids and hook_carrier:
-            for match in re.finditer(r"台词(\d+)", hook_carrier):
-                vid = f"D{int(match.group(1))}"
-                if vid in dialogue_by_id:
-                    selected_vids.append(vid)
-        hook_voice_refs = [
-            {
-                "id": vid,
-                "beats": list(dialogue_by_id[vid].get("beats") or []),
-                "speaker_name": str(dialogue_by_id[vid].get("speaker_name") or ""),
-                "text": str(dialogue_by_id[vid].get("text") or ""),
-            }
-            for vid in dict.fromkeys(selected_vids)
-        ]
-        payload["chapter_hook"] = {
-            "end_hook": end_hook,
-            "hook_spoken": hook_spoken,
-            "hook_carrier": hook_carrier,
-            "hook_voice_refs": hook_voice_refs,
-        }
+    _attach_chapter_hook_payload(payload, outline, plan_bundle)
     if outline.get("episode_context"):
         payload["episode_context"] = outline["episode_context"]
         payload["episode_rule"] = (

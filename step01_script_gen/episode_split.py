@@ -792,6 +792,14 @@ def plan_episodes(
 
     if not isinstance(outline_plan, dict) or not outline_plan:
         raise ValueError("outline_plan 不能为空")
+    if isinstance(outline_plan.get("voice_contract"), dict):
+        from step01_script_gen import plan_voice_route as vr2
+
+        order_issues = vr2.check_contract_event_order(outline_plan["voice_contract"])
+        if order_issues:
+            raise ValueError(
+                f"Episode voice contract event order infeasible: {order_issues[0][0]}: {order_issues[0][2]}"
+            )
     view, view_errs = pc.view_from_plan(copy.deepcopy(outline_plan))
     if view_errs or not isinstance(view, dict):
         raise ValueError(f"outline_plan 无法投影为关系视图: {view_errs}")

@@ -2121,6 +2121,7 @@ _UPSTREAM_ADMISSION_CODES = frozenset({
     "INVALID_SPEECH_PLAN",
     "voice_lock_changed",
     "voice_lock_digest",
+    "stage1_voice_event_order_conflict",
 })
 
 

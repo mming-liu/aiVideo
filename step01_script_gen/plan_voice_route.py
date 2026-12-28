@@ -272,6 +272,111 @@ def _timing_issues(error, data, novel, menu, requirements):
     return issues
 
 
+def _unit_order_fields(unit):
+    if isinstance(unit, dict):
+        span = unit.get("span") or {}
+        return (
+            int(unit.get("sequence") or 0),
+            str(unit.get("event_id") or ""),
+            tuple(unit.get("requirement_ids") or ()),
+            int(span.get("start") or 0),
+            int(span.get("end") or 0),
+        )
+    return (
+        int(unit.sequence),
+        str(unit.event_id),
+        tuple(unit.requirement_ids),
+        int(unit.span.start),
+        int(unit.span.end),
+    )
+
+
+def check_voice_event_order(events, units):
+    """Verify compiled voice order is jointly feasible with events array playback order."""
+    event_pos = {
+        str(ev["id"]): idx
+        for idx, ev in enumerate(events or ())
+        if isinstance(ev, dict) and str(ev.get("id") or "").strip()
+    }
+    issues = []
+    max_pos = -1
+    max_info = None
+    for unit in units or ():
+        seq, ev_id, req_ids, start, end = _unit_order_fields(unit)
+        vid = f"V{seq}"
+        reqs = ",".join(req_ids) or "无"
+        if ev_id not in event_pos:
+            issues.append((
+                "stage1_voice_event_order_conflict",
+                vid,
+                f"声音 {vid}（义务 {reqs}，原文 [{start}:{end}]）归属未知事件 {ev_id!r}；请归入 events 中的合法事件",
+            ))
+            continue
+        pos = event_pos[ev_id]
+        if pos < max_pos and max_info is not None:
+            m_vid, m_ev, m_pos, m_reqs, m_start, m_end = max_info
+            issues.append((
+                "stage1_voice_event_order_conflict",
+                vid,
+                f"声音顺序与事件顺序冲突：{vid}（事件 {ev_id} 位置 {pos}，义务 {reqs}，原文 [{start}:{end}]）"
+                f"晚于原文更靠前的 {m_vid}（事件 {m_ev} 位置 {m_pos}，义务 {m_reqs}，原文 [{m_start}:{m_end}]）；"
+                f"请调整事实归属或事件顺序使声音顺序与事件播放顺序一致",
+            ))
+        elif pos > max_pos:
+            max_pos = pos
+            max_info = (vid, ev_id, pos, reqs, start, end)
+    return issues
+
+
+def check_beat_event_order(events, shot_beats):
+    """Verify full shot_beats sequence (including silent beats) follows events array playback order."""
+    event_pos = {
+        str(ev["id"]): idx
+        for idx, ev in enumerate(events or ())
+        if isinstance(ev, dict) and str(ev.get("id") or "").strip()
+    }
+    issues = []
+    max_pos = -1
+    max_ref = ""
+    for idx, beat in enumerate(shot_beats or (), 1):
+        if not isinstance(beat, dict):
+            continue
+        ev_id = str(beat.get("event_id") or "")
+        if ev_id not in event_pos:
+            continue
+        pos = event_pos[ev_id]
+        if pos < max_pos:
+            vid = str(beat.get("voice_id") or "").strip()
+            role_tag = f"voice_id={vid}" if vid else "无声拍"
+            src = str(beat.get("source_id") or "")
+            issues.append((
+                "stage2_beat_event_order_conflict",
+                f"shot_beats[{idx - 1}].event_id",
+                f"节拍事件顺序倒挂：B{idx}（{role_tag}，事件 {ev_id} 位置 {pos}，来源 {src}）"
+                f"位于前序拍 {max_ref} 之后；请按事件播放顺序排布全部节拍",
+            ))
+        elif pos > max_pos:
+            max_pos = pos
+            max_ref = f"B{idx}({ev_id} 位置 {pos})"
+    return issues
+
+
+def check_contract_event_order(contract):
+    """Shared frozen-contract check reused by readback verification and pre-episode split."""
+    if not isinstance(contract, dict):
+        return []
+    stage1 = contract.get("stage1") if isinstance(contract.get("stage1"), dict) else {}
+    stage2 = contract.get("stage2") if isinstance(contract.get("stage2"), dict) else {}
+    lock = contract.get("lock") if isinstance(contract.get("lock"), dict) else {}
+    events = stage1.get("events") if isinstance(stage1.get("events"), list) else []
+    units = lock.get("units") if isinstance(lock.get("units"), list) else []
+    shot_beats = stage2.get("shot_beats") if isinstance(stage2.get("shot_beats"), list) else []
+    issues = []
+    issues.extend(check_voice_event_order(events, units))
+    issues.extend(check_beat_event_order(events, shot_beats))
+    return issues
+
+
 def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False):
     """Separate the source lock from the evidence actually sent to legacy carriers."""
     _shape(data, FACT_SCHEMA["schema"], "stage1")
@@ -304,12 +409,12 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
     except VoiceTimingError as exc:
         raise PickErrors(_timing_issues(exc, data, novel, menu, requirements)) from exc
     _check(any(u.delivery == DELIVERY_SPOKEN for u in lock.units), "plan_no_dialogue_lines", "voice_picks")
-    death_issues = []
+    post_issues = check_voice_event_order(data["events"], lock.units)
     for idx, fv in enumerate(data["fatal_victims"]):
         has_ev_key = "evidence_id" in fv
         ev_ref = str(fv.get("evidence_id") or "").strip()
         if not ev_ref and (not allow_legacy_fatal or has_ev_key):
-            death_issues.append((
+            post_issues.append((
                 "death_evidence_missing",
                 f"stage1.fatal_victims[{idx}].evidence_id",
                 f"确定死亡者「{fv['name']}」缺少非空死亡依据 evidence_id；请从原文表填写致死过程或确认死亡的原文编号",
@@ -319,8 +424,8 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
         fb_ref = str(fv.get("flashback_evidence_id") or "").strip()
         if fb_ref:
             _span(fb_ref, menu)
-    if death_issues:
-        raise PickErrors(death_issues)
+    if post_issues:
+        raise PickErrors(post_issues)
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}
     rows = []
     for f in lock.facts:
@@ -358,7 +463,7 @@ SEMANTIC_REVIEW_PROMPT = """独立核验已编译的事实来源、必达义务�
 1. 说话人归属准确（speaker_attribution_error）：每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致。
 2. 否定、条件与因果极性准确（negation_polarity_error）：statement 与锚点完整保留原文的否定、条件与转折结论。
 3. 发声方式准确（delivery_mode_mismatch）：出口台词标 spoken，心里想法标 inner_monologue，叙述标 narration，纯可见动作标 visual。
-4. 锚点与死亡依据完整（anchor_omits_key_conclusion / death_evidence_missing）：每项锚点及编译声音覆盖该义务核心结论，确定死亡者具备对应死亡依据编号。
+4. 锚点、复合义务与死亡依据完整（anchor_omits_key_conclusion / death_evidence_missing）：每项锚点及编译声音覆盖该义务核心结论；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息，标为 visual 的义务须能仅由画面锚点独立承载，确定死亡者具备对应死亡依据编号。
 全部核验通过返回 {"findings":[]}；存在语义缺陷时在 findings 中列出具体 requirement_id 或 fact_id、reason 与正向修订依据 suggestion。"""
 
 
@@ -459,8 +564,18 @@ def beat_context(prepared, novel=""):
     return "\n".join(rows)
 
 
+def _covering_menu_refs(anchor, menu):
+    matches = [
+        (end - start, start, ref)
+        for ref, (start, end) in menu.items()
+        if Span(start, end).contains(anchor)
+    ]
+    matches.sort()
+    return [ref for _, _, ref in matches]
+
+
 def bind(data, prepared, menu, novel, *, normalizations=None):
-    """Expand beat references into the existing validator's exact input shape."""
+    """Two-phase declared-index binder: separate existence/duplicate/missing/order/event/type/joint coverage."""
     _shape(data, BEAT_SCHEMA["schema"], "stage2")
     locked_facts = {f.uid for f in prepared.lock.facts}
     if data["unsupported_fact_ids"]:
@@ -479,6 +594,7 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                for q in f.requirements if q.delivery == VISUAL}
     legal_visual_ids = sorted(visuals)
     unit_by_vid = {f"V{u.sequence}": u for u in prepared.lock.units}
+    legal_vids_range = f"V1..V{len(prepared.lock.units)}" if prepared.lock.units else "无"
     legal_spoken_vids = [f"V{u.sequence}" for u in prepared.lock.units if u.delivery == DELIVERY_SPOKEN]
     events = {e["id"] for e in prepared.projected["events"]}
     death_spans = {}
@@ -489,8 +605,10 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
             fb_span = Span(*menu[fb_ref]) if fb_ref and fb_ref in menu else None
             death_spans[fv["name"]] = (fv["event_id"], Span(*menu[ev_ref]), ev_ref, fb_span)
     lines, narrations, beats, deaths, issues = [], [], [], [], []
-    next_voice = 1
-    spoken = {}
+    seen_voice_pos = {}
+    declared_voices = []
+    declared_visuals = set()
+    mounted_spoken = {}
     for i, b in enumerate(data["shot_beats"], 1):
         path = f"shot_beats[{i-1}]"
         if b["event_id"] not in events or not b["text"] or not b["purpose"]:
@@ -512,40 +630,49 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
             source = novel[span.start:span.end]
         speaker, carrier = "", "画面"
         beat_unit = None
-        if b["voice_id"]:
-            if next_voice <= len(prepared.lock.units) and b["voice_id"] == f"V{next_voice}":
-                u = prepared.lock.units[next_voice - 1]
+        vid = b["voice_id"]
+        if vid:
+            if vid not in unit_by_vid:
+                issues.append((
+                    "voice_binding_invalid",
+                    f"{path}.voice_id",
+                    f"voice_id={vid!r} 不存在；合法声音范围：{legal_vids_range}",
+                ))
+            elif vid in seen_voice_pos:
+                issues.append((
+                    "voice_binding_duplicate",
+                    f"{path}.voice_id",
+                    f"voice_id={vid!r} 已在 B{seen_voice_pos[vid]} 挂载，不可重复挂载",
+                ))
+            else:
+                u = unit_by_vid[vid]
                 beat_unit = u
-                if b["event_id"] != u.event_id:
+                seen_voice_pos[vid] = i
+                declared_voices.append((i, path, vid, u))
+                if b["event_id"] in events and b["event_id"] != u.event_id:
                     issues.append((
                         "voice_event_conflict",
                         f"{path}.event_id",
-                        f"voice_id={b['voice_id']} 属于事件 {u.event_id}，当前 event_id={b['event_id']!r}；请将本拍归入 {u.event_id}",
+                        f"voice_id={vid} 属于事件 {u.event_id}，当前 event_id={b['event_id']!r}；请将本拍归入 {u.event_id}",
                     ))
-                next_voice += 1
                 if u.delivery != DELIVERY_SPOKEN:
                     narrations.append({"text": u.text, "source": u.text})
                     carrier = f"旁白{len(narrations)}"
                 else:
                     speaker = u.speaker
                     lines.append(u.text)
-                    spoken[b["voice_id"]] = u.text
+                    mounted_spoken[vid] = u.text
                     carrier = f"台词{len(lines)}"
                 for uid in u.requirement_ids:
                     refs[uid].append(f"B{i}/{carrier}")
-            else:
-                expected_vid = f"V{next_voice}" if next_voice <= len(prepared.lock.units) else "空串（全部声音已挂载）"
-                issues.append((
-                    "voice_binding_order",
-                    f"{path}.voice_id",
-                    f"voice_id={b['voice_id']!r} 顺序错误，当前应挂载 {expected_vid}",
-                ))
+        beat_visual_candidates = []
+        seen_in_beat = set()
         for uid in b["visual_ids"]:
             if uid not in visuals and beat_unit is not None and uid in beat_unit.requirement_ids:
                 if isinstance(normalizations, list):
                     normalizations.append(dict(
                         path=f"{path}.visual_ids", action="dropped_same_beat_voice_req",
-                        requirement_id=uid, voice_id=b["voice_id"],
+                        requirement_id=uid, voice_id=vid,
                     ))
                 continue
             if uid not in visuals:
@@ -563,6 +690,7 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                         f"visual_ids 错误值 {uid!r} 不存在；合法 visual_ids：{', '.join(legal_visual_ids) or '无'}",
                     ))
                 continue
+            declared_visuals.add(uid)
             v_ev, v_anchor = visuals[uid]
             if v_ev != b["event_id"]:
                 issues.append((
@@ -570,20 +698,57 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     f"{path}.visual_ids",
                     f"视觉义务 {uid} 属于事件 {v_ev}，当前拍 event_id={b['event_id']!r}；请移至事件 {v_ev} 的节拍",
                 ))
-            elif span is not None and not span.contains(v_anchor):
+            elif refs[uid] or uid in seen_in_beat:
+                prev_loc = ",".join(refs[uid]) if refs[uid] else f"B{i}/画面"
                 issues.append((
                     "visual_binding_invalid",
                     f"{path}.visual_ids",
-                    f"视觉义务 {uid} 锚点 [{v_anchor.start}:{v_anchor.end}] 未被本拍 source_id={b['source_id']}[{span.start}:{span.end}] 覆盖；请改选覆盖该锚点的原文表编号",
-                ))
-            elif refs[uid]:
-                issues.append((
-                    "visual_binding_invalid",
-                    f"{path}.visual_ids",
-                    f"视觉义务 {uid} 已在 {','.join(refs[uid])} 绑定，不可重复填入 visual_ids",
+                    f"视觉义务 {uid} 已在 {prev_loc} 绑定，不可重复填入 visual_ids",
                 ))
             else:
-                refs[uid].append(f"B{i}/画面")
+                seen_in_beat.add(uid)
+                beat_visual_candidates.append((uid, v_anchor))
+        if beat_visual_candidates:
+            legal_sources = {uid: _covering_menu_refs(v_anchor, menu) for uid, v_anchor in beat_visual_candidates}
+            if len(beat_visual_candidates) >= 2:
+                first_uid = beat_visual_candidates[0][0]
+                common_sources = [
+                    ref for ref in legal_sources[first_uid]
+                    if all(ref in legal_sources[u2] for u2, _ in beat_visual_candidates[1:])
+                ]
+                if not common_sources:
+                    per_item = "；".join(
+                        f"{uid} 合法来源：{', '.join(legal_sources[uid][:3]) or '无'}"
+                        for uid, _ in beat_visual_candidates
+                    )
+                    uids_str = "、".join(uid for uid, _ in beat_visual_candidates)
+                    issues.append((
+                        "visual_binding_invalid",
+                        f"{path}.visual_ids",
+                        f"视觉义务 {uids_str} 无共同来源交集，无法由单拍单个 source_id 同时覆盖；请拆分为独立节拍分别绑定（{per_item}）",
+                    ))
+                elif span is not None and b["source_id"] in common_sources:
+                    for uid, _ in beat_visual_candidates:
+                        refs[uid].append(f"B{i}/画面")
+                elif span is not None:
+                    uids_str = "、".join(uid for uid, _ in beat_visual_candidates)
+                    issues.append((
+                        "visual_binding_invalid",
+                        f"{path}.visual_ids",
+                        f"本拍 source_id={b['source_id']}[{span.start}:{span.end}] 未同时覆盖视觉义务 {uids_str}；共同合法来源：{', '.join(common_sources[:3])}",
+                    ))
+            else:
+                uid, v_anchor = beat_visual_candidates[0]
+                if span is not None and not span.contains(v_anchor):
+                    cands = legal_sources[uid][:3]
+                    hint = f"；合法来源候选：{', '.join(cands)}" if cands else ""
+                    issues.append((
+                        "visual_binding_invalid",
+                        f"{path}.visual_ids",
+                        f"视觉义务 {uid} 锚点 [{v_anchor.start}:{v_anchor.end}] 未被本拍 source_id={b['source_id']}[{span.start}:{span.end}] 覆盖；请改选覆盖该锚点的原文表编号{hint}",
+                    ))
+                elif span is not None:
+                    refs[uid].append(f"B{i}/画面")
         for victim_name in b["fatal_victims"]:
             if victim_name in death_spans and span is not None:
                 d_ev, d_span, d_ref, fb_span = death_spans[victim_name]
@@ -596,15 +761,30 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
         beats.append(dict(event_id=b["event_id"], text=b["text"], purpose=b["purpose"],
                           source=source, carrier=carrier, speaker=speaker))
         deaths.extend(dict(name=n, beat_index=i) for n in b["fatal_victims"])
-    if next_voice != len(prepared.lock.units) + 1:
-        missing_v = ", ".join(f"V{k}" for k in range(next_voice, len(prepared.lock.units) + 1))
+    issues.extend(check_beat_event_order(prepared.projected["events"], data["shot_beats"]))
+    max_seq = 0
+    max_vid = ""
+    max_beat = 0
+    for beat_idx, path, vid, u in declared_voices:
+        if u.sequence < max_seq:
+            issues.append((
+                "voice_binding_order",
+                f"{path}.voice_id",
+                f"voice_id={vid!r} 位于 {max_vid}（B{max_beat}）之后，违背固定声音顺序；请调整节拍顺序使声音按 {legal_vids_range} 递增",
+            ))
+        else:
+            max_seq = u.sequence
+            max_vid = vid
+            max_beat = beat_idx
+    missing_vids = [f"V{u.sequence}" for u in prepared.lock.units if f"V{u.sequence}" not in seen_voice_pos]
+    if missing_vids:
         issues.append((
             "stage2_voice_unmounted",
-            f"V{next_voice}",
-            f"锁定声音未全部挂载（缺失：{missing_v}）；请按顺序逐一挂载到对应事件节拍",
+            missing_vids[0],
+            f"锁定声音未全部挂载（缺失：{', '.join(missing_vids)}）；请按顺序逐一挂载到对应事件节拍",
         ))
     for uid, targets in refs.items():
-        if not targets and uid in visuals:
+        if not targets and uid in visuals and uid not in declared_visuals:
             v_ev, v_anchor = visuals[uid]
             issues.append((
                 "visual_binding_missing",
@@ -622,14 +802,21 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
             ))
             continue
         seen_hooks.add(vid)
-        if vid not in spoken:
+        if vid not in mounted_spoken:
             if vid in unit_by_vid:
                 u = unit_by_vid[vid]
-                issues.append((
-                    "stage2_hook_spoken_unmatched",
-                    "hook_voice_ids",
-                    f"hook_voice_ids 错误值 {vid!r} 实际类型为 {u.delivery}（非 spoken 对白，不可擅自改为对白）；合法 spoken 编号：{', '.join(legal_spoken_vids) or '无'}，若无需指定对白则填 []",
-                ))
+                if u.delivery != DELIVERY_SPOKEN:
+                    issues.append((
+                        "stage2_hook_spoken_unmatched",
+                        "hook_voice_ids",
+                        f"hook_voice_ids 错误值 {vid!r} 实际类型为 {u.delivery}（非 spoken 对白，不可擅自改为对白）；合法 spoken 编号：{', '.join(legal_spoken_vids) or '无'}，若无需指定对白则填 []",
+                    ))
+                else:
+                    issues.append((
+                        "stage2_hook_spoken_unmatched",
+                        "hook_voice_ids",
+                        f"hook_voice_ids 指定的 spoken 声音 {vid!r} 未挂载到任何节拍；请先在对应节拍挂载 {vid}",
+                    ))
             else:
                 issues.append((
                     "stage2_hook_spoken_unmatched",
@@ -640,7 +827,7 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
         raise PickErrors(issues)
     return dict(shot_beats=beats, dialogue_lines=lines, narration_lines=narrations,
                 beat_fatal_victims=deaths, end_hook=data["end_hook"],
-                hook_spoken=[spoken[v] for v in hooks],
+                hook_spoken=[mounted_spoken[v] for v in hooks],
                 fact_bindings=[dict(fact_id=k, carriers=v) for k, v in refs.items()])
 
 
