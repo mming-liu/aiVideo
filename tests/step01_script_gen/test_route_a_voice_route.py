@@ -215,6 +215,7 @@ def _multi():
             id=uid, statement=fact["claim"], delivery="spoken", speaker=speaker, anchor_id=ids[source])])
         first["voice_picks"].append(dict(requirement_id=uid, source_id=ids[source]))
     beats = []
+    victim_source = {}
     for i, b in enumerate(second["shot_beats"], 1):
         source = b["source"]
         voice = ""
@@ -222,8 +223,14 @@ def _multi():
             voice = "V" + b["carrier"][2:]
             source = second["dialogue_lines"][int(voice[1:]) - 1]
         victims = [x["name"] for x in second["beat_fatal_victims"] if x["beat_index"] == i]
+        for vname in victims:
+            victim_source.setdefault(vname, ids[source])
         beats.append(dict(event_id=b["event_id"], source_id=ids[source], text=b["text"],
                           purpose=b["purpose"], voice_id=voice, visual_ids=[], fatal_victims=victims))
+    first["fatal_victims"] = [
+        dict(fv, evidence_id=victim_source.get(fv["name"], ""), flashback_evidence_id="")
+        for fv in first.get("fatal_victims") or []
+    ]
     return novel, first, dict(shot_beats=beats, unsupported_fact_ids=[], end_hook="", hook_voice_ids=[])
 
 
@@ -406,7 +413,7 @@ def test_empty_slice_anchor_avoids_parent_uid_without_bypassing_dialogue(records
     parent, errors = pc.view_from_plan(base)
     assert not errors and len(base["fact_uids"]) == count
     beat = parent["beats"][-1]
-    spec = dict(episode_index=2, events=[tail], event_indices=[2], beats=[beat],
+    spec = dict(episode_index=2, events=[tail], event_indices=[1], beats=[beat],
                 beat_uids=[beat["uid"]], fatal_victims=[])
     child = episode_split.build_episode_subplan(base, spec, novel, episode_count=2)
     assert child["fact_uids"] == [expected] and expected not in base["fact_uids"]
@@ -489,4 +496,569 @@ def test_source_menu_labels_source_only_and_prompt_bounds():
     assert " 长 " not in menu and " 可拆 " not in menu
     assert len(route.FACT_PROMPT) <= 1800 and len(route.BEAT_PROMPT) <= 2200
     assert "仅来源" in route.FACT_PROMPT and "可拆" not in route.FACT_PROMPT
+
+
+def test_wp1_beat_context_lists_legal_ids_and_three_layer_sources():
+    novel, first, _ = _case()
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    ctx = route.beat_context(prepared, novel)
+    assert "合法 visual_ids（" in ctx
+    assert "\nA / E1 " in ctx
+    assert "合法 hook_voice_ids（" in ctx
+    assert "\nV1 / E1 / 值班员 " in ctx
+    assert "完整事实来源与义务对照" in ctx
+    assert "固定声音单元" in ctx
+
+
+def test_wp1_same_beat_voice_req_normalized_and_cross_beat_rejected(records):
+    novel, first, second = _case()
+    redundant = copy.deepcopy(second)
+    # Beat 1 mounts V1 (which carries requirement B); putting B in visual_ids on the SAME beat is normalized.
+    redundant["shot_beats"][1]["visual_ids"] = ["B"]
+    result, _ = _run(novel, first, redundant)
+    assert result["executable"], result["failure"]
+    norms = result["revision"].get("normalizations") or []
+    assert any(n["action"] == "dropped_same_beat_voice_req" and n["requirement_id"] == "B" for n in norms)
+    # Normalizations MUST also be persisted into round archive and plan.lightweight_plan observability metadata.
+    assert any(
+        n["action"] == "dropped_same_beat_voice_req" and n["requirement_id"] == "B"
+        for n in (records[-1].get("normalizations") or [])
+    )
+    assert any(
+        n["action"] == "dropped_same_beat_voice_req" and n["requirement_id"] == "B"
+        for n in (result["plan"]["lightweight_plan"].get("normalizations") or [])
+    )
+
+    # Cross-beat voice req in visual_ids MUST be rejected with actionable diagnostics.
+    cross_beat = copy.deepcopy(second)
+    cross_beat["shot_beats"][0]["visual_ids"] = ["A", "B"]
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    with pytest.raises(route.PickErrors) as exc_info:
+        route.bind(cross_beat, prepared, menu, novel)
+    codes = {c for c, _, _ in exc_info.value.issues}
+    assert "visual_binding_invalid" in codes
+    msg = str(exc_info.value)
+    assert "'B'" in msg and "spoken" in msg and "合法 visual_ids：A" in msg
+
+
+def test_wp1_hook_inner_monologue_rejected_and_multi_error_collected(records):
+    action = "林掌柜推开后院木门。"
+    speech = "今晚封巷。"
+    thought = "账本绝不能落到外人手里。"
+    novel = action + "林掌柜道：“" + speech + "”林掌柜暗想：“" + thought + "”"
+    ids = _ids(novel)
+    first = dict(
+        characters=["林掌柜"],
+        events=[dict(id="E1", summary="林掌柜封巷并暗自盘算。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="林掌柜推门封巷并暗算账本。",
+            source_ids=[ids[action], ids[speech], ids[thought]],
+            requirements=[
+                dict(id="R1", statement="林掌柜推门。", anchor_id=ids[action], delivery="visual", speaker=""),
+                dict(id="R2", statement="林掌柜下令封巷。", anchor_id=ids[speech], delivery="spoken", speaker="林掌柜"),
+                dict(id="R3", statement="林掌柜暗算账本。", anchor_id=ids[thought], delivery="inner_monologue", speaker="林掌柜"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R2", source_id=ids[speech]),
+            dict(requirement_id="R3", source_id=ids[thought]),
+        ],
+    )
+    bad_second = dict(
+        unsupported_fact_ids=[],
+        shot_beats=[
+            dict(event_id="E1", text="林掌柜推开木门。", purpose="入场", source_id=ids[action],
+                 voice_id="", visual_ids=["R1", "R2"], fatal_victims=[]),
+            dict(event_id="E1", text="林掌柜下令。", purpose="下令", source_id=ids[speech],
+                 voice_id="V1", visual_ids=[], fatal_victims=[]),
+            dict(event_id="E1", text="林掌柜低头沉思。", purpose="盘算", source_id=ids[thought],
+                 voice_id="V2", visual_ids=[], fatal_victims=[]),
+        ],
+        end_hook="账本究竟藏在何处？",
+        hook_voice_ids=["V2"],  # V2 is inner_monologue, NOT spoken
+    )
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    with pytest.raises(route.PickErrors) as exc_info:
+        route.bind(bad_second, prepared, menu, novel)
+    codes = {c for c, _, _ in exc_info.value.issues}
+    # Both independent errors collected in one pass; inner_monologue hook is NEVER auto-deleted or converted.
+    assert "visual_binding_invalid" in codes
+    assert "stage2_hook_spoken_unmatched" in codes
+    msg = str(exc_info.value)
+    assert "inner_monologue" in msg and "V1" in msg
+
+
+def test_wp1_shape_before_unsupported_and_owner_routing(records):
+    novel, first, second = _case()
+    # 1) Invalid unsupported_fact_ids -> owner=stage2, retries Stage 2.
+    bad_unsup = copy.deepcopy(second)
+    bad_unsup["unsupported_fact_ids"] = ["NON_EXISTENT_FACT"]
+    result, svc = _run(novel, first, bad_unsup, second)
+    assert result["executable"], result["failure"]
+    assert len(svc.requests) == 3
+
+    # 2) Valid locked fact in unsupported_fact_ids -> owner=stage1, stops Stage 2 immediately (no 2nd Stage 2 call).
+    valid_unsup = copy.deepcopy(second)
+    valid_unsup["unsupported_fact_ids"] = ["F"]
+    result2, svc2 = _run(novel, first, valid_unsup, second)
+    assert not result2["executable"]
+    assert len(svc2.requests) == 2
+    assert any(p.get("code") == "voice_contract_unsupported" and p.get("owner") == "stage1"
+               for p in result2["acceptance"]["problems"])
+
+    # 3) Malformed schema with unsupported_fact_ids -> _shape catches schema error BEFORE unsupported_fact_ids.
+    malformed = copy.deepcopy(valid_unsup)
+    del malformed["end_hook"]
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    with pytest.raises(route.VoiceCompileError) as exc_info:
+        route.bind(malformed, prepared, menu, novel)
+    assert exc_info.value.code == "voice_contract_fields"
+
+    # 4) Structured admission_code routing (not substring matching on reason text),
+    # plus real exception-chain reachability from admit_production_plan -> _v2_admission_problems.
+    assert lpt._problem_owner(
+        {"code": "stage2_v2_admission_failed", "admission_code": "LEGACY_VOICE_AMBIGUOUS", "reason": "x"},
+        stage1=False,
+    ) == "stage1"
+    assert lpt._problem_owner(
+        {"code": "stage2_v2_admission_failed", "reason": "voice_contract beat mismatch"},
+        stage1=False,
+    ) == "stage2"
+    tampered_digest = copy.deepcopy(result["plan"])
+    tampered_digest["lightweight_plan"]["voice_lock_sha256"] = "0" * 64
+    adm_probs = lpt._v2_admission_problems(tampered_digest, novel, None)
+    assert adm_probs and adm_probs[0].get("admission_code") == "voice_lock_digest"
+    assert lpt._problem_owner(adm_probs[0], stage1=False) == "stage1"
+
+
+def test_wp2_v2_uid_allows_identical_lines_from_different_speakers_while_legacy_rejects(records):
+    from step01_v2 import chapter as v2_chapter
+
+    line = "开门。"
+    novel = "陈掌柜敲门喊道：“" + line + "”周捕快在街口喝道：“" + line + "”"
+    _, menu = lpt._source_menu(novel, 15)
+    matches = [ref for ref, (i, j) in menu.items() if novel[i:j] == line]
+    assert len(matches) == 2
+    ref1, ref2 = matches
+    first = dict(
+        characters=["陈掌柜", "周捕快"],
+        events=[dict(id="E1", summary="两人先后喊开门。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="陈掌柜与周捕快先后喊开门。",
+            source_ids=[ref1, ref2],
+            requirements=[
+                dict(id="R1", statement="陈掌柜喊开门。", anchor_id=ref1, delivery="spoken", speaker="陈掌柜"),
+                dict(id="R2", statement="周捕快喊开门。", anchor_id=ref2, delivery="spoken", speaker="周捕快"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref2),
+        ],
+    )
+    second = dict(
+        unsupported_fact_ids=[],
+        shot_beats=[
+            dict(event_id="E1", text="陈掌柜敲门。", purpose="第一次喊门", source_id=ref1,
+                 voice_id="V1", visual_ids=[], fatal_victims=[]),
+            dict(event_id="E1", text="周捕快在街口喝问。", purpose="第二次喊门", source_id=ref2,
+                 voice_id="V2", visual_ids=[], fatal_victims=[]),
+        ],
+        end_hook="门后无人应答。",
+        hook_voice_ids=[],
+    )
+    result, _ = _run(novel, first, second)
+    assert result["executable"], result["failure"]
+    plan = result["plan"]
+    source = {"plan_sha256": plan_digest(plan)}
+    voices = v2_chapter._locked_voices(source, plan)
+    assert voices["D1"]["speaker_name"] == "陈掌柜"
+    assert voices["D2"]["speaker_name"] == "周捕快"
+
+    # Same unit_uid with conflicting speakers MUST trigger INVALID_SPEECH_PLAN (proves guard is live).
+    conflicting = copy.deepcopy(plan)
+    dup_unit = copy.deepcopy(conflicting["voice_units"][0])
+    dup_unit["speaker"] = "周捕快"
+    conflicting["voice_units"].append(dup_unit)
+    conflict_source = {"plan_sha256": plan_digest(conflicting)}
+    with pytest.raises(v2_chapter.SpatialIrError) as conflict_exc:
+        v2_chapter._locked_voices(conflict_source, conflicting)
+    assert conflict_exc.value.code == "INVALID_SPEECH_PLAN"
+
+    # Legacy (non-v2) plan MUST still reject identical lines from different speakers.
+    legacy = copy.deepcopy(plan)
+    legacy.pop("voice_contract", None)
+    if isinstance(legacy.get("lightweight_plan"), dict):
+        legacy["lightweight_plan"]["route"] = "legacy"
+    legacy_source = {"plan_sha256": plan_digest(legacy)}
+    with pytest.raises(v2_chapter.SpatialIrError) as exc_info:
+        v2_chapter._locked_voices(legacy_source, legacy)
+    assert exc_info.value.code == "LEGACY_VOICE_AMBIGUOUS"
+
+
+def test_wp3_semantic_reviewer_blocks_all_four_semantic_classes(records):
+    novel, first, second = _case()
+    seen_packets = []
+
+    def reviewer(packet):
+        seen_packets.append(packet)
+        if len(seen_packets) == 1:
+            return [
+                {
+                    "code": "speaker_attribution_error",
+                    "requirement_id": "B",
+                    "fact_id": "F",
+                    "reason": "说话人误归给名册内另一角色，需按原文核对归属",
+                    "suggestion": "改为实际发声者值班员",
+                },
+                {
+                    "code": "negation_polarity_error",
+                    "requirement_id": "C",
+                    "fact_id": "F",
+                    "reason": "否定极性翻转，漏掉从未二字",
+                    "suggestion": "保留此前从未获准通行的否定结论",
+                },
+                {
+                    "code": "delivery_mode_mismatch",
+                    "requirement_id": "B",
+                    "fact_id": "F",
+                    "reason": "出口对白误标为内心独白",
+                    "suggestion": "改为 spoken",
+                },
+                {
+                    "code": "anchor_omits_key_conclusion",
+                    "requirement_id": "C",
+                    "fact_id": "F",
+                    "reason": "锚点遗漏关键结论，需补全来源句",
+                    "suggestion": "改选含完整结论的原文编号",
+                },
+            ]
+        return []
+
+    result, svc = _run(novel, first, first, second, semantic_reviewer=reviewer)
+    assert result["executable"], result["failure"]
+    assert len(seen_packets) == 2
+    assert len(svc.requests) == 3
+    retry_prompt = svc.requests[1].user_prompt
+    for code in (
+        "speaker_attribution_error",
+        "negation_polarity_error",
+        "delivery_mode_mismatch",
+        "anchor_omits_key_conclusion",
+    ):
+        assert code in retry_prompt
+
+
+def test_wp3_llm_semantic_review_closed_loop_fail_closed_and_archive_rounds(records, monkeypatch):
+    novel, first, second = _case()
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+
+    # Fail-closed: non-dict item inside findings or non-list findings MUST NOT return [].
+    bad_item_issues = route.validate_semantic_findings(["speaker is wrong"], prepared)
+    assert bad_item_issues and bad_item_issues[0][0] == "stage1_semantic_insufficient"
+    bad_type_issues = route.validate_semantic_findings("not_a_list", prepared)
+    assert bad_type_issues and bad_type_issues[0][0] == "stage1_semantic_insufficient"
+
+    # Unified env-driven activation across prepare_frozen_plan (even with non-None service) + archive round monotonicity.
+    monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
+    reject_review = {
+        "findings": [
+            {
+                "code": "speaker_attribution_error",
+                "requirement_id": "B",
+                "fact_id": "F",
+                "reason": "名册内说话人归属错误",
+                "suggestion": "核对原文发声者",
+            }
+        ]
+    }
+    pass_review = {"findings": []}
+    budget = production.CallBudget(max_total_calls=5)
+    svc = _Svc([first, reject_review, first, pass_review, second])
+    bundle = production.prepare_frozen_plan(novel, service=svc, budget=budget)
+    assert bundle["admitted"]
+    assert budget.total_model_calls == len(svc.requests) == 5
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.BEAT_SCHEMA["name"],
+    ]
+    assert "speaker_attribution_error" in svc.requests[2].user_prompt
+    assert [(r["round"], r["stage"], r["kind"]) for r in records] == [
+        (1, "stage1_lock", "ok"),
+        (2, "stage1_semantic_review", "illegal"),
+        (3, "stage1_lock", "ok"),
+        (4, "stage1_semantic_review", "ok"),
+        (5, "stage2_fill", "ok"),
+    ]
+
+
+def test_wp3_fatal_beat_premature_rejected_and_grounded_flashback_allowed():
+    fv_schema = route.FACT_SCHEMA["schema"]["properties"]["fatal_victims"]["items"]
+    assert {"name", "event_id", "evidence_id", "flashback_evidence_id"} == set(fv_schema["required"])
+    assert "evidence_id" in route.FACT_PROMPT and "flashback_evidence_id" in route.FACT_PROMPT
+    assert len(route.FACT_PROMPT) <= 1800
+
+    intro = "船夫把缆绳系在石柱上。"
+    speech = "风浪马上就来。"
+    death = "巨浪掀翻渡船，船夫当场沉没丧命。"
+    flash = "岸上众人早已记起船夫葬身鱼腹的旧事。"
+    novel = intro + "船夫喊道：“" + speech + "”" + death + flash
+    ids = _ids(novel)
+    first = dict(
+        characters=["船夫"],
+        events=[dict(id="E1", summary="船夫系缆后遇巨浪丧命。", kind="推进")],
+        fatal_victims=[dict(name="船夫", event_id="E1", evidence_id=ids[death], flashback_evidence_id="")],
+        facts=[dict(
+            id="F1", event_id="E1", claim="船夫喊风浪后被巨浪掀翻丧命。",
+            source_ids=[ids[intro], ids[speech], ids[death]],
+            requirements=[
+                dict(id="R1", statement="船夫系缆。", anchor_id=ids[intro], delivery="visual", speaker=""),
+                dict(id="R2", statement="船夫警告风浪。", anchor_id=ids[speech], delivery="spoken", speaker="船夫"),
+                dict(id="R3", statement="船夫沉没丧命。", anchor_id=ids[death], delivery="visual", speaker=""),
+            ],
+        )],
+        voice_picks=[dict(requirement_id="R2", source_id=ids[speech])],
+    )
+    _, menu = lpt._source_menu(novel, 15)
+    prepared = route.prepare(first, novel, menu, 15, 680)
+
+    premature = dict(
+        unsupported_fact_ids=[],
+        shot_beats=[
+            dict(event_id="E1", text="船夫系缆绳。", purpose="开场", source_id=ids[intro],
+                 voice_id="", visual_ids=["R1"], fatal_victims=["船夫"]),
+            dict(event_id="E1", text="船夫警告风浪。", purpose="警告", source_id=ids[speech],
+                 voice_id="V1", visual_ids=[], fatal_victims=[]),
+            dict(event_id="E1", text="巨浪掀翻渡船。", purpose="遇难", source_id=ids[death],
+                 voice_id="", visual_ids=["R3"], fatal_victims=[]),
+        ],
+        end_hook="渡口只剩断缆。",
+        hook_voice_ids=[],
+    )
+    with pytest.raises(route.PickErrors) as exc_info:
+        route.bind(premature, prepared, menu, novel)
+    assert any(c == "stage2_fatal_beat_premature" for c, _, _ in exc_info.value.issues)
+
+    # Binding on the actual death evidence beat succeeds.
+    on_time = copy.deepcopy(premature)
+    on_time["shot_beats"][0]["fatal_victims"] = []
+    on_time["shot_beats"][2]["fatal_victims"] = ["船夫"]
+    bound = route.bind(on_time, prepared, menu, novel)
+    assert bound["beat_fatal_victims"] == [dict(name="船夫", beat_index=3)]
+
+    # Grounded flashback evidence allows earlier beat when flashback_evidence_id is explicitly declared.
+    first_fb = copy.deepcopy(first)
+    first_fb["fatal_victims"] = [dict(name="船夫", event_id="E1", evidence_id=ids[death], flashback_evidence_id=ids[intro])]
+    prepared_fb = route.prepare(first_fb, novel, menu, 15, 680)
+    bound_fb = route.bind(premature, prepared_fb, menu, novel)
+    assert bound_fb["beat_fatal_victims"] == [dict(name="船夫", beat_index=1)]
+
+    # P07 fail-closed: empty evidence_id="" and omitted evidence_id MUST both be rejected in prepare().
+    first_empty_ev = copy.deepcopy(first)
+    first_empty_ev["fatal_victims"] = [dict(name="船夫", event_id="E1", evidence_id="", flashback_evidence_id="")]
+    with pytest.raises(route.PickErrors) as empty_exc:
+        route.prepare(first_empty_ev, novel, menu, 15, 680)
+    assert any(c == "death_evidence_missing" for c, _, _ in empty_exc.value.issues)
+
+    first_omitted_ev = copy.deepcopy(first)
+    first_omitted_ev["fatal_victims"] = [dict(name="船夫", event_id="E1")]
+    with pytest.raises(route.PickErrors) as omit_exc:
+        route.prepare(first_omitted_ev, novel, menu, 15, 680)
+    assert any(c == "death_evidence_missing" for c, _, _ in omit_exc.value.issues)
+
+
+def test_wp4_director_prompt_exact_hook_binding_and_all_three_entries(records):
+    line = "开门。"
+    narr = "院外回荡着开门二字。"
+    novel = narr + "陈掌柜敲门喊道：“" + line + "”周捕快在街口喝道：“" + line + "”"
+    _, menu = lpt._source_menu(novel, 15)
+    narr_ref = next(ref for ref, (i, j) in menu.items() if novel[i:j] == narr)
+    line_refs = [ref for ref, (i, j) in menu.items() if novel[i:j] == line]
+    assert len(line_refs) == 2
+    ref1, ref2 = line_refs
+    first = dict(
+        characters=["陈掌柜", "周捕快"],
+        events=[dict(id="E1", summary="两人先后喊开门。", kind="推进")],
+        fatal_victims=[],
+        facts=[dict(
+            id="F1", event_id="E1", claim="院外回荡开门声，陈掌柜与周捕快先后喊开门。",
+            source_ids=[narr_ref, ref1, ref2],
+            requirements=[
+                dict(id="R0", statement="院外回荡着开门二字。", anchor_id=narr_ref, delivery="narration", speaker=""),
+                dict(id="R1", statement="陈掌柜喊开门。", anchor_id=ref1, delivery="spoken", speaker="陈掌柜"),
+                dict(id="R2", statement="周捕快喊开门。", anchor_id=ref2, delivery="spoken", speaker="周捕快"),
+            ],
+        )],
+        voice_picks=[
+            dict(requirement_id="R0", source_id=narr_ref),
+            dict(requirement_id="R1", source_id=ref1),
+            dict(requirement_id="R2", source_id=ref2),
+        ],
+    )
+    second = dict(
+        unsupported_fact_ids=[],
+        shot_beats=[
+            dict(event_id="E1", text="雨夜院门紧闭。", purpose="铺垫", source_id=narr_ref,
+                 voice_id="V1", visual_ids=[], fatal_victims=[]),
+            dict(event_id="E1", text="陈掌柜敲门。", purpose="第一次喊门", source_id=ref1,
+                 voice_id="V2", visual_ids=[], fatal_victims=[]),
+            dict(event_id="E1", text="周捕快在街口喝问。", purpose="收束", source_id=ref2,
+                 voice_id="V3", visual_ids=[], fatal_victims=[]),
+        ],
+        end_hook="门后传来落锁声。",
+        hook_voice_ids=["V3"],  # ONLY D2 (周捕快), must NOT pull in N1 or D1 (陈掌柜)!
+    )
+    result, _ = _run(novel, first, second)
+    assert result["executable"], result["failure"]
+    plan = result["plan"]
+    bundle = production.admit_production_plan(plan, novel)
+    identity = {"book_index": 1, "book_name": "测试卷", "chapter_index": 1}
+
+    prompt = production.build_author_user_prompt(
+        identity=identity, novel_text=novel, plan_bundle=bundle,
+    )
+    payload_str = prompt[prompt.index("{"):prompt.index("\n\n# 本章小说原文")]
+    payload = json.loads(payload_str)
+    hook_obj = payload["chapter_hook"]
+    assert hook_obj["end_hook"] == "门后传来落锁声。"
+    assert hook_obj["hook_voice_refs"] == [
+        {"id": "D2", "beats": [3], "speaker_name": "周捕快", "text": "开门。"}
+    ]
+
+    # Verify all 3 director entry points actually send chapter_hook in their outgoing user_prompt.
+    capture_svc = _Svc([{"shots": []}, {"shots": []}, {"shots": []}])
+    adapter = production.OpenCodeTextAdapter(service=capture_svc)
+    adapter.author_ir(identity=identity, novel_text=novel, plan_bundle=bundle)
+    adapter.author_skeleton(identity=identity, novel_text=novel, plan_bundle=bundle)
+    adapter.author_details(identity=identity, novel_text=novel, plan_bundle=bundle, skeleton={"shots": []})
+    assert len(capture_svc.requests) == 3
+    for req in capture_svc.requests:
+        assert '"chapter_hook"' in req.user_prompt
+        assert "门后传来落锁声。" in req.user_prompt
+        assert '"speaker_name": "周捕快"' in req.user_prompt
+
+
+def test_wp5_verify_catches_beat_text_purpose_events_end_hook_and_verify_child_parity(records, tmp_path, monkeypatch):
+    from shared import config, paths
+    from step01_script_gen import episode_split
+
+    novel, first, second = _case()
+    second["end_hook"] = "码头铁链晃动。"
+    result, _ = _run(novel, first, second)
+    assert result["executable"], result["failure"]
+    base = result["plan"]
+
+    # P09: tampering with beat text, beat purpose, main_events, or end_hook MUST fail verification.
+    bad_text = copy.deepcopy(base)
+    bad_text["shot_beats"][0] = bad_text["shot_beats"][0].replace("值班员把告示牌固定在木桩上。", "被篡改的节拍画面。")
+    with pytest.raises(ValueError):
+        production.admit_production_plan(bad_text, novel)
+
+    bad_purpose = copy.deepcopy(base)
+    bad_purpose["shot_beats"][0] = bad_purpose["shot_beats"][0].replace("挂牌", "被篡改的目的")
+    with pytest.raises(ValueError):
+        production.admit_production_plan(bad_purpose, novel)
+
+    bad_events = copy.deepcopy(base)
+    bad_events["main_events"][0] = "被篡改的主线事件。"
+    with pytest.raises(ValueError):
+        production.admit_production_plan(bad_events, novel)
+
+    bad_hook = copy.deepcopy(base)
+    bad_hook["end_hook"] = "被篡改的章末钩子。"
+    with pytest.raises(ValueError):
+        production.admit_production_plan(bad_hook, novel)
+
+    # P10: verify_child AND verify_partition MUST consistently reject tampered parent_beats / voice_contract
+    # and non-last-episode end_hook tampering, and handle episode_context=None cleanly.
+    monkeypatch.setenv("EPISODE_SPLIT_ENABLED", "1")
+    monkeypatch.setattr(config, "DURATION_MAX_SEC", 170)
+    m_novel, m_first, m_second = _multi()
+    m_res, _ = _run(m_novel, m_first, m_second, budget_max=680)
+    assert m_res["executable"], m_res["failure"]
+    m_base = m_res["plan"]
+    identity = dict(book_index=1, book_name="测试卷", chapter_index=1)
+    schedule, plans = episodes.prepare_episodes(m_base, m_novel, identity, "rev0")
+
+    bad_non_last_hook = copy.deepcopy(plans[0])
+    bad_non_last_hook["end_hook"] = "被篡改的非末集钩子。"
+    with pytest.raises(ValueError):
+        production.admit_production_plan(bad_non_last_hook, m_novel)
+
+    directory = tmp_path / "chapter_001"
+    ep = directory / "ep_01"
+    tampered_child = copy.deepcopy(plans[0])
+    tampered_child["episode_context"]["parent_beats"] = list(reversed(tampered_child["episode_context"]["parent_beats"]))
+    tampered_schedule = copy.deepcopy(schedule)
+    tampered_schedule["episodes"][0]["plan_sha256"] = plan_digest(tampered_child)
+    episode_split.write_episode_plan(directory / paths.EPISODE_PLAN_FILENAME, tampered_schedule)
+    with pytest.raises(ValueError, match="voice contract"):
+        episodes.verify_child(ep, tampered_child, identity, tampered_schedule["novel_sha256"], "rev0")
+    with pytest.raises(ValueError, match="voice contract"):
+        episodes.verify_partition(m_base, tampered_schedule, [tampered_child, *plans[1:]])
+
+    none_ctx_child = copy.deepcopy(plans[0])
+    none_ctx_child["episode_context"] = None
+    with pytest.raises(ValueError, match="voice contract"):
+        episodes._verify_episode_voice_and_beats(m_base, schedule["episodes"][0], none_ctx_child)
+
+
+def test_ch01_frozen_three_responses_offline_replay():
+    from pathlib import Path
+    from shared import chapter_reader, config
+
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "route_a_v2_ch01_run3149f860.json"
+    fx = json.loads(fixture_path.read_text(encoding="utf-8"))
+    novel_file = config.resolve_novel_file()
+    assert novel_file and Path(novel_file).is_file(), f"Missing Ch01 novel file: {novel_file}"
+    novel = chapter_reader.extract_section(str(novel_file), fx["chapter"], analyze_scenes=False)
+    cap_sec, budget_sec = 15.0, 680.0
+    stage1 = fx["calls"][0]["response"]
+    stage2_raw_1 = fx["calls"][1]["response"]
+    stage2_raw_2 = fx["calls"][2]["response"]
+    _, menu = lpt._source_menu(novel, cap_sec)
+    # Historical addcee3b Stage 1 fixture precedes P07 evidence_id; opt into legacy compat explicitly.
+    prepared = route.prepare(stage1, novel, menu, cap_sec, budget_sec, allow_legacy_fatal=True)
+
+    # Bucket A: both raw Stage 2 attempts normalize R1/R2 same-beat redundancy,
+    # and STILL reject V17 inner_monologue hook without auto-deleting or converting to spoken.
+    for raw_s2 in (stage2_raw_1, stage2_raw_2):
+        norms_raw: list[dict] = []
+        with pytest.raises(route.PickErrors) as exc_info:
+            route.bind(raw_s2, prepared, menu, novel, normalizations=norms_raw)
+        assert [n["requirement_id"] for n in norms_raw] == ["R1", "R2"]
+        codes = {c for c, _, _ in exc_info.value.issues}
+        assert codes == {"stage2_hook_spoken_unmatched"}
+        assert "inner_monologue" in str(exc_info.value)
+
+    # Bucket B: minimal counterfactual (clearing invalid inner_monologue hook_voice_ids)
+    # passes bind -> compile -> admit_production_plan full frozen readback cleanly.
+    stage2_cf = copy.deepcopy(stage2_raw_1)
+    stage2_cf["hook_voice_ids"] = []
+    norms_cf: list[dict] = []
+    locked, s1_probs = lpt.validate_stage1_lock(prepared.projected, novel, budget_max=budget_sec, shot_cap=cap_sec)
+    assert locked is not None and not s1_probs
+    bound = route.bind(stage2_cf, prepared, menu, novel, normalizations=norms_cf)
+    assert [n["requirement_id"] for n in norms_cf] == ["R1", "R2"]
+    merged, s2_probs = lpt.merge_and_validate_stage2(locked, bound, novel, budget_max=budget_sec, shot_cap=cap_sec)
+    assert merged is not None and not s2_probs
+    compiled, c_probs = lpt.compile_locked_stage2_plan(
+        locked, merged, novel, budget_max=budget_sec,
+        voice_context=dict(stage1=stage1, stage2=stage2_cf, prepared=prepared, cap=cap_sec, budget=budget_sec),
+    )
+    assert compiled is not None and not c_probs
+    admitted = production.admit_production_plan(compiled, novel, chapter_budget_sec=budget_sec)
+    assert admitted["admitted"] is False
+    assert len(admitted["beats"]) == len(stage2_cf["shot_beats"]) == 35
+    assert len(admitted["voice_index"]) == 24
 

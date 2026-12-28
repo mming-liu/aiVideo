@@ -1892,7 +1892,11 @@ def evidence_lock_plan_problems(plan: dict, novel_text: str) -> list[dict]:
             cap = float(plan["voice_contract"]["cap"])
             vr2.verify(plan, view, novel_text, _source_menu(novel_text, cap)[1])
         except (KeyError, TypeError, AttributeError, IndexError, ValueError, OverflowError) as exc:
-            problems.append(_problem("voice_contract_invalid", "voice_contract", str(exc)))
+            prob = _problem("voice_contract_invalid", "voice_contract", str(exc))
+            cause_code = str(getattr(exc, "code", "") or "").strip()
+            if cause_code:
+                prob["cause_code"] = cause_code
+            problems.append(prob)
     return problems
 
 
@@ -2112,6 +2116,14 @@ def _problem_digest(problems, limit: int = 4) -> str:
     return "；".join(parts)
 
 
+_UPSTREAM_ADMISSION_CODES = frozenset({
+    "LEGACY_VOICE_AMBIGUOUS",
+    "INVALID_SPEECH_PLAN",
+    "voice_lock_changed",
+    "voice_lock_digest",
+})
+
+
 def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None) -> list[dict]:
     """Run the unified V2 production admission gate over a compiled route-A plan."""
     try:
@@ -2124,10 +2136,21 @@ def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None
     try:
         admit_production_plan(plan, novel_text, chapter_budget_sec=budget_max)
     except Exception as exc:  # noqa: BLE001 - admission is a hard Stage 2 gate
-        return [_problem(
+        prob = _problem(
             "stage2_v2_admission_failed", "",
             f"V2 准入未通过：{type(exc).__name__}: {exc}"[:600],
-        )]
+        )
+        exc_code = str(getattr(exc, "code", "") or "").strip()
+        if not exc_code:
+            for item in getattr(exc, "problems", None) or ():
+                if isinstance(item, dict):
+                    cand = str(item.get("cause_code") or item.get("code") or "").strip()
+                    if cand:
+                        exc_code = cand
+                        break
+        if exc_code:
+            prob["admission_code"] = exc_code
+        return [prob]
     return []
 
 
@@ -2138,6 +2161,29 @@ def two_stage_enabled() -> bool:
 
 def _now() -> float:
     return time.monotonic()
+
+
+def _problem_owner(problem: dict, *, stage1: bool) -> str:
+    if stage1:
+        return "stage1"
+    code = str(problem.get("code") or "")
+    if code in {"voice_contract_unsupported", "BUDGET_INFEASIBLE"} or code.startswith("stage1_"):
+        return "stage1"
+    if code == "stage2_v2_admission_failed":
+        admission_code = str(problem.get("admission_code") or "").strip()
+        if admission_code in _UPSTREAM_ADMISSION_CODES:
+            return "stage1"
+    return "stage2"
+
+
+def _tag_problem_owners(problems: list[dict], *, stage1: bool) -> list[dict]:
+    tagged: list[dict] = []
+    for item in problems or ():
+        if isinstance(item, dict):
+            entry = dict(item)
+            entry["owner"] = _problem_owner(entry, stage1=stage1)
+            tagged.append(entry)
+    return tagged
 
 
 def run_two_stage_lightweight_plan(
@@ -2154,6 +2200,7 @@ def run_two_stage_lightweight_plan(
     character_address_forms: "dict[str, list[dict]] | None" = None,
     replan_feedback: "list[dict] | None" = None,
     stop_on_stagnation: bool = False,
+    semantic_reviewer=None,
 ) -> dict:
     """Route A two-stage planning: Stage 1 lock (max 2) -> Stage 2 fill (max 2).
 
@@ -2220,18 +2267,22 @@ def run_two_stage_lightweight_plan(
 
     def _record_archive(stage: str, kind: str, call_id: str, problems, plan_out,
                         *, attempt_no: int, next_action: str,
-                        plan_in: dict | None = None) -> None:
+                        plan_in: dict | None = None,
+                        normalizations: list[dict] | None = None,
+                        record_round: int | None = None) -> None:
         if _archive is None:
             return
         try:
             _archive({
                 "phase": "lightweight_outline", "two_stage": True, "stage": stage,
-                "round": round_no, "stage_attempt": attempt_no, "kind": kind,
+                "round": round_no if record_round is None else record_round,
+                "stage_attempt": attempt_no, "kind": kind,
                 "call_id": str(call_id or ""), "action": stage,
                 "next_action": next_action, "schema_issues": [],
                 "plan_in": plan_in if isinstance(plan_in, dict) else None,
                 "plan_out": plan_out if isinstance(plan_out, dict) else None,
                 "problems_out": list(problems or []),
+                "normalizations": list(normalizations or []),
             })
         except Exception as exc:  # noqa: BLE001
             print("[WARN] 两阶段规划留档失败（证据缺失，裁决不受影响）：%s" % exc)
@@ -2320,6 +2371,93 @@ def run_two_stage_lightweight_plan(
             except vr2.VoiceCompileError as exc:
                 _locked_cand = None
                 stage1_problems = [_problem(exc.code, exc.path, str(exc))]
+        stage1_round = round_no
+        _run_sem_review = voice_route and vr2.semantic_review_enabled(semantic_reviewer)
+        if _locked_cand is not None and not stage1_problems and _run_sem_review:
+            review_packet = vr2.semantic_review_packet(prepared, novel_text)
+            if callable(semantic_reviewer):
+                raw_findings = semantic_reviewer(review_packet)
+                sem_issues = vr2.validate_semantic_findings(raw_findings, prepared)
+                if sem_issues:
+                    _locked_cand = None
+                    stage1_problems = [_problem(*issue) for issue in sem_issues]
+            else:
+                attempts.append({
+                    "stage": "stage1_lock", "code": "ok", "call_id": cid,
+                    "problems": [], "action": "stage1_lock", "next_action": "stage1_semantic_review",
+                })
+                convergence.append({
+                    "round": stage1_round, "stage": "stage1_lock", "attempt": attempt_no,
+                    "problem_codes": [], "next_action": "stage1_semantic_review",
+                })
+                _record_archive("stage1_lock", "ok", cid, [], _data,
+                                attempt_no=attempt_no, next_action="stage1_semantic_review",
+                                plan_in=stage1_draft, record_round=stage1_round)
+                if _deadline_expired():
+                    return _finish_fail(
+                        "deadline_exhausted",
+                        "规划截止时刻已到（Stage 1 语义复核前，已尝试 %d 次）" % calls,
+                        stage1_problems,
+                    )
+                round_no += 1
+                actions.append({"round": round_no, "action": "stage1_semantic_review"})
+                _rev_prompt = (
+                    vr2.SEMANTIC_REVIEW_PROMPT
+                    + "\n待核验锁定记录\n"
+                    + json.dumps(review_packet, ensure_ascii=False, separators=(",", ":"))
+                    + "\n本章原文\n"
+                    + novel_text
+                )
+                _rev_req = TextGenerationRequest(
+                    system_prompt=_OUTLINE_SYSTEM_PROMPT,
+                    user_prompt=_rev_prompt,
+                    max_tokens=_outline_max_tokens(),
+                    temperature=0.0,
+                    json_schema=vr2.SEMANTIC_REVIEW_SCHEMA,
+                    model=model,
+                    deadline_monotonic=_dl,
+                )
+                _rev_r = _svc.generate(_rev_req)
+                calls += 1
+                res["revision"]["calls"] = calls
+                rev_cid = str(getattr(_rev_r, "call_id", "") or "")
+                if not getattr(_rev_r, "success", False):
+                    attempts.append({
+                        "stage": "stage1_semantic_review", "code": "call_failed", "call_id": rev_cid,
+                        "problems": ["call_failed"], "action": "stage1_semantic_review", "next_action": "stop",
+                    })
+                    _record_archive("stage1_semantic_review", "call_failed", rev_cid, [], None,
+                                    attempt_no=attempt_no, next_action="stop", plan_in=review_packet)
+                    return _finish_fail("call_failed", str(getattr(_rev_r, "error", "")), [])
+                _rev_data = _parse_outline_json(getattr(_rev_r, "text", ""))
+                if not isinstance(_rev_data, dict) or not isinstance(_rev_data.get("findings"), list):
+                    sem_issues = [("stage1_semantic_insufficient", "semantic_review", "独立语义复核返回格式无效")]
+                else:
+                    sem_issues = vr2.validate_semantic_findings(_rev_data["findings"], prepared)
+                _rev_probs = _tag_problem_owners([_problem(*issue) for issue in sem_issues], stage1=True)
+                _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if attempt_no < 2 else "stop")
+                attempts.append({
+                    "stage": "stage1_semantic_review",
+                    "code": "ok" if not _rev_probs else "illegal",
+                    "call_id": rev_cid,
+                    "problems": sorted(_code_set(_rev_probs)),
+                    "action": "stage1_semantic_review",
+                    "next_action": _rev_next,
+                })
+                convergence.append({
+                    "round": round_no, "stage": "stage1_semantic_review", "attempt": attempt_no,
+                    "problem_codes": sorted(_code_set(_rev_probs)), "next_action": _rev_next,
+                })
+                _record_archive("stage1_semantic_review", "ok" if not _rev_probs else "illegal",
+                                rev_cid, _rev_probs, _rev_data if isinstance(_rev_data, dict) else None,
+                                attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet)
+                if not _rev_probs:
+                    locked = _locked_cand
+                    break
+                stage1_problems = _rev_probs
+                stage1_draft = _data if isinstance(_data, dict) else None
+                continue
+        stage1_problems = _tag_problem_owners(stage1_problems, stage1=True)
         if _locked_cand is not None and not stage1_problems:
             locked = _locked_cand
             attempts.append({
@@ -2327,11 +2465,12 @@ def run_two_stage_lightweight_plan(
                 "problems": [], "action": "stage1_lock", "next_action": "stage2_fill",
             })
             convergence.append({
-                "round": round_no, "stage": "stage1_lock", "attempt": attempt_no,
+                "round": stage1_round, "stage": "stage1_lock", "attempt": attempt_no,
                 "problem_codes": [], "next_action": "stage2_fill",
             })
             _record_archive("stage1_lock", "ok", cid, [], _data,
-                            attempt_no=attempt_no, next_action="stage2_fill", plan_in=stage1_draft)
+                            attempt_no=attempt_no, next_action="stage2_fill",
+                            plan_in=stage1_draft, record_round=stage1_round)
             break
         _next = "retry_stage1" if attempt_no < 2 else "stop"
         attempts.append({
@@ -2340,12 +2479,13 @@ def run_two_stage_lightweight_plan(
             "action": "stage1_lock", "next_action": _next,
         })
         convergence.append({
-            "round": round_no, "stage": "stage1_lock", "attempt": attempt_no,
+            "round": stage1_round, "stage": "stage1_lock", "attempt": attempt_no,
             "problem_codes": sorted(_code_set(stage1_problems)), "next_action": _next,
         })
         _record_archive("stage1_lock", "illegal", cid, stage1_problems,
                         _data if isinstance(_data, dict) else None,
-                        attempt_no=attempt_no, next_action=_next, plan_in=stage1_draft)
+                        attempt_no=attempt_no, next_action=_next,
+                        plan_in=stage1_draft, record_round=stage1_round)
         stage1_draft = _data if isinstance(_data, dict) else None
 
     if locked is None:
@@ -2362,7 +2502,7 @@ def run_two_stage_lightweight_plan(
         locked_snapshot.update(voice_lock=prepared.snapshot, source_plan=stage1_input)
         stage2_base = (vr2.BEAT_PROMPT + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
-                       + "\n固定声音及义务\n" + vr2.beat_context(prepared))
+                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text))
     else:
         stage2_base = _build_stage2_prompt(
             novel_text, locked, cap=eff_cap,
@@ -2371,6 +2511,7 @@ def run_two_stage_lightweight_plan(
         )
     stage2_problems: list[dict] = []
     stage2_draft = None
+    stage2_normalizations: list[dict] = []
     accepted_plan: dict | None = None
     for attempt_no in (1, 2):
         if _deadline_expired():
@@ -2409,16 +2550,23 @@ def run_two_stage_lightweight_plan(
         _data = _parse_outline_json(getattr(_r, "text", ""))
         _candidate = None
         _archive_plan = _data if isinstance(_data, dict) else None
+        attempt_norms: list[dict] = []
         if _data is None:
             _probs = [_problem(
                 "stage2_response_not_json", "", "Stage 2 回答不是可解析的 JSON 对象",
             )]
         else:
             try:
-                fill = vr2.bind(_data, prepared, menu, novel_text) if voice_route else _data
+                fill = (
+                    vr2.bind(_data, prepared, menu, novel_text, normalizations=attempt_norms)
+                    if voice_route else _data
+                )
                 _merged, _probs = merge_and_validate_stage2(
                     locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
                 )
+            except vr2.PickErrors as exc:
+                _merged = None
+                _probs = [_problem(*issue) for issue in exc.issues]
             except vr2.VoiceCompileError as exc:
                 _merged = None
                 _probs = [_problem(exc.code, exc.path, str(exc))]
@@ -2430,17 +2578,22 @@ def run_two_stage_lightweight_plan(
                                        cap=eff_cap, budget=eff_budget) if voice_route else None,
                 )
             if _candidate is not None and not _probs:
+                if attempt_norms and isinstance(_candidate.get("lightweight_plan"), dict):
+                    _candidate["lightweight_plan"]["normalizations"] = list(attempt_norms)
                 _archive_plan = _candidate
                 _probs = _v2_admission_problems(_candidate, novel_text, budget_max)
                 if _probs:
                     _candidate = None
             elif _probs:
                 _candidate = None
+        _probs = _tag_problem_owners(_probs, stage1=False)
         if _candidate is not None and not _probs:
             accepted_plan = _candidate
+            stage2_normalizations = list(attempt_norms)
             attempts.append({
                 "stage": "stage2_fill", "code": "ok", "call_id": cid,
                 "problems": [], "action": "stage2_fill", "next_action": "accept",
+                "normalizations": list(attempt_norms),
             })
             convergence.append({
                 "round": round_no, "stage": "stage2_fill", "attempt": attempt_no,
@@ -2448,13 +2601,15 @@ def run_two_stage_lightweight_plan(
             })
             _record_archive("stage2_fill", "ok", cid, [], accepted_plan,
                             attempt_no=attempt_no, next_action="accept",
-                            plan_in=locked_snapshot)
+                            plan_in=locked_snapshot, normalizations=attempt_norms)
             break
-        unsupported = "voice_contract_unsupported" in _code_set(_probs)
-        _next = "retry_stage2" if attempt_no < 2 and not unsupported else "stop"
+        stage1_owned = any(p.get("owner") == "stage1" for p in _probs)
+        _next = "retry_stage2" if attempt_no < 2 and not stage1_owned else "stop"
         attempts.append({
             "stage": "stage2_fill", "code": "illegal", "call_id": cid,
             "problems": sorted(_code_set(_probs)),
+            "owners": sorted({str(p.get("owner") or "stage2") for p in _probs}),
+            "normalizations": list(attempt_norms),
             "action": "stage2_fill", "next_action": _next,
         })
         convergence.append({
@@ -2463,9 +2618,10 @@ def run_two_stage_lightweight_plan(
         })
         _record_archive("stage2_fill", "illegal", cid, _probs, _archive_plan,
                         attempt_no=attempt_no, next_action=_next,
-                        plan_in=locked_snapshot)
+                        plan_in=locked_snapshot, normalizations=attempt_norms)
         stage2_problems = list(_probs or [])
-        if unsupported:
+        stage2_normalizations = list(attempt_norms)
+        if stage1_owned:
             break
         if isinstance(_data, dict):
             allowed = (vr2.BEAT_SCHEMA if voice_route else STAGE2_SCHEMA)["schema"]["properties"]
@@ -2475,6 +2631,7 @@ def run_two_stage_lightweight_plan(
     res["revision"]["rounds"] = round_no
     res["revision"]["actions"] = actions
     res["revision"]["convergence"] = convergence
+    res["revision"]["normalizations"] = stage2_normalizations
     if accepted_plan is None:
         _detail = "Stage 2 节拍与承载填充未通过（%d 次尝试）：%s" % (
             len([a for a in attempts if a.get("stage") == "stage2_fill"]),

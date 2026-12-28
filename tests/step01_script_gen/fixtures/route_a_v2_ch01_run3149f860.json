@@ -1,0 +1,236 @@
+{
+  "run_id": "3149f86046e2430388cc5167c5469233",
+  "baseline_commit": "addcee3b",
+  "book_index": 1,
+  "book_name": "杀青州",
+  "chapter": 1,
+  "model": "deepseek-v4.1-flash",
+  "calls": [
+    {
+      "stage": "stage1_lock",
+      "attempt": 1,
+      "call_id": "c0ea6abda653042bd",
+      "response_sha1": "cc9b54ed6e80bc58fc0f69aab5a8ee8307553487",
+      "response": {
+        "characters": ["杨旭", "听香", "张十三", "老农", "肖管事"],
+        "events": [
+          {"id": "E1", "summary": "盛夏黄昏，云河镇照月湾杨家别业水湾中，杨旭携美人听香泛舟吹箫，老农远远望见后低头赶路。", "kind": "铺垫"},
+          {"id": "E2", "summary": "旁白交代杨旭家世：少年丧父，接手家业后迅速发家，考中秀才，成为青州炙手可热的未婚青年，却以应天府旧亲为由拒绝媒人，且在外风流却从不带女人回家。", "kind": "铺垫"},
+          {"id": "E3", "summary": "杨旭与听香在舟中晚餐、调情，听香服侍杨旭，杨旭吟出“香唇吹彻梅花曲，我愿身为碧玉箫”。", "kind": "推进"},
+          {"id": "E4", "summary": "杨旭极乐之际，水中突窜出一人，一刺穿心，迅速倒纵入水消失；杨旭身亡，听香惊叫。", "kind": "转折"},
+          {"id": "E5", "summary": "张十三闻声飞掠上船，确认杨旭已死，内心震惊于“三年苦心栽培，大计刚刚有点希望”，逼问听香凶手。", "kind": "推进"},
+          {"id": "E6", "summary": "听香惊恐尖叫，张十三掌掴制止；庄中佃仆闻声赶来，张十三决定隐瞒死讯，威胁听香配合，以“公子醉酒”搪塞众人，并命人备车，连夜载尸回城。", "kind": "推进"}
+        ],
+        "fatal_victims": [
+          {"name": "杨旭", "event_id": "E4"}
+        ],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "杨旭携美人听香在杨家别业水湾泛舟吹箫，老农认出是杨家主人携家眷避暑，因畏惧豪门而低头赶路。",
+            "source_ids": ["@9.1", "@14.1", "@14.2", "@15", "@16.1"],
+            "requirements": [
+              {"id": "R1", "statement": "水湾中一叶小舟上，年轻公子杨旭吹箫，身旁有撑伞美人听香。", "anchor_id": "@14.1", "delivery": "narration", "speaker": ""},
+              {"id": "R2", "statement": "老农看出这是杨家主人携家眷从青州府到乡下避暑。", "anchor_id": "@15", "delivery": "narration", "speaker": ""},
+              {"id": "R3", "statement": "老农因对方是豪门大户、船上有女眷，不敢多看，低头加快脚步赶路。", "anchor_id": "@16.1", "delivery": "visual", "speaker": ""}
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E2",
+            "claim": "杨旭少年丧父，接手家业后迅速发家，考中秀才，成为青州炙手可热的未婚青年；但他以应天府旧亲为由拒绝媒人，且在外风流却从不带女人回家，此次携听香到别庄是头一回。",
+            "source_ids": ["@19", "@21", "@23", "@24", "@25.1", "@28.1", "@28.2", "@31", "@33"],
+            "requirements": [
+              {"id": "R4", "statement": "杨旭今年刚及弱冠，四年前父亲杨炳坤病逝，他十六岁接手家业。", "anchor_id": "@21", "delivery": "narration", "speaker": ""},
+              {"id": "R5", "statement": "杨旭接手家业后迅速发家，跻身青州十大豪门之列。", "anchor_id": "@24", "delivery": "narration", "speaker": ""},
+              {"id": "R6", "statement": "杨旭考中秀才，成为青州府最炙手可热的未婚青年。", "anchor_id": "@25.1", "delivery": "narration", "speaker": ""},
+              {"id": "R7", "statement": "肖管事对媒人说，杨旭自幼由父亲作主在应天府老家订下亲事，早晚要回乡成亲，不做易号再娶的事。", "anchor_id": "@28.1", "delivery": "spoken", "speaker": "肖管事"},
+              {"id": "R8", "statement": "杨旭守孝期满却从不张罗回乡娶亲，对应天府老家的亲人讳莫如深。", "anchor_id": "@31", "delivery": "narration", "speaker": ""},
+              {"id": "R9", "statement": "杨旭在外风流却从不往家里领女人，此次携女子到别庄避暑是头一回。", "anchor_id": "@33", "delivery": "narration", "speaker": ""}
+            ]
+          },
+          {
+            "id": "F3",
+            "event_id": "E3",
+            "claim": "杨旭与听香在舟中晚餐调情，听香是杨旭花两百贯宝钞买下的，杨旭在极乐中吟出“香唇吹彻梅花曲，我愿身为碧玉箫”。",
+            "source_ids": ["@37.1", "@41", "@44.3", "@44.4"],
+            "requirements": [
+              {"id": "R10", "statement": "杨旭与听香推杯换盏，听香娇笑着环住杨旭脖子。", "anchor_id": "@37.1", "delivery": "visual", "speaker": ""},
+              {"id": "R11", "statement": "听香是杨旭前几日往泰州府时花两百贯宝钞买下的。", "anchor_id": "@44.3", "delivery": "narration", "speaker": ""},
+              {"id": "R12", "statement": "杨旭吟道：“香唇吹彻梅花曲，我愿身为碧玉箫……”", "anchor_id": "@41", "delivery": "spoken", "speaker": "杨旭"}
+            ]
+          },
+          {
+            "id": "F4",
+            "event_id": "E4",
+            "claim": "杨旭极乐之际，水中突窜出一人，一刺穿心，迅速倒纵入水消失；杨旭身亡，听香惊叫。",
+            "source_ids": ["@46.2", "@51", "@52.1", "@55", "@57.1", "@59", "@61", "@62"],
+            "requirements": [
+              {"id": "R13", "statement": "杨旭正与听香亲热，忽然丢了酒囊，抓住听香头发，碰落步摇。", "anchor_id": "@46.2", "delivery": "visual", "speaker": ""},
+              {"id": "R14", "statement": "小舟一侧水中突然窜出一道人影，跃上船头蹲踞船舷。", "anchor_id": "@52.1", "delivery": "visual", "speaker": ""},
+              {"id": "R15", "statement": "那人右手一扬，一道寒光刺进杨旭心口。", "anchor_id": "@55", "delivery": "visual", "speaker": ""},
+              {"id": "R16", "statement": "那人推臂一送，双腿一弹，倒纵入水，速度快如电光火石，未让人看清模样。", "anchor_id": "@57.1", "delivery": "visual", "speaker": ""},
+              {"id": "R17", "statement": "杨旭眸中惊恐渐散，左手无力垂下，鱼杆被咬钩的鱼拖走。", "anchor_id": "@59", "delivery": "visual", "speaker": ""},
+              {"id": "R18", "statement": "听香凄厉惊恐地尖叫：“啊……啊……救命啊……”", "anchor_id": "@62", "delivery": "spoken", "speaker": "听香"}
+            ]
+          },
+          {
+            "id": "F5",
+            "event_id": "E5",
+            "claim": "张十三闻声飞掠上船，确认杨旭已死，内心震惊于“三年苦心栽培，大计刚刚有点希望”，逼问听香凶手。",
+            "source_ids": ["@70.1", "@71", "@72", "@73", "@76", "@78"],
+            "requirements": [
+              {"id": "R19", "statement": "张十三从岸上纵身飞掠一丈多远，落在船梢。", "anchor_id": "@70.1", "delivery": "visual", "speaker": ""},
+              {"id": "R20", "statement": "张十三是杨旭的贴身伴当，他俯身查看，确认杨旭已死。", "anchor_id": "@71", "delivery": "narration", "speaker": ""},
+              {"id": "R21", "statement": "张十三内心震惊：“死了？杨旭竟然死了！三年苦心栽培，大计刚刚有点希望，他竟然死了？”", "anchor_id": "@73", "delivery": "inner_monologue", "speaker": "张十三"},
+              {"id": "R22", "statement": "张十三杀气腾腾地问听香：“凶手是谁，如何刺杀了公子，快说！”", "anchor_id": "@76", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R23", "statement": "听香颤声回答：那人从水里跳出来杀了公子，又跳进水里不见了，连是男是女都没看清。", "anchor_id": "@78", "delivery": "spoken", "speaker": "听香"}
+            ]
+          },
+          {
+            "id": "F6",
+            "event_id": "E6",
+            "claim": "听香惊恐尖叫，张十三掌掴制止；庄中佃仆闻声赶来，张十三决定隐瞒死讯，威胁听香配合，以“公子醉酒”搪塞众人，并命人备车，连夜载尸回城。",
+            "source_ids": ["@82", "@85.1", "@87", "@89", "@93", "@94", "@95", "@96", "@102", "@106.2", "@107"],
+            "requirements": [
+              {"id": "R24", "statement": "听香再次尖叫，张十三怒极，反手一掌扇在她脸上。", "anchor_id": "@82", "delivery": "visual", "speaker": ""},
+              {"id": "R25", "statement": "远处有灯笼晃动，别庄下人以为有贼，打着灯笼提着农具向这边寻来。", "anchor_id": "@85.1", "delivery": "narration", "speaker": ""},
+              {"id": "R26", "statement": "张十三内心决定：杨文轩一死，数年心血化为乌有，责任担不起，暂且隐瞒死讯，先行离开，寻来他们再共商对策。", "anchor_id": "@87", "delivery": "inner_monologue", "speaker": "张十三"},
+              {"id": "R27", "statement": "张十三威胁听香：船上只有你一人，你说不出所以然，官府不会信你，进了衙门纵然清白也有法子让你认罪。", "anchor_id": "@89", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R28", "statement": "张十三厉声说：公子人命关天，老爷们急着给府学和士绅交待，谁会在乎你一个小女子冤不冤。", "anchor_id": "@93", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R29", "statement": "张十三说：民心似铁，官法如炉，一旦进衙门，清白如水也有法子让你乖乖认罪。", "anchor_id": "@94", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R30", "statement": "张十三说：你若不想吃官司，便听我吩咐，由我作主，莫要胡乱声张。", "anchor_id": "@95", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R31", "statement": "听香答应：“是是是，奴家……奴家听你的，都听你的。”", "anchor_id": "@96", "delivery": "spoken", "speaker": "听香"},
+              {"id": "R32", "statement": "张十三对赶来的佃仆说：公子爷吃醉了酒，险些跌落水中，所以惊得听香姑娘尖叫。", "anchor_id": "@102", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R33", "statement": "张十三命佃仆把公子马车赶到水边，说城里生意急需公子回去处理，他和听香要扶公子马上回城。", "anchor_id": "@106.2", "delivery": "spoken", "speaker": "张十三"},
+              {"id": "R34", "statement": "一炷香后，张十三驾马车从杨府别庄疾驰而出，投入夜色。", "anchor_id": "@107", "delivery": "visual", "speaker": ""}
+            ]
+          }
+        ],
+        "voice_picks": [
+          {"requirement_id": "R1", "source_id": "@14.1"},
+          {"requirement_id": "R2", "source_id": "@15"},
+          {"requirement_id": "R4", "source_id": "@21"},
+          {"requirement_id": "R5", "source_id": "@24"},
+          {"requirement_id": "R6", "source_id": "@25.1"},
+          {"requirement_id": "R7", "source_id": "@28.1"},
+          {"requirement_id": "R8", "source_id": "@31"},
+          {"requirement_id": "R9", "source_id": "@33"},
+          {"requirement_id": "R11", "source_id": "@44.3"},
+          {"requirement_id": "R12", "source_id": "@41"},
+          {"requirement_id": "R18", "source_id": "@62"},
+          {"requirement_id": "R20", "source_id": "@71"},
+          {"requirement_id": "R21", "source_id": "@73"},
+          {"requirement_id": "R22", "source_id": "@76"},
+          {"requirement_id": "R23", "source_id": "@78"},
+          {"requirement_id": "R25", "source_id": "@85.1"},
+          {"requirement_id": "R26", "source_id": "@87"},
+          {"requirement_id": "R27", "source_id": "@89"},
+          {"requirement_id": "R28", "source_id": "@93"},
+          {"requirement_id": "R29", "source_id": "@94"},
+          {"requirement_id": "R30", "source_id": "@95"},
+          {"requirement_id": "R31", "source_id": "@96"},
+          {"requirement_id": "R32", "source_id": "@102"},
+          {"requirement_id": "R33", "source_id": "@106.2"}
+        ]
+      }
+    },
+    {
+      "stage": "stage2_fill",
+      "attempt": 1,
+      "call_id": "c7784b943db614f83",
+      "response_sha1": "76cc5beabcc761d45ae5c4b11df6d8e1e8a43b43",
+      "response": {
+        "unsupported_fact_ids": [],
+        "shot_beats": [
+          {"event_id": "E1", "text": "盛夏黄昏，云河镇照月湾水湾中，满湾碧绿荷叶间一叶小舟缓缓穿行，舟上素白轻袍的年轻公子杨旭坐在船头吹箫，身旁撑着油纸伞的美人听香侧立，箫音清越。", "purpose": "建立水湾泛舟吹箫的唯美场景，引出杨旭与听香。", "source_id": "@14.1", "voice_id": "V1", "visual_ids": ["R1"], "fatal_victims": []},
+          {"event_id": "E1", "text": "远处田埂上，佝偻的老农牵着瘦牛慢吞吞走过，牛背上坐着玩斗笠的小娃娃；老农听到箫音，向水湾张望一眼，认出是杨家主人携家眷来避暑。", "purpose": "通过老农视角点明杨旭身份与避暑来意。", "source_id": "@15", "voice_id": "V2", "visual_ids": ["R2"], "fatal_victims": []},
+          {"event_id": "E1", "text": "老农见船上有女眷，不敢多看，忙低下头，加快脚步往前赶路，小娃娃在牛背上摇晃。", "purpose": "表现老农对豪门的畏惧，完成E1收束。", "source_id": "@16.1", "voice_id": "", "visual_ids": ["R3"], "fatal_victims": []},
+          {"event_id": "E2", "text": "画面转入回忆：少年杨旭在灵堂前接过家业账册，父亲杨炳坤的牌位前香烟缭绕。", "purpose": "交代杨旭少年丧父、十六岁接手家业。", "source_id": "@21", "voice_id": "V3", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭巡视店铺、作坊、田地、马场，账房算盘飞转，银钱堆积，家业迅速扩张。", "purpose": "展现杨旭接手后迅速发家，跻身青州十大豪门。", "source_id": "@24", "voice_id": "V4", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭身着秀才青衫，在府学门前接受贺喜，周围缙绅人家纷纷侧目。", "purpose": "交代杨旭考中秀才，成为炙手可热的未婚青年。", "source_id": "@25.1", "voice_id": "V5", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨府门前，肖管事拱手对蜂拥而来的媒人婉言谢绝，媒人们面面相觑。", "purpose": "通过肖管事之口交代杨旭已有应天府旧亲，拒绝媒人。", "source_id": "@28.1", "voice_id": "V6", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭独自在书房翻看一封旧信，神色复杂，随即合上信笺，对应天府老家之事闭口不谈。", "purpose": "表现杨旭对旧亲讳莫如深，守孝期满却不提回乡娶亲。", "source_id": "@31", "voice_id": "V7", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭与三五好友骑马饮酒、出入青楼，却从不带女子回杨府；画面切回别庄水湾，听香撑伞立于舟中。", "purpose": "对比杨旭在外风流与从不领女人回家，点明此次携听香是头一回。", "source_id": "@33", "voice_id": "V8", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "小舟停泊在老柳垂枝下，舱中炭炉生火，听香忙碌备餐，杨旭赤足盘膝坐在船头持竿垂钓，晚风拂柳。", "purpose": "转入舟中晚餐场景，营造闲适氛围。", "source_id": "@34.1", "voice_id": "", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "杨旭与听香推杯换盏，听香轻舒玉臂，咯咯娇笑着环住杨旭脖子，两人亲昵调笑。", "purpose": "表现两人调情，推进E3。", "source_id": "@37.1", "voice_id": "", "visual_ids": ["R10"], "fatal_victims": []},
+          {"event_id": "E3", "text": "杨旭醉眼朦胧，提酒壶仰望星斗，吟出诗句，听香在旁掩口轻笑。", "purpose": "呈现杨旭吟诗，点明其极乐心境。", "source_id": "@41", "voice_id": "V9", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "闪回：泰州府青楼中，杨旭掷出两百贯宝钞，将听香买下带走。", "purpose": "交代听香来历与身价。", "source_id": "@44.3", "voice_id": "V10", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E4", "text": "杨旭极乐之际，忽然丢了酒囊，酒水洒向甲板，他伸手抓住听香头发，步摇被碰落，在船舷上一磕。", "purpose": "为刺客出现制造时机，完成R13。", "source_id": "@46.2", "voice_id": "", "visual_ids": ["R13"], "fatal_victims": []},
+          {"event_id": "E4", "text": "小舟一侧水面“泼啦”一声，波分浪裂，一道人影突然窜出，一按船舷跃上船头，稳稳蹲踞在船舷上，小船猛地一沉。", "purpose": "刺客突然出现，制造惊变。", "source_id": "@52.1", "voice_id": "", "visual_ids": ["R14"], "fatal_victims": []},
+          {"event_id": "E4", "text": "听香身子一歪惊叫，那人右手一扬，一道寒光如弦月般刺进杨旭心口，杨旭闷哼一声。", "purpose": "刺客一击穿心，完成刺杀动作。", "source_id": "@55", "voice_id": "", "visual_ids": ["R15"], "fatal_victims": ["杨旭"]},
+          {"event_id": "E4", "text": "那人推臂一送，双腿一弹，倒纵入水，速度快如电光火石，水纹剧烈震荡，摇碎一湾月亮，始终未看清其模样。", "purpose": "刺客迅速消失，留下悬念。", "source_id": "@57.1", "voice_id": "", "visual_ids": ["R16"], "fatal_victims": []},
+          {"event_id": "E4", "text": "杨旭眸中惊恐渐散，左手无力垂在船舷，五指一松，咬钩的肥鱼拖着钓杆急急逃走。", "purpose": "确认杨旭死亡，完成R17。", "source_id": "@59", "voice_id": "", "visual_ids": ["R17"], "fatal_victims": []},
+          {"event_id": "E4", "text": "披头散发的听香脸色苍白，摸了摸濡湿的嘴唇，满手腥甜鲜血，随即凄厉尖叫。", "purpose": "听香惊恐尖叫，引出后续救援。", "source_id": "@62", "voice_id": "V11", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "岸上房屋灯光迅速移开，门扉吱呀打开，青衣小帽的张十三举灯快步走出，闻听香惊叫，丢了灯盏，纵身飞掠一丈多远，落在船梢，小船剧烈摇晃。", "purpose": "张十三登场，飞掠上船。", "source_id": "@70.1", "voice_id": "", "visual_ids": ["R19"], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三急急俯身，就着星光月色仔细查看杨旭，脸色顿时铁青。", "purpose": "张十三确认杨旭已死。", "source_id": "@71", "voice_id": "V12", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三双手发抖，心乱如麻，内心独白闪现。", "purpose": "揭示张十三背后有“三年苦心栽培”的大计。", "source_id": "@73", "voice_id": "V13", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三猛地转向听香，狠狠盯着她，杀气腾腾地逼问。", "purpose": "张十三逼问凶手。", "source_id": "@76", "voice_id": "V14", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "听香指着水面，颤声回答，牙齿打战。", "purpose": "听香描述凶手从水中来去，未看清模样。", "source_id": "@78", "voice_id": "V15", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "一阵风吹得荷叶乱动，听香以为刺客去而复返，再度尖叫，张十三怒极，反手一掌扇在她脸上。", "purpose": "张十三掌掴制止听香尖叫。", "source_id": "@82", "voice_id": "", "visual_ids": ["R24"], "fatal_victims": []},
+          {"event_id": "E6", "text": "远处几盏灯笼晃动，别庄佃仆以为有贼，打着灯笼提着叉子粪铲向水湾寻来，一路大呼小叫。", "purpose": "佃仆赶来，制造时间压力。", "source_id": "@85.1", "voice_id": "V16", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三扼紧双腕，内心迅速盘算，决定隐瞒死讯。", "purpose": "张十三内心决定隐瞒死讯，先行离开。", "source_id": "@87", "voice_id": "V17", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三低声威胁听香，听香脸色煞白，连连点头。", "purpose": "张十三以官司威胁听香配合。", "source_id": "@89", "voice_id": "V18", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三厉声继续施压，听香缩着身子不敢出声。", "purpose": "强调官府不会在乎听香冤屈。", "source_id": "@93", "voice_id": "V19", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三逼近一步，语气森冷，听香浑身发抖。", "purpose": "以“官法如炉”进一步恐吓。", "source_id": "@94", "voice_id": "V20", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三压低声音吩咐听香，听香忙不迭答应。", "purpose": "张十三要求听香听吩咐，听香屈服。", "source_id": "@95", "voice_id": "V21", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "听香连连点头，颤声答应。", "purpose": "听香完全配合。", "source_id": "@96", "voice_id": "V22", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "佃仆赶到岸边，向船上喊话，张十三沉住气，漫声回答。", "purpose": "张十三以“公子醉酒”搪塞佃仆。", "source_id": "@102", "voice_id": "V23", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三目光微闪，命佃仆把马车赶到水边，说城里生意急需公子回去。", "purpose": "张十三安排马车，准备连夜载尸回城。", "source_id": "@106.2", "voice_id": "V24", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "一炷香后，杨府别庄大门洞开，张十三驾马车疾驰而出，迅速投入茫茫夜色。", "purpose": "收束本章，留下马车连夜离去的悬念。", "source_id": "@107", "voice_id": "", "visual_ids": ["R34"], "fatal_victims": []}
+        ],
+        "end_hook": "张十三驾马车载着杨旭尸体连夜疾驰入夜色，他口中的“他们”是谁？三年苦心栽培的大计又是什么？",
+        "hook_voice_ids": ["V17"]
+      }
+    },
+    {
+      "stage": "stage2_fill",
+      "attempt": 2,
+      "call_id": "c4b735b88935a4233",
+      "response_sha1": "9ef382fd45cc161ed45f7b90b55f05782d012c97",
+      "response": {
+        "unsupported_fact_ids": [],
+        "shot_beats": [
+          {"event_id": "E1", "text": "盛夏黄昏，云河镇照月湾水湾中，满湾碧绿荷叶间一叶小舟缓缓穿行，舟上素白轻袍的年轻公子杨旭坐在船头吹箫，身旁撑着油纸伞的美人听香侧立，箫音清越。", "purpose": "建立水湾泛舟吹箫的唯美场景，引出杨旭与听香。", "source_id": "@14.1", "voice_id": "V1", "visual_ids": ["R1"], "fatal_victims": []},
+          {"event_id": "E1", "text": "远处田埂上，佝偻的老农牵着瘦牛慢吞吞走过，牛背上坐着玩斗笠的小娃娃；老农听到箫音，向水湾张望一眼，认出是杨家主人携家眷来避暑。", "purpose": "通过老农视角点明杨旭身份与避暑来意。", "source_id": "@15", "voice_id": "V2", "visual_ids": ["R2"], "fatal_victims": []},
+          {"event_id": "E1", "text": "老农见船上有女眷，不敢多看，忙低下头，加快脚步往前赶路，小娃娃在牛背上摇晃。", "purpose": "表现老农对豪门的畏惧，完成E1收束。", "source_id": "@16.1", "voice_id": "", "visual_ids": ["R3"], "fatal_victims": []},
+          {"event_id": "E2", "text": "画面转入回忆：少年杨旭在灵堂前接过家业账册，父亲杨炳坤的牌位前香烟缭绕。", "purpose": "交代杨旭少年丧父、十六岁接手家业。", "source_id": "@21", "voice_id": "V3", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭巡视店铺、作坊、田地、马场，账房算盘飞转，银钱堆积，家业迅速扩张。", "purpose": "展现杨旭接手后迅速发家，跻身青州十大豪门。", "source_id": "@24", "voice_id": "V4", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭身着秀才青衫，在府学门前接受贺喜，周围缙绅人家纷纷侧目。", "purpose": "交代杨旭考中秀才，成为炙手可热的未婚青年。", "source_id": "@25.1", "voice_id": "V5", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨府门前，肖管事拱手对蜂拥而来的媒人婉言谢绝，媒人们面面相觑。", "purpose": "通过肖管事之口交代杨旭已有应天府旧亲，拒绝媒人。", "source_id": "@28.1", "voice_id": "V6", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭独自在书房翻看一封旧信，神色复杂，随即合上信笺，对应天府老家之事闭口不谈。", "purpose": "表现杨旭对旧亲讳莫如深，守孝期满却不提回乡娶亲。", "source_id": "@31", "voice_id": "V7", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E2", "text": "杨旭与三五好友骑马饮酒、出入青楼，却从不带女子回杨府；画面切回别庄水湾，听香撑伞立于舟中。", "purpose": "对比杨旭在外风流与从不领女人回家，点明此次携听香是头一回。", "source_id": "@33", "voice_id": "V8", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "小舟停泊在老柳垂枝下，舱中炭炉生火，听香忙碌备餐，杨旭赤足盘膝坐在船头持竿垂钓，晚风拂柳。", "purpose": "转入舟中晚餐场景，营造闲适氛围。", "source_id": "@34.1", "voice_id": "", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "杨旭与听香推杯换盏，听香轻舒玉臂，咯咯娇笑着环住杨旭脖子，两人亲昵调笑。", "purpose": "表现两人调情，推进E3。", "source_id": "@37.1", "voice_id": "", "visual_ids": ["R10"], "fatal_victims": []},
+          {"event_id": "E3", "text": "杨旭醉眼朦胧，提酒壶仰望星斗，吟出诗句，听香在旁掩口轻笑。", "purpose": "呈现杨旭吟诗，点明其极乐心境。", "source_id": "@41", "voice_id": "V9", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E3", "text": "闪回：泰州府青楼中，杨旭掷出两百贯宝钞，将听香买下带走。", "purpose": "交代听香来历与身价。", "source_id": "@44.3", "voice_id": "V10", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E4", "text": "杨旭极乐之际，忽然丢了酒囊，酒水洒向甲板，他伸手抓住听香头发，步摇被碰落，在船舷上一磕。", "purpose": "为刺客出现制造时机，完成R13。", "source_id": "@46.2", "voice_id": "", "visual_ids": ["R13"], "fatal_victims": []},
+          {"event_id": "E4", "text": "小舟一侧水面“泼啦”一声，波分浪裂，一道人影突然窜出，一按船舷跃上船头，稳稳蹲踞在船舷上，小船猛地一沉。", "purpose": "刺客突然出现，制造惊变。", "source_id": "@52.1", "voice_id": "", "visual_ids": ["R14"], "fatal_victims": []},
+          {"event_id": "E4", "text": "听香身子一歪惊叫，那人右手一扬，一道寒光如弦月般刺进杨旭心口，杨旭闷哼一声。", "purpose": "刺客一击穿心，完成刺杀动作。", "source_id": "@55", "voice_id": "", "visual_ids": ["R15"], "fatal_victims": ["杨旭"]},
+          {"event_id": "E4", "text": "那人推臂一送，双腿一弹，倒纵入水，速度快如电光火石，水纹剧烈震荡，摇碎一湾月亮，始终未看清其模样。", "purpose": "刺客迅速消失，留下悬念。", "source_id": "@57.1", "voice_id": "", "visual_ids": ["R16"], "fatal_victims": []},
+          {"event_id": "E4", "text": "杨旭眸中惊恐渐散，左手无力垂在船舷，五指一松，咬钩的肥鱼拖着钓杆急急逃走。", "purpose": "确认杨旭死亡，完成R17。", "source_id": "@59", "voice_id": "", "visual_ids": ["R17"], "fatal_victims": []},
+          {"event_id": "E4", "text": "披头散发的听香脸色苍白，摸了摸濡湿的嘴唇，满手腥甜鲜血，随即凄厉尖叫。", "purpose": "听香惊恐尖叫，引出后续救援。", "source_id": "@62", "voice_id": "V11", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "岸上房屋灯光迅速移开，门扉吱呀打开，青衣小帽的张十三举灯快步走出，闻听香惊叫，丢了灯盏，纵身飞掠一丈多远，落在船梢，小船剧烈摇晃。", "purpose": "张十三登场，飞掠上船。", "source_id": "@70.1", "voice_id": "", "visual_ids": ["R19"], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三急急俯身，就着星光月色仔细查看杨旭，脸色顿时铁青。", "purpose": "张十三确认杨旭已死。", "source_id": "@71", "voice_id": "V12", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三双手发抖，心乱如麻，内心独白闪现。", "purpose": "揭示张十三背后有“三年苦心栽培”的大计。", "source_id": "@73", "voice_id": "V13", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "张十三猛地转向听香，狠狠盯着她，杀气腾腾地逼问。", "purpose": "张十三逼问凶手。", "source_id": "@76", "voice_id": "V14", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E5", "text": "听香指着水面，颤声回答，牙齿打战。", "purpose": "听香描述凶手从水中来去，未看清模样。", "source_id": "@78", "voice_id": "V15", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "一阵风吹得荷叶乱动，听香以为刺客去而复返，再度尖叫，张十三怒极，反手一掌扇在她脸上。", "purpose": "张十三掌掴制止听香尖叫。", "source_id": "@82", "voice_id": "", "visual_ids": ["R24"], "fatal_victims": []},
+          {"event_id": "E6", "text": "远处几盏灯笼晃动，别庄佃仆以为有贼，打着灯笼提着叉子粪铲向水湾寻来，一路大呼小叫。", "purpose": "佃仆赶来，制造时间压力。", "source_id": "@85.1", "voice_id": "V16", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三扼紧双腕，内心迅速盘算，决定隐瞒死讯。", "purpose": "张十三内心决定隐瞒死讯，先行离开。", "source_id": "@87", "voice_id": "V17", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三低声威胁听香，听香脸色煞白，连连点头。", "purpose": "张十三以官司威胁听香配合。", "source_id": "@89", "voice_id": "V18", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三厉声继续施压，听香缩着身子不敢出声。", "purpose": "强调官府不会在乎听香冤屈。", "source_id": "@93", "voice_id": "V19", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三逼近一步，语气森冷，听香浑身发抖。", "purpose": "以“官法如炉”进一步恐吓。", "source_id": "@94", "voice_id": "V20", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三压低声音吩咐听香，听香忙不迭答应。", "purpose": "张十三要求听香听吩咐，听香屈服。", "source_id": "@95", "voice_id": "V21", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "听香连连点头，颤声答应。", "purpose": "听香完全配合。", "source_id": "@96", "voice_id": "V22", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "佃仆赶到岸边，向船上喊话，张十三沉住气，漫声回答。", "purpose": "张十三以“公子醉酒”搪塞佃仆。", "source_id": "@102", "voice_id": "V23", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "张十三目光微闪，命佃仆把马车赶到水边，说城里生意急需公子回去。", "purpose": "张十三安排马车，准备连夜载尸回城。", "source_id": "@106.2", "voice_id": "V24", "visual_ids": [], "fatal_victims": []},
+          {"event_id": "E6", "text": "一炷香后，杨府别庄大门洞开，张十三驾马车疾驰而出，迅速投入茫茫夜色。", "purpose": "收束本章，留下马车连夜离去的悬念。", "source_id": "@107", "voice_id": "", "visual_ids": ["R34"], "fatal_victims": []}
+        ],
+        "end_hook": "张十三驾马车载着杨旭尸体连夜疾驰入夜色，他口中的“他们”是谁？三年苦心栽培的大计又是什么？",
+        "hook_voice_ids": ["V17"]
+      }
+    }
+  ]
+}

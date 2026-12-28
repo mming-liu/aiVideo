@@ -289,6 +289,37 @@ def _locked_voices(source, plan):
     if problems or not speech.plan_declares_contract(plan):
         problem = problems[0] if problems else {"code": "speech_contract_missing", "path": "speech"}
         raise SpatialIrError("INVALID_SPEECH_PLAN", f"plan.{problem['path']}", problem["code"])
+    v2_uid_plan = (
+        isinstance(plan.get("voice_contract"), dict)
+        or (isinstance(plan.get("lightweight_plan"), dict)
+            and plan["lightweight_plan"].get("route") == "two_stage_v2")
+    )
+    if v2_uid_plan:
+        uid_speakers = defaultdict(set)
+        for unit in plan.get("voice_units") or []:
+            if isinstance(unit, dict) and unit.get("source_kind") == "novel_speech":
+                uid = str(unit.get("unit_uid") or "").strip()
+                spk = str(unit.get("speaker") or "").strip()
+                if uid and spk:
+                    uid_speakers[uid].add(spk)
+        if any(len(spks) > 1 for spks in uid_speakers.values()):
+            raise SpatialIrError(
+                "INVALID_SPEECH_PLAN",
+                "plan.voice_units",
+                "Voice unit UID has conflicting speakers",
+            )
+        try:
+            entries = plan_voice_entries(plan)
+        except ValueError as exc:
+            raise SpatialIrError("INVALID_SPEECH_PLAN", "plan", str(exc)) from exc
+        return {
+            e["id"]: {
+                **e,
+                "speaker_name": e.get("speaker", "") if e["kind"] == "dialogue" else e.get("voice_role", ""),
+                "delivery": deliveries.get(e["id"]),
+            }
+            for e in entries
+        }
     # The legacy plan resolves unadapted dialogue speakers by exact text, not
     # voice_ref. Do not silently rebind identical text to the last speaker.
     speech_by_text = defaultdict(set)

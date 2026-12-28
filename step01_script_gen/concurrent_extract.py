@@ -129,6 +129,7 @@ def extract_all_concurrent(
     log_func=None,
     wait_timeout_sec: float | None = None,
     chapter_num: int | None = None,
+    semantic_reviewer: Any = None,
 ) -> dict[str, Any]:
     """并发跑 3 个 LLM 预提取（角色/场景物体/大纲），返回 dict 各项.
 
@@ -229,6 +230,8 @@ def extract_all_concurrent(
                     _kwargs["character_address_forms"] = {
                         k: [dict(f) for f in v] for k, v in _character_address_forms.items()
                     }
+                if semantic_reviewer is not None:
+                    _kwargs["semantic_reviewer"] = semantic_reviewer
                 return generate_lightweight_outline_result(novel_text, **_kwargs)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))

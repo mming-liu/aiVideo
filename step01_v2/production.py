@@ -507,16 +507,28 @@ def admit_production_plan(
     planning = {} if chapter_budget_sec is None else {"budget_max": chapter_budget_sec}
     # Route A plans carry an evidence lock: honor `evidence_locked=True` only
     # after re-verifying the route marker and verbatim coverage from the plan.
+    def _raise_admission_error(prefix: str, probs: list[dict]) -> None:
+        err = ValueError(f"{prefix}: {probs}")
+        setattr(err, "problems", list(probs))
+        first_code = next(
+            (str(p.get("cause_code") or p.get("code") or "").strip()
+             for p in probs if isinstance(p, dict) and (p.get("cause_code") or p.get("code"))),
+            "",
+        )
+        if first_code:
+            setattr(err, "code", first_code)
+        raise err
+
     if _requires_evidence_lock(frozen_plan):
         acc_problems = plan_acceptance_problems(
             frozen_plan, novel_text, evidence_locked=True, **planning
         )
         if any(p.get("code", "").startswith("evidence_lock_") for p in acc_problems):
-            raise ValueError(f"Frozen plan failed evidence-lock contract: {acc_problems}")
+            _raise_admission_error("Frozen plan failed evidence-lock contract", acc_problems)
     else:
         acc_problems = plan_acceptance_problems(frozen_plan, novel_text, **planning)
     if acc_problems:
-        raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
+        _raise_admission_error("Frozen plan failed acceptance gate", acc_problems)
 
     plan_copy = deepcopy(frozen_plan)
     voice_index = authoring_voice_index(plan_copy)
@@ -559,6 +571,7 @@ def prepare_frozen_plan(
     replan_feedback: list[dict] | None = None,
     budget: CallBudget | None = None,
     chapter_budget_sec: float | None = None,
+    semantic_reviewer=None,
 ) -> dict:
     """Bind a frozen plan (existing, digest-bound file, or freshly planned) and its deterministic voice index."""
     actual_novel_sha = _novel_sha256(novel_text)
@@ -606,6 +619,7 @@ def prepare_frozen_plan(
             "prior_handoff": prior_handoff,
             "known_characters": known_characters,
             "character_address_forms": character_address_forms,
+            "semantic_reviewer": semantic_reviewer,
         }
         if chapter_budget_sec is not None:
             outline_kwargs["budget_max"] = chapter_budget_sec
@@ -1560,6 +1574,62 @@ def build_author_user_prompt(
         "single_shot_max_sec": single_shot_max_sec,
     }
     outline = plan_bundle.get("plan") or {}
+    end_hook = str(outline.get("end_hook") or "").strip()
+    raw_hook_spoken = outline.get("hook_spoken")
+    if isinstance(raw_hook_spoken, list):
+        hook_spoken = [str(s).strip() for s in raw_hook_spoken if str(s).strip()]
+    elif isinstance(raw_hook_spoken, str) and raw_hook_spoken.strip():
+        hook_spoken = [raw_hook_spoken.strip()]
+    else:
+        hook_spoken = []
+    hook_carrier = str(outline.get("hook_carrier") or "").strip()
+    if end_hook or hook_spoken or hook_carrier:
+        from shared import presentation_contract as pc
+
+        dialogue_by_id: dict[str, dict] = {}
+        for row in plan_bundle.get("voice_index") or []:
+            if isinstance(row, dict) and row.get("kind") == "dialogue":
+                rid = str(row.get("id") or "").strip()
+                if rid:
+                    dialogue_by_id[rid] = row
+        uid_to_vid: dict[str, str] = {}
+        speech_voices = ((outline.get("speech") or {}).get("voices") or {}) if isinstance(outline, dict) else {}
+        if isinstance(speech_voices, dict):
+            for vid, meta in speech_voices.items():
+                if vid in dialogue_by_id and isinstance(meta, dict):
+                    u_uid = str(meta.get("unit_uid") or "").strip()
+                    if u_uid:
+                        uid_to_vid[u_uid] = vid
+        selected_vids: list[str] = []
+        try:
+            view_obj, view_errs = pc.view_from_plan(outline)
+        except Exception:  # noqa: BLE001
+            view_obj, view_errs = None, ["view_failed"]
+        if not view_errs and isinstance(view_obj, dict) and isinstance(view_obj.get("hook_bindings"), dict):
+            for uid in view_obj["hook_bindings"].get("spoken_uids") or []:
+                vid = uid_to_vid.get(str(uid).strip())
+                if vid and vid in dialogue_by_id:
+                    selected_vids.append(vid)
+        if not selected_vids and hook_carrier:
+            for match in re.finditer(r"台词(\d+)", hook_carrier):
+                vid = f"D{int(match.group(1))}"
+                if vid in dialogue_by_id:
+                    selected_vids.append(vid)
+        hook_voice_refs = [
+            {
+                "id": vid,
+                "beats": list(dialogue_by_id[vid].get("beats") or []),
+                "speaker_name": str(dialogue_by_id[vid].get("speaker_name") or ""),
+                "text": str(dialogue_by_id[vid].get("text") or ""),
+            }
+            for vid in dict.fromkeys(selected_vids)
+        ]
+        payload["chapter_hook"] = {
+            "end_hook": end_hook,
+            "hook_spoken": hook_spoken,
+            "hook_carrier": hook_carrier,
+            "hook_voice_refs": hook_voice_refs,
+        }
     if outline.get("episode_context"):
         payload["episode_context"] = outline["episode_context"]
         payload["episode_rule"] = (
@@ -1578,11 +1648,16 @@ def build_author_user_prompt(
                 "保留所引用空间和载具资产，可增添新实体。继承不等于出镜。若本章转场或跳时，先保留冻结首帧，"
                 "在有原文依据的过渡镜或后续帧用事件交代移动和离场，载具整体移动用 move_vehicle。"
             )
+    hook_note = (
+        "- 本章收束钩子：见下方 `chapter_hook`，末尾镜头须承接该收尾意象或对应语音。\n"
+        if "chapter_hook" in payload else ""
+    )
     return (
         "# 冻结输入契约（只读，必须严格绑定）\n"
         f"- 受保护必注册有声说话人（须在 `actors[].name` 逐字原样登记，不按后缀合并）："
         f"{json.dumps(spoken_speakers, ensure_ascii=False)}\n"
         f"- 本章时长契约：总时长不超过 {chapter_max_sec:g}s，单镜时长不超过 {single_shot_max_sec:g}s。\n"
+        + hook_note
         + json.dumps(payload, ensure_ascii=False, indent=2)
         + "\n\n# 本章小说原文\n"
         + str(novel_text or "").strip()

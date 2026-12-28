@@ -31,6 +31,38 @@ def _view(plan):
     return view
 
 
+def _verify_episode_voice_and_beats(base, spec, plan, *, parent_view=None, child_view=None, projected_uids=None):
+    """Verify voice_contract, parent_beats, event projection, and beat parity for one episode."""
+    parent = parent_view if parent_view is not None else _view(base)
+    view = child_view if child_view is not None else _view(plan)
+    beats = parent["beats"]
+    positions = {beat["uid"]: i for i, beat in enumerate(beats, 1)}
+    if "voice_contract" in base and (
+        plan.get("voice_contract") != base["voice_contract"]
+        or (plan.get("episode_context") or {}).get("parent_beats") != spec["beat_uids"]
+    ):
+        raise ValueError("Episode voice contract changed")
+    if (view["frozen_events"] != spec["events"]
+            or spec["events"] != [parent["frozen_events"][i] for i in spec["event_indices"]]):
+        raise ValueError("Episode event projection changed")
+    local = {}
+    order = []
+    for index, (uid, beat) in enumerate(zip(spec["beat_uids"], view["beats"], strict=True), 1):
+        if projected_uids is not None:
+            if uid in projected_uids:
+                raise ValueError(f"Duplicate episode beat: {uid}")
+            projected_uids.add(uid)
+        key = uid if uid in positions else re.sub(r"_s[0-9]+$", "", uid)
+        if key not in positions:
+            raise ValueError(f"Episode beat changed: {uid}")
+        pos = positions[key]
+        if any(beat.get(k) != beats[pos - 1].get(k) for k in ("text", "purpose", "evidence")):
+            raise ValueError(f"Episode beat changed: {uid}")
+        local[index] = pos
+        order.append(pos)
+    return view, local, order
+
+
 def verify_partition(base, schedule, subplans):
     """Compare projected content after mapping local beat numbers back to the parent."""
     parent = _view(base)
@@ -59,27 +91,11 @@ def verify_partition(base, schedule, subplans):
         return row["kind"], row["speaker_name"], row["delivery"]
 
     for spec, plan in zip(schedule["episodes"], subplans, strict=True):
-        view = _view(plan)
-        if "voice_contract" in base and (
-            plan.get("voice_contract") != base["voice_contract"]
-            or plan.get("episode_context", {}).get("parent_beats") != spec["beat_uids"]
-        ):
-            raise ValueError("Episode voice contract changed")
-        if (view["frozen_events"] != spec["events"]
-                or spec["events"] != [parent["frozen_events"][i] for i in spec["event_indices"]]):
-            raise ValueError("Episode event projection changed")
+        view, local, ep_order = _verify_episode_voice_and_beats(
+            base, spec, plan, parent_view=parent, projected_uids=projected_uids,
+        )
         events.extend(spec["event_indices"])
-        local = {}
-        for index, (uid, beat) in enumerate(zip(spec["beat_uids"], view["beats"], strict=True), 1):
-            if uid in projected_uids:
-                raise ValueError(f"Duplicate episode beat: {uid}")
-            projected_uids.add(uid)
-            key = uid if uid in positions else re.sub(r"_s[0-9]+$", "", uid)
-            pos = positions[key]
-            if any(beat.get(k) != beats[pos - 1].get(k) for k in ("text", "purpose", "evidence")):
-                raise ValueError(f"Episode beat changed: {uid}")
-            local[index] = pos
-            order.append(pos)
+        order.extend(ep_order)
         for f in view["frozen_facts"]:
             if f["uid"] in facts:
                 uid = f["uid"]
@@ -213,6 +229,7 @@ def verify_child(directory, plan, identity, novel_digest, prior_revision):
                 or schedule["episodes"][index - 1]["plan_sha256"] != plan_digest(plan)
                 or (index == 1 and parent["prior_handoff_revision"] != prior_revision)):
             raise ValueError("Episode plan binding mismatch")
+        _verify_episode_voice_and_beats(parent["plan"], spec, plan)
         if index > 1:
             previous = prior_chapter_dir(directory)
             if _verified_revision(previous, schedule["episodes"][index - 2]["plan_sha256"]) != prior_revision:
