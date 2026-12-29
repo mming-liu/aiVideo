@@ -349,7 +349,6 @@ def _voice_carrier_truncation_records(
     from shared.fact_metadata import split_claim_evidence
     from step01_script_gen.plan_feasibility_parts.voice_represent import (
         is_unrepresentable_voice_text,
-        pure_visual_fallback_allowed,
     )
     from step01_script_gen.timecode import active_shot_cap
     from step01_script_gen.plan_feasibility import (
@@ -425,21 +424,12 @@ def _voice_carrier_truncation_records(
             _unrep_hint = ""
             if _unrep_quote:
                 _shot_cap = float(active_shot_cap())
-                if pure_visual_fallback_allowed([claim]):
-                    _unrep_hint = (
-                        '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
-                        '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请将该事实改为 '
-                        'carrier="visual" 由画面承载，或重选原文中 ≤%.0fs 的完整短句作为证据与声载体'
-                        % (_unrep_sec, _shot_cap, _shot_cap)
-                    )
-                else:
-                    _unrep_hint = (
-                        '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
-                        '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请保留声载体'
-                        '（勿改为纯画面），重选原文中 ≤%.0fs 的完整短句作为证据与声载体，'
-                        '并保留必要言语意图与说话人'
-                        % (_unrep_sec, _shot_cap, _shot_cap)
-                    )
+                _unrep_hint = (
+                    '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
+                    '无法单镜念完也不可按逗号切分——请重选原文中 ≤%.0fs 的完整短句作为证据与声载体；'
+                    '若该事实可由画面独立交代，也可改由 carrier="visual" 画面承载'
+                    % (_unrep_sec, _shot_cap, _shot_cap)
+                )
             for hit in evaluate_quote_truncation(carriers, claim, quote):
                 had_fact_hit = True
                 kind, idx, carrier_text = hit["kind"], hit["idx"], hit["text"]
@@ -572,22 +562,6 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     # 身份与路径由生产者给出（工作包 §2.2）：这里只**组合**记录，
     # 不再用正则从问题文案里认编号（复核第 33 轮 P1 的"从正文猜编号"）。
     _out.extend(plan_contract_records(plan, novel_text=novel_text))
-    from shared.fact_metadata import split_claim_evidence
-    from step01_script_gen.plan_feasibility import fact_carrier, is_pure_visual_fact_infeasible
-    for _fi, _fact in enumerate(plan.get("required_facts") or []):
-        _fstr = str(_fact or "")
-        _fc = fact_carrier(_fstr)
-        if _fc and "画面" in _fc and "台词" not in _fc and "旁白" not in _fc:
-            _claim, _ = split_claim_evidence(_fstr)
-            if is_pure_visual_fact_infeasible(_claim):
-                _out.append({
-                    "code": "carrier_visual_infeasible",
-                    "kind": "fact",
-                    "index": _fi + 1,
-                    "path": f"required_facts[{_fi}].承载",
-                    "reason": f"F{_fi + 1} 含非纯画面可表达的抽象/背景/心理事实，不得仅配「{_fc}」，须改配或补充旁白/台词",
-                    "basis": "承载可行性：纯画面载体不得承载无法直观可视化的背景/心理/履历事实",
-                })
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))
@@ -784,7 +758,6 @@ def _budget_limits(plan, rep, rec=None, *, novel_text="") -> dict:
         from step01_script_gen.plan_feasibility import (
             _estimate_duration,
             independent_clause_guidance,
-            pure_visual_fallback_allowed,
         )
         from step01_script_gen.timecode import active_shot_cap
         _kind = str((rec or {}).get("kind") or "")
@@ -801,14 +774,14 @@ def _budget_limits(plan, rep, rec=None, *, novel_text="") -> dict:
             _alts = _sentence_alternatives(_text, novel_text, cap_sec=active_shot_cap())
             if _alts:
                 out["alternatives"] = _alts
-            elif pure_visual_fallback_allowed(_bound_voice_claims(plan, _kind, _idx)):
-                out["must_delete"] = True
-                out["hint"] = ("原文没有更短且相关的合法句 ⇒ 删掉这条声音，"
-                               "并把它所在节拍改成画面载体（不要让节拍失去载体）")
             else:
+                _cap_val = float(active_shot_cap())
                 out["must_delete"] = False
-                out["visual_fallback_forbidden"] = True
-                out["hint"] = "绑定事实必须保留声音，禁止改为纯画面。" + independent_clause_guidance()
+                out["hint"] = (
+                    "原文没有更短且相关的合法句 ⇒ 请重选原文中 ≤%.0fs 的完整短句作为证据与声载体，"
+                    "或拆分为多条 ≤%.0fs 的连续声音节拍；若该事实可由画面独立交代，"
+                    "也可将该节拍改为画面载体。" % (_cap_val, _cap_val)
+                ) + independent_clause_guidance()
     return out
 
 def _uid_tables_of(plan) -> dict:

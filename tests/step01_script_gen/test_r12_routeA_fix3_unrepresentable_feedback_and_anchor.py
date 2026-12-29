@@ -139,10 +139,11 @@ def test_wp1_truncated_unrepresentable_quote_avoids_pingpong_command():
     assert hit.get("required_fact_index") == 2
     assert "被截去的后文" in reason
     assert "须保留覆盖该事实的完整原文" not in reason
-    # Fix4: this claim contains pure-visual-infeasible background/markers.
-    # Keep the voice carrier and select a shorter quote; no visual fallback.
-    assert 'carrier="visual"' not in reason
-    assert "保留声载体" in reason
+    # Keyword gate removed: feedback stays neutral and never forbids a carrier.
+    assert 'carrier="visual"' in reason
+    assert "禁止" not in reason
+    assert "保留声载体" not in reason
+    assert "重选原文中" in reason
     assert "拆成多条 ≤15s 的连续台词节拍" not in reason
     assert "≤%gs" % active_shot_cap() in reason
     assert "不可按逗号切分" in reason
@@ -543,7 +544,8 @@ def test_wp3_blocked_reason_adds_unrepresentable_escape_only_for_unbreakable_tex
     assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" not in reason
     assert "该句内部无句末标点" in reason
     assert "不可按逗号硬拆" in reason
-    assert "请勿强塞原句" in reason
+    assert "保留必要言语意图与说话人" in reason
+    assert "禁止" not in reason
     assert "≤%gs" % active_shot_cap() in reason
     assert 'carrier="visual"' in reason
 

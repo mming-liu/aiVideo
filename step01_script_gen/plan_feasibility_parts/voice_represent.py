@@ -289,23 +289,11 @@ def is_unrepresentable_voice_text(
 
 
 def pure_visual_fallback_allowed(claims) -> bool:
-    """Whether every bound claim can legally fall back to a pure visual carrier.
+    """Compatibility query; no keyword list decides visual feasibility.
 
-    Single source: delegates the semantic predicate to
-    `beat_carrier.is_pure_visual_fact_infeasible`; callers must not copy a
-    marker word list. Empty/missing claims have no infeasible claim, so the
-    carrier-only fallback is allowed.
+    Visual semantic sufficiency is owned by independent semantic review, so
+    the carrier-only fallback is always allowed here.
     """
-    from .beat_carrier import is_pure_visual_fact_infeasible
-
-    items = [claims] if isinstance(claims, (str, bytes, dict)) else list(claims or [])
-    for item in items:
-        if isinstance(item, dict):
-            item = item.get("claim") or item.get("text") or ""
-        if isinstance(item, bytes):
-            item = item.decode("utf-8", errors="replace")
-        if is_pure_visual_fact_infeasible(str(item or "")):
-            return False
     return True
 
 

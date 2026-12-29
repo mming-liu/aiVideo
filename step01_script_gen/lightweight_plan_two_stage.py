@@ -20,6 +20,7 @@ Batch 2 (opt-in orchestration):
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -38,7 +39,6 @@ from step01_script_gen.plan_feasibility import (
     _norm_index_map,
     _SENT_END_CHARS,
     norm_carrier_text,
-    pure_visual_fallback_allowed,
 )
 from step01_script_gen.plan_feasibility_parts.voice_represent import (
     _source_norm,
@@ -284,6 +284,9 @@ def _problem(code: str, path: str, reason: str, **extra: Any) -> dict:
         "detail": reason,
     }
     rec.update(extra)
+    excerpt = getattr(reason, "source_excerpt", "")
+    if excerpt and "evidence" not in rec:
+        rec["evidence"] = {"source_excerpt": str(excerpt)}
     from step01_script_gen import plan_voice_revision as pvr
     return pvr.enrich_problem(rec)
 
@@ -633,12 +636,6 @@ def validate_stage1_lock(
                 problems.append(_problem("stage1_facts_invalid", f"{fpath}.claim", f"{fid} 缺少 claim"))
             if mode not in ("voice", "visual"):
                 problems.append(_problem("stage1_carrier_mode_invalid", f"{fpath}.carrier_mode", f"{fid} carrier_mode 须为 voice 或 visual"))
-            elif mode == "visual" and not pure_visual_fallback_allowed([claim]):
-                problems.append(_problem(
-                    "carrier_visual_infeasible", f"{fpath}.carrier_mode",
-                    f"{fid} 的主张含画面无法独立交代的信息，请保留 voice，单列可见动作。",
-                    fact_id=fid,
-                ))
             if not isinstance(raw_spans, list) or not raw_spans:
                 problems.append(_problem("stage1_evidence_empty", f"{fpath}.evidence_spans", f"{fid} 的 evidence_spans 不能为空"))
                 continue
@@ -909,20 +906,21 @@ def _parse_beat_carrier(raw: Any) -> tuple[str, int] | None:
     return ("dialogue" if token.startswith("台词") else "narration"), int(m.group(2))
 
 
-def merge_and_validate_stage2(
+def _merge_stage2_collect(
     locked_stage1: LockedStage1,
     stage2_obj: Any,
     novel_text: str,
     *,
     budget_max: float | None = None,
     shot_cap: float | None = None,
+    skip_source_beat_indices: set[int] | None = None,
 ) -> tuple[dict | None, list[dict]]:
-    """Authoritatively merge Stage 2 beats/voices with immutable LockedStage1 facts.
+    """Collect all Stage 2 merge/validation problems and build a best-effort plan.
 
-    Uses `locked_stage1` as the single source of truth for `characters`, `events`,
-    and `facts` (`claim` / `evidence`). Validates verbatim locked-evidence coverage
-    and skips cross-paragraph `claim` 2-gram lookups.
+    Public callers get ``(None, problems)`` on failure; the internal diagnostic
+    pipeline may still consume the partial plan to run downstream layers.
     """
+    skip_source = skip_source_beat_indices or set()
     if not isinstance(locked_stage1, LockedStage1) or not locked_stage1.facts or not locked_stage1.events:
         return None, [_problem("stage1_lock_invalid", "", "locked_stage1 无效或缺少 facts/events")]
     if not isinstance(stage2_obj, dict):
@@ -964,7 +962,7 @@ def merge_and_validate_stage2(
                 f"B{bi} 的 event_id「{raw_event_id}」不在锁定事件中",
             ))
         beat_source = _strip(beat.get("source"))
-        if not beat_source or not source_contains(novel_text, beat_source):
+        if bi not in skip_source and (not beat_source or not source_contains(novel_text, beat_source)):
             problems.append(_problem(
                 "stage2_beat_source_invalid", f"{bpath}.source",
                 f"B{bi} 的 source 须非空且逐字取自原文",
@@ -1117,7 +1115,8 @@ def merge_and_validate_stage2(
     # Parse fact_bindings
     raw_bindings = stage2_obj.get("fact_bindings")
     if not isinstance(raw_bindings, list):
-        return None, problems + [_problem("stage2_bindings_missing", "fact_bindings", "fact_bindings 必须为数组")]
+        problems.append(_problem("stage2_bindings_missing", "fact_bindings", "fact_bindings 必须为数组"))
+        raw_bindings = []
 
     locked_by_id = {f.id: f for f in locked_stage1.facts}
     bindings_by_id: dict[str, list[str]] = {}
@@ -1370,6 +1369,26 @@ def merge_and_validate_stage2(
                 problems.append(rec)
                 existing_keys.add(key)
 
+    return plan, problems
+
+
+def merge_and_validate_stage2(
+    locked_stage1: LockedStage1,
+    stage2_obj: Any,
+    novel_text: str,
+    *,
+    budget_max: float | None = None,
+    shot_cap: float | None = None,
+) -> tuple[dict | None, list[dict]]:
+    """Authoritatively merge Stage 2 beats/voices with immutable LockedStage1 facts.
+
+    Uses `locked_stage1` as the single source of truth for `characters`, `events`,
+    and `facts` (`claim` / `evidence`). Validates verbatim locked-evidence coverage
+    and skips cross-paragraph `claim` 2-gram lookups.
+    """
+    plan, problems = _merge_stage2_collect(
+        locked_stage1, stage2_obj, novel_text, budget_max=budget_max, shot_cap=shot_cap,
+    )
     if problems:
         return None, problems
     return plan, []
@@ -1484,20 +1503,20 @@ def render_locked_evidence(spans) -> str:
     return spans[0] if len(spans) == 1 else "；".join(f"“{s}”" for s in spans)
 
 
-def compile_locked_stage2_plan(
+def _compile_locked_stage2_collect(
     locked_stage1: LockedStage1,
     merged_plan: dict,
     novel_text: str,
     *,
     budget_max: float | None = None,
     voice_context: dict | None = None,
+    skip_hook_check: bool = False,
 ) -> tuple[dict | None, list[dict]]:
-    """Compile a merged Stage 2 answer into the full legacy plan contract.
+    """Collect all independently checkable Stage 2 compile problems.
 
-    All fact claims/evidence come from `locked_stage1`; Stage 2 only supplies
-    beats, voices, carriers, hook and death bindings.  The final plan is then
-    accepted with `evidence_locked=True`, so the cross-paragraph claim lookup
-    stays retired while verbatim evidence coverage / truncation gates stay live.
+    The returned plan may be provisional when problems exist so downstream
+    admission/capacity diagnostics can still run; public callers must treat
+    any non-empty problem list as failure.
     """
     from shared import presentation_contract as pc
     from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
@@ -1544,15 +1563,14 @@ def compile_locked_stage2_plan(
                     "stage2_dialogue_speaker_missing", f"shot_beats[{bi - 1}].speaker",
                     f"B{bi} 的台词 D{k} 缺少 speaker",
                 ))
-    if problems:
-        return None, problems
 
     required_facts = [str(f) for f in (merged_plan.get("required_facts") or [])]
-    if len(required_facts) != len(facts):
-        return None, [_problem(
+    required_facts_ok = len(required_facts) == len(facts)
+    if not required_facts_ok:
+        problems.append(_problem(
             "stage2_required_facts_mismatch", "required_facts",
             f"合并后的 required_facts 数 {len(required_facts)} != 锁定事实数 {len(facts)}",
-        )]
+        ))
 
     view_fact_bindings: list[dict] = []
     for i, (lf, raw_fact) in enumerate(zip(facts, required_facts), 1):
@@ -1577,8 +1595,6 @@ def compile_locked_stage2_plan(
             ))
             continue
         view_fact_bindings.append({"fact_uid": f"f{i:02d}", "carriers": refs})
-    if problems:
-        return None, problems
 
     for item in merged_plan.get("beat_fatal_victims") or []:
         if not isinstance(item, dict):
@@ -1609,8 +1625,6 @@ def compile_locked_stage2_plan(
                     f"死亡节拍 B{bidx} 已绑定 {lf.event_id} 的事实，与 {fv.name} 所属 {fv.event_id} 冲突",
                 ))
                 break
-    if problems:
-        return None, problems
     event_assign = _assign_beats_to_locked_events(locked_stage1, merged_plan, len(raw_beats))
     covered_events = set(event_assign)
     for ei, ev in enumerate(events):
@@ -1619,8 +1633,6 @@ def compile_locked_stage2_plan(
                 "stage2_event_uncovered", f"events[{ei}]",
                 f"锁定事件 {ev.id} 没有任何 shot_beats 承载",
             ))
-    if problems:
-        return None, problems
     chain_segs: list[str] = []
     for ei, ev in enumerate(events):
         beat_numbers = [bi for bi, a in enumerate(event_assign, 1) if a == ei]
@@ -1671,14 +1683,30 @@ def compile_locked_stage2_plan(
     hook_refs: list[dict] = []
     expected_hook_carrier: list[str] = []
     hook_indices = None
-    if voice_context:
-        hook_indices = vr2.hook_dialogue_indices(
-            voice_context["prepared"].lock, voice_context["stage2"]["hook_voice_ids"])
-        if len(hook_indices) != len(hook_spoken):
-            return None, [_problem("stage2_hook_spoken_unmatched", "hook_spoken", "结尾对白数量与锁定编号不符")]
-    for pos, hs in enumerate(hook_spoken):
+    hook_indices_known = False
+    if voice_context and not skip_hook_check:
+        try:
+            hook_indices = vr2.hook_dialogue_indices(
+                voice_context["prepared"].lock, voice_context["stage2"]["hook_voice_ids"])
+            hook_indices_known = True
+        except Exception:  # noqa: BLE001 - invalid hook ids are reported in-band
+            hook_indices = None
+            problems.append(_problem(
+                "stage2_hook_spoken_unmatched", "hook_spoken",
+                "结尾对白引用与固定声音编号不一致",
+            ))
+        if hook_indices_known and len(hook_indices) != len(hook_spoken):
+            problems.append(_problem(
+                "stage2_hook_spoken_unmatched", "hook_spoken", "结尾对白数量与锁定编号不符",
+            ))
+    for pos, hs in enumerate(hook_spoken if not skip_hook_check else []):
+        expected_idx = (
+            hook_indices[pos]
+            if hook_indices is not None and pos < len(hook_indices)
+            else None
+        )
         matches = [i for i, text in enumerate(dialogue_lines, 1)
-                   if text == hs and (hook_indices is None or i == hook_indices[pos])]
+                   if text == hs and (expected_idx is None or i == expected_idx)]
         if not matches:
             problems.append(_problem(
                 "stage2_hook_spoken_unmatched", "hook_spoken",
@@ -1705,12 +1733,12 @@ def compile_locked_stage2_plan(
             expected_hook_carrier.append(f"B{bi}/台词{k}")
     given_hook_carrier = _strip(merged_plan.get("hook_carrier"))
     expected_text = "；".join(expected_hook_carrier)
-    if given_hook_carrier and given_hook_carrier != expected_text:
+    if given_hook_carrier and not skip_hook_check and given_hook_carrier != expected_text:
         problems.append(_problem(
             "stage2_hook_carrier_mismatch", "hook_carrier",
             f"hook_carrier「{given_hook_carrier}」与 hook_spoken 的承载节拍「{expected_text}」不一致",
         ))
-    if problems:
+    if not required_facts_ok:
         return None, problems
 
     fatal_beat_refs = _fatal_beat_refs(locked_stage1, merged_plan)
@@ -1754,15 +1782,22 @@ def compile_locked_stage2_plan(
     if capacity > 1:
         view["carrier_capacity"] = capacity
 
-    admission = pc.view_admission_problems(view)
+    try:
+        admission = pc.view_admission_problems(view)
+    except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
+        admission = [_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}")]
     if admission:
-        return None, list(admission)
+        problems.extend(list(admission))
     try:
         plan = pc.plan_from_view(view)
     except pc.PresentationContractError as exc:
-        return None, list(getattr(exc, "problems", None) or [
+        problems.extend(list(getattr(exc, "problems", None) or [
             _problem("stage2_view_invalid", "", str(exc))
-        ])
+        ]))
+        return None, problems
+    except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
+        problems.append(_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}"))
+        return None, problems
 
     if locked_stage1.fatal_victims:
         plan["fatal_victims"] = [fv.name for fv in locked_stage1.fatal_victims]
@@ -1806,7 +1841,13 @@ def compile_locked_stage2_plan(
     plan = mark_plan(plan)
     plan["evidence_locked"] = True
     if voice_context:
-        vr2.attach(plan, **voice_context)
+        try:
+            vr2.attach(plan, **voice_context)
+        except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
+            problems.append(_problem(
+                "stage2_view_invalid", "",
+                f"声音合同绑定失败：{type(exc).__name__}: {exc}",
+            ))
     try:
         rep = evaluate_plan(plan, novel_text=novel_text)
         plan["time_budget"] = "台词约%.0f秒，旁白约%.0f秒（代码按语速估算）" % (
@@ -1816,11 +1857,49 @@ def compile_locked_stage2_plan(
         plan["time_budget"] = ""
 
     from step01_script_gen.outline import plan_acceptance_problems
-    acceptance = list(plan_acceptance_problems(
-        plan, novel_text, budget_max=budget_max, evidence_locked=True,
-    ) or [])
+    try:
+        acceptance = list(plan_acceptance_problems(
+            plan, novel_text, budget_max=budget_max, evidence_locked=True,
+        ) or [])
+    except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
+        acceptance = [_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}")]
     if acceptance:
-        return None, acceptance
+        existing_keys = {
+            (p.get("code"), p.get("path"), p.get("required_fact_index"))
+            for p in problems if isinstance(p, dict)
+        }
+        for item in acceptance:
+            if not isinstance(item, dict):
+                problems.append(item)
+                continue
+            key = (item.get("code"), item.get("path"), item.get("required_fact_index"))
+            if key not in existing_keys:
+                problems.append(item)
+                existing_keys.add(key)
+    return plan, problems
+
+
+def compile_locked_stage2_plan(
+    locked_stage1: LockedStage1,
+    merged_plan: dict,
+    novel_text: str,
+    *,
+    budget_max: float | None = None,
+    voice_context: dict | None = None,
+) -> tuple[dict | None, list[dict]]:
+    """Compile a merged Stage 2 answer into the full legacy plan contract.
+
+    All fact claims/evidence come from `locked_stage1`; Stage 2 only supplies
+    beats, voices, carriers, hook and death bindings.  The final plan is then
+    accepted with `evidence_locked=True`, so the cross-paragraph claim lookup
+    stays retired while verbatim evidence coverage / truncation gates stay live.
+    """
+    plan, problems = _compile_locked_stage2_collect(
+        locked_stage1, merged_plan, novel_text,
+        budget_max=budget_max, voice_context=voice_context,
+    )
+    if problems:
+        return None, problems
     return plan, []
 
 
@@ -2161,14 +2240,21 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
             lines.append("结构化问题定位（category/owner/stable_refs/legal_actions/protected_deps）：")
             for p in structured[:8]:
                 refs = p.get("stable_refs") or {}
+                target = p.get("target_refs") or {}
+                scope_view = p.get("edit_scope") or {}
                 legal = p.get("legal_actions") or {}
                 protected = p.get("protected_deps") or {}
                 ref_items = ",".join(
                     f"{k}={','.join(str(x) for x in (v or ()))}" for k, v in refs.items() if v
                 )
+                target_items = ",".join(
+                    f"{k}={','.join(str(x) for x in (v or ()))}" for k, v in target.items() if v
+                )
                 lines.append(
                     f"- [{p.get('category')}/{p.get('owner')}] {p.get('code')} "
-                    f"refs={ref_items or '-'} ops={','.join(legal.get('allowed_ops') or ()) or '-'} "
+                    f"refs={ref_items or '-'} target={target_items or '-'} "
+                    f"granularity={scope_view.get('granularity') or '-'} "
+                    f"ops={','.join(legal.get('allowed_ops') or ()) or '-'} "
                     f"protected_facts={','.join(protected.get('protected_fact_ids') or ()) or '-'}"
                 )
         return "\n".join(lines)
@@ -2454,6 +2540,184 @@ def _semantic_protocol_reminder(problems) -> str:
     )
 
 
+def _diagnose_stage2_attempt(
+    data: Any,
+    *,
+    voice_route: bool,
+    prepared,
+    menu: dict,
+    novel_text: str,
+    locked: LockedStage1,
+    stage1_input: dict | None,
+    eff_budget: float | None,
+    eff_cap: float,
+    normalizations: list[dict] | None = None,
+) -> dict:
+    """Run Stage 2 bind -> merge -> compile -> admission -> capacity diagnostics.
+
+    Each layer consumes the best-effort artifact produced so far so independent
+    findings are reported together in a single Stage 2 attempt.  Fail-closed is
+    preserved: ``candidate`` is non-None only when every layer is clean.
+    """
+    all_problems: list[dict] = []
+    bind_problems: list[dict] = []
+    merge_problems: list[dict] = []
+    compile_problems: list[dict] = []
+    admission_problems: list[dict] = []
+    capacity_problems: list[dict] = []
+    capacity_diag = None
+    fill = None
+    merged = None
+    compiled = None
+    bind_clean = True
+    merge_clean = True
+    compile_clean = True
+    archive_plan = data if isinstance(data, dict) else None
+
+    if not isinstance(data, dict):
+        all_problems.append(_problem("stage2_response_not_json", "", "Stage 2 回答不是可解析的 JSON 对象"))
+        return {
+            "fill": None, "merged": None, "plan": None, "candidate": None,
+            "problems": all_problems, "bind_problems": [], "merge_problems": [],
+            "compile_problems": [], "admission_problems": [], "capacity_problems": [],
+            "capacity_diag": None, "archive_plan": None,
+        }
+
+    skip_source_beats: set[int] = set()
+    bind_hook_invalid = False
+    if voice_route:
+        bind_res = vr2.bind_diagnostics(
+            data, prepared, menu, novel_text, normalizations=normalizations,
+        )
+        bind_hook_invalid = any(
+            code == "stage2_hook_spoken_unmatched"
+            for code, _path, _reason in bind_res.get("issues") or []
+        )
+        hard = bind_res.get("hard_error")
+        if hard:
+            all_problems.append(_problem(
+                hard["code"], hard["path"], f"{hard['code']} at {hard['path']}", owner="stage1",
+            ))
+            return {
+                "fill": None, "merged": None, "plan": None, "candidate": None,
+                "problems": all_problems, "bind_problems": list(all_problems),
+                "merge_problems": [], "compile_problems": [],
+                "admission_problems": [], "capacity_problems": [],
+                "capacity_diag": None, "archive_plan": archive_plan,
+            }
+        bind_problems = list(bind_res.get("problems") or [])
+        bind_clean = not bind_problems
+        all_problems.extend(bind_problems)
+        fill = bind_res.get("fill")
+        for code, path, _reason in bind_res.get("issues") or []:
+            if code == "stage2_beat_source_invalid":
+                prefix = "shot_beats["
+                if isinstance(path, str) and path.startswith(prefix) and "]" in path:
+                    try:
+                        skip_source_beats.add(int(path[len(prefix):path.index("]")]) + 1)
+                    except ValueError:
+                        continue
+            elif code == "voice_contract_fields":
+                prefix = "stage2.shot_beats["
+                if isinstance(path, str) and path.startswith(prefix) and path.endswith("]"):
+                    try:
+                        skip_source_beats.add(int(path[len(prefix):-1]) + 1)
+                    except ValueError:
+                        continue
+    else:
+        fill = data
+
+    if not isinstance(fill, dict):
+        return {
+            "fill": fill, "merged": None, "plan": None, "candidate": None,
+            "problems": all_problems, "bind_problems": list(all_problems),
+            "merge_problems": [], "compile_problems": [],
+            "admission_problems": [], "capacity_problems": [],
+            "capacity_diag": None, "archive_plan": archive_plan,
+        }
+
+    try:
+        merged, merge_problems = _merge_stage2_collect(
+            locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
+            skip_source_beat_indices=skip_source_beats,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed diagnostic boundary
+        merged = None
+        merge_problems = [_problem("stage2_invalid", "", f"{type(exc).__name__}: {exc}")]
+    merge_clean = not merge_problems
+    all_problems.extend(merge_problems)
+    seen_keys = {
+        (p.get("code"), p.get("path"))
+        for p in all_problems if isinstance(p, dict)
+    }
+
+    if merged is not None:
+        voice_context = (
+            dict(stage1=stage1_input, stage2=data, prepared=prepared,
+                 cap=eff_cap, budget=eff_budget)
+            if voice_route else None
+        )
+        try:
+            compiled, compile_problems = _compile_locked_stage2_collect(
+                locked, merged, novel_text, budget_max=eff_budget,
+                voice_context=voice_context,
+                skip_hook_check=bool(voice_route and bind_hook_invalid),
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed diagnostic boundary
+            compiled = None
+            compile_problems = [_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}")]
+        compile_clean = not compile_problems
+        extra_compile: list[dict] = []
+        for item in compile_problems:
+            key = (item.get("code"), item.get("path")) if isinstance(item, dict) else None
+            if key is not None and key[0] == "stage2_fact_unbound" and key in seen_keys:
+                continue
+            extra_compile.append(item)
+            if key is not None:
+                seen_keys.add(key)
+        compile_problems = extra_compile
+        all_problems.extend(compile_problems)
+
+    if compiled is not None:
+        admission_problems = _v2_admission_problems(compiled, novel_text, eff_budget)
+        all_problems.extend(admission_problems)
+        if _episode_capacity_active(eff_budget)[0]:
+            try:
+                capacity_problems, capacity_diag = _episode_capacity_problems(
+                    compiled, novel_text, float(eff_budget), stage1_input,
+                    menu=menu, cap=eff_cap,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail-closed capacity diagnostic
+                capacity_problems = [_problem(
+                    "stage2_episode_capacity_overflow", "episodes",
+                    f"实际分集容量裁决无法完成：{type(exc).__name__}: {exc}"[:500],
+                )]
+                capacity_diag = None
+            all_problems.extend(capacity_problems)
+
+    if bind_clean and merge_clean and merged is not None:
+        archive_plan = compiled if (compiled is not None and compile_clean) else merged
+    else:
+        archive_plan = data
+    candidate = compiled if (compiled is not None and not all_problems) else None
+    if candidate is None and not all_problems:
+        all_problems.append(_problem("stage2_invalid", "", "Stage 2 未产生可验收计划"))
+    return {
+        "fill": fill,
+        "merged": merged,
+        "plan": compiled,
+        "candidate": candidate,
+        "problems": all_problems,
+        "bind_problems": bind_problems,
+        "merge_problems": merge_problems,
+        "compile_problems": compile_problems,
+        "admission_problems": admission_problems,
+        "capacity_problems": capacity_problems,
+        "capacity_diag": capacity_diag,
+        "archive_plan": archive_plan,
+    }
+
+
 def _run_voice_route_two_stage_plan(
     novel_text: str,
     model=None,
@@ -2522,7 +2786,8 @@ def _run_voice_route_two_stage_plan(
     protocol_reminder = ""
     protected_codes = frozenset({
         "local_revision_out_of_scope", "local_revision_fact_deleted",
-        "local_revision_protected_mutated",
+        "local_revision_protected_mutated", "local_revision_requirement_deleted",
+        "local_revision_semantic_reverify_required",
     })
 
     def _deadline_expired() -> bool:
@@ -2610,6 +2875,42 @@ def _run_voice_route_two_stage_plan(
             parts.append(f"{code}|{pvr.canonical_ref_key(problem)}")
         return ";".join(sorted(set(parts)))
 
+    def _evaluate_stage1(candidate):
+        diag = vr2.diagnose_stage1(
+            candidate, novel_text, menu, eff_cap, eff_budget,
+            known_characters=_canonical_chars or None,
+        )
+        cand_prepared = diag["prepared"]
+        problems = list(diag["problems"])
+        coverage = dict(diag["coverage"])
+        locked_cand = None
+        if cand_prepared is not None and not problems:
+            try:
+                locked_cand, lock_problems = validate_stage1_lock(
+                    cand_prepared.projected, novel_text, budget_max=eff_budget,
+                    known_characters=_canonical_chars or None, shot_cap=eff_cap,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed on validator error
+                locked_cand = None
+                lock_problems = [_problem("stage1_invalid", "", str(exc))]
+            coverage["checked_phases"] = tuple(sorted(
+                set(coverage.get("checked_phases") or ()) | {"lock"}
+            ))
+            coverage["unchecked_req_ids"] = tuple(coverage.get("unchecked_req_ids") or ())
+            if lock_problems:
+                locked_cand = None
+                problems = list(lock_problems)
+        problems = _enrich_problems(
+            problems, candidate if isinstance(candidate, dict) else None,
+            menu=menu, novel=novel_text, cap=eff_cap,
+        )
+        return cand_prepared, locked_cand, problems, coverage
+
+    def _baseline_verify():
+        if not isinstance(baseline_stage1, dict):
+            raise ValueError("baseline missing")
+        return list(_evaluate_stage1(baseline_stage1)[2])
+
     def _state_repeat(scope: str, data_obj, problems, output_text: str = ""):
         sha = pvr.baseline_sha256(data_obj) if isinstance(data_obj, dict) else ""
         sig = _problem_signature(problems)
@@ -2634,9 +2935,16 @@ def _run_voice_route_two_stage_plan(
     review_is_callable = callable(semantic_reviewer) and semantic_reviewer is not False
     llm_review_on = sem_review_on and not review_is_callable
 
+    def _semantic_reverify_available() -> bool:
+        return bool(sem_review_on and review_used < REVIEW_CALL_LIMIT)
+
     stage1_problems: list[dict] = []
     stage1_draft = None
     baseline_stage1 = None
+    stage1_initial_baseline = None
+    stage1_revision_diffs: list[dict] = []
+    baseline_problems: list[dict] = []
+    baseline_coverage: dict | None = None
     prepared = None
     locked: LockedStage1 | None = None
     locked_data: dict | None = None
@@ -2672,9 +2980,28 @@ def _run_voice_route_two_stage_plan(
             )
             local_scope = None
             local_allow_reorder = False
+            local_allowed_ops = None
+            local_target_req_ids = None
+            local_target_permissions = None
+            local_fact_permissions = None
+            local_contract_version = "v2.1"
             local_baseline_problems = pvr.blocking_problems(stage1_problems)
             if use_local:
                 local_scope = pvr.localize_baseline_scope(baseline_stage1, local_baseline_problems)
+                local_contract_version = pvr.stage1_contract_version(baseline_stage1)
+                local_allowed_ops = sorted({
+                    str(op) for p in local_baseline_problems if isinstance(p, dict)
+                    for op in (((p.get("legal_actions") or {}).get("allowed_ops")) or ())
+                })
+                local_target_req_ids = pvr.target_req_ids_for_problems(
+                    local_baseline_problems, baseline_stage1,
+                )
+                local_target_permissions = pvr.compute_target_permissions(
+                    local_baseline_problems, baseline_stage1,
+                )
+                local_fact_permissions = pvr.compute_fact_permissions(
+                    local_baseline_problems, baseline_stage1,
+                )
                 local_allow_reorder = any(
                     str(p.get("category") or "") == "order_feasibility"
                     or "event_order" in str(p.get("code") or "")
@@ -2684,8 +3011,15 @@ def _run_voice_route_two_stage_plan(
                     novel_text, baseline_stage1, stage1_problems, local_scope,
                     menu=menu, cap=eff_cap, budget=eff_budget, context=context,
                     allow_reorder=local_allow_reorder,
+                    contract_version=local_contract_version,
+                    allowed_ops=local_allowed_ops,
+                    target_req_ids=local_target_req_ids,
                 )
-                request_schema = pvr.local_patch_schema(allow_reorder=local_allow_reorder)
+                request_schema = pvr.local_patch_schema(
+                    allow_reorder=local_allow_reorder,
+                    contract_version=local_contract_version,
+                    allowed_ops=local_allowed_ops,
+                )
             else:
                 user_prompt = stage1_base + _feedback_block(
                     stage1_problems, stage1=True, draft=stage1_draft, voice_route=True,
@@ -2720,6 +3054,8 @@ def _run_voice_route_two_stage_plan(
             _archive_plan_out = _data if isinstance(_data, dict) else None
             _local_rejected = False
             _local_rejection_code = ""
+            _local_decision_attr: dict | None = None
+            _unprotectable_baseline = False
             prepared_candidate = None
             _locked_cand = None
             if _data is None:
@@ -2739,6 +3075,9 @@ def _run_voice_route_two_stage_plan(
                     )]
                 _locked_cand = None
             elif use_local:
+                local_fatal_permissions = pvr.compute_fatal_victim_permissions(
+                    local_baseline_problems, baseline_stage1, menu=menu, novel=novel_text,
+                )
                 try:
                     applied = pvr.apply_local_patch(
                         baseline_stage1, _data,
@@ -2746,45 +3085,75 @@ def _run_voice_route_two_stage_plan(
                         protected_fact_ids=local_scope["protected_fact_ids"],
                         protected_req_ids=local_scope["protected_req_ids"],
                         allow_reorder=local_allow_reorder,
+                        allowed_ops=local_allowed_ops,
+                        target_req_ids=local_target_req_ids,
+                        target_permissions=local_target_permissions,
+                        fact_permissions=local_fact_permissions,
+                        fatal_permissions=local_fatal_permissions,
+                        menu=menu,
+                        novel=novel_text,
                     )
-                    clone = applied["stage1"]
-                    clone_prepared = None
-                    clone_locked = None
-                    clone_probs: list[dict] = []
-                    try:
-                        clone_prepared = vr2.prepare(clone, novel_text, menu, eff_cap, eff_budget)
-                        clone_locked, clone_probs = validate_stage1_lock(
-                            clone_prepared.projected, novel_text,
-                            budget_max=eff_budget, known_characters=_canonical_chars or None,
-                            shot_cap=eff_cap,
+                    if (applied.get("lineage_requires_semantic_reverify")
+                            and not _semantic_reverify_available()):
+                        raise pvr.LocalRevisionError(
+                            "local_revision_semantic_reverify_required",
+                            "requirement_transitions",
+                            "义务 split/merge/replace 需要独立语义复核，当前语义复核未启用或配额已耗尽，禁止静默放行",
                         )
-                    except vr2.PickErrors as exc:
-                        clone_probs = list(exc.problems) if getattr(exc, "problems", None) else [
-                            _problem(*issue) for issue in exc.issues
-                        ]
-                    except vr2.VoiceCompileError as exc:
-                        clone_probs = [_problem(exc.code, exc.path, str(exc))]
-                    clone_probs = _enrich_problems(
-                        clone_probs, clone, menu=menu, novel=novel_text, cap=eff_cap,
-                    )
+                    clone = applied["stage1"]
+                    clone_prepared, clone_locked, clone_probs, clone_coverage = _evaluate_stage1(clone)
                     decision = pvr.adoption_decision(
                         local_baseline_problems, clone_probs,
                         protected_fact_ids=local_scope["protected_fact_ids"],
                         protected_req_ids=local_scope["protected_req_ids"],
                         affected_fact_ids=local_scope["affected_fact_ids"],
+                        baseline_coverage=baseline_coverage,
+                        baseline_verifier=_baseline_verify,
+                        baseline_stage1=baseline_stage1,
                     )
+                    if (decision.get("adopt")
+                            and applied.get("substantive_changes")
+                            and not _semantic_reverify_available()):
+                        first_ch = applied["substantive_changes"][0]
+                        ch_path = (
+                            f"fatal_victims[{first_ch['victim_name']}]"
+                            if first_ch.get("victim_name")
+                            else (
+                                f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                                if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                            )
+                        )
+                        raise pvr.LocalRevisionError(
+                            "local_revision_semantic_reverify_required",
+                            ch_path,
+                            "局部修订改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽，禁止静默放行",
+                        )
                     if decision.get("adopt"):
                         _data = clone
                         _archive_plan_out = clone
                         prepared_candidate = clone_prepared
                         _locked_cand = clone_locked
                         stage1_problems = clone_probs
+                        stage1_revision_diffs = pvr.build_revision_diff_evidence(
+                            stage1_initial_baseline or baseline_stage1, clone,
+                            menu=menu, novel=novel_text, lineage=applied.get("lineage"),
+                        )
+                        if applied.get("lineage"):
+                            res["revision"].setdefault("lineage_audit", []).append({
+                                "round": round_no,
+                                "affected_fact_ids": list(local_scope["affected_fact_ids"]),
+                                "lineage": list(applied["lineage"]),
+                                "requires_semantic_reverify": bool(applied.get("requires_semantic_reverify")),
+                            })
                         if stage1_problems:
                             baseline_stage1 = clone
+                            baseline_coverage = clone_coverage
+                            baseline_problems = list(stage1_problems)
                         if applied.get("normalizations"):
                             stage1_draft = clone
                     else:
                         _local_rejection_code = str(decision.get("code") or "local_revision_no_progress")
+                        _local_decision_attr = dict(decision.get("attribution") or {})
                         rej = _problem(
                             _local_rejection_code,
                             decision.get("path") or "patch",
@@ -2817,44 +3186,63 @@ def _run_voice_route_two_stage_plan(
                                 protected_fact_ids=local_scope["protected_fact_ids"],
                                 protected_req_ids=local_scope["protected_req_ids"],
                                 allow_reorder=local_allow_reorder,
+                                allowed_ops=local_allowed_ops,
+                                target_req_ids=local_target_req_ids,
+                                target_permissions=local_target_permissions,
+                                fact_permissions=local_fact_permissions,
+                                semantic_reverify_available=_semantic_reverify_available(),
+                                fatal_permissions=local_fatal_permissions,
+                                menu=menu,
+                                novel=novel_text,
                             )
                         except pvr.LocalRevisionError as guard_exc:
                             rejection = guard_exc
                         else:
-                            clone_prepared = None
-                            clone_locked = None
-                            clone_probs = []
-                            try:
-                                clone_prepared = vr2.prepare(_data, novel_text, menu, eff_cap, eff_budget)
-                                clone_locked, clone_probs = validate_stage1_lock(
-                                    clone_prepared.projected, novel_text,
-                                    budget_max=eff_budget, known_characters=_canonical_chars or None,
-                                    shot_cap=eff_cap,
-                                )
-                            except vr2.PickErrors as f_exc:
-                                clone_probs = list(f_exc.problems) if getattr(f_exc, "problems", None) else [
-                                    _problem(*issue) for issue in f_exc.issues
-                                ]
-                            except vr2.VoiceCompileError as f_exc:
-                                clone_probs = [_problem(f_exc.code, f_exc.path, str(f_exc))]
-                            clone_probs = _enrich_problems(
-                                clone_probs, _data, menu=menu, novel=novel_text, cap=eff_cap,
-                            )
+                            clone_prepared, clone_locked, clone_probs, clone_coverage = _evaluate_stage1(_data)
                             decision = pvr.adoption_decision(
                                 local_baseline_problems, clone_probs,
                                 protected_fact_ids=local_scope["protected_fact_ids"],
                                 protected_req_ids=local_scope["protected_req_ids"],
                                 affected_fact_ids=local_scope["affected_fact_ids"],
+                                baseline_coverage=baseline_coverage,
+                                baseline_verifier=_baseline_verify,
+                                baseline_stage1=baseline_stage1,
                             )
                             if decision.get("adopt"):
-                                rejection = None
-                                prepared_candidate = clone_prepared
-                                _locked_cand = clone_locked
-                                stage1_problems = clone_probs
-                                _archive_plan_out = _data
-                                if stage1_problems:
-                                    baseline_stage1 = _data
+                                _ans_changes = pvr.detect_substantive_carrier_changes(
+                                    baseline_stage1, _data, menu=menu, novel=novel_text,
+                                )
+                                if _ans_changes and not _semantic_reverify_available():
+                                    first_ch = _ans_changes[0]
+                                    ch_path = (
+                                        f"fatal_victims[{first_ch['victim_name']}]"
+                                        if first_ch.get("victim_name")
+                                        else (
+                                            f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                                            if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                                        )
+                                    )
+                                    rejection = pvr.LocalRevisionError(
+                                        "local_revision_semantic_reverify_required",
+                                        ch_path,
+                                        "完整稿改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
+                                    )
+                                else:
+                                    rejection = None
+                                    prepared_candidate = clone_prepared
+                                    _locked_cand = clone_locked
+                                    stage1_problems = clone_probs
+                                    _archive_plan_out = _data
+                                    stage1_revision_diffs = pvr.build_revision_diff_evidence(
+                                        stage1_initial_baseline or baseline_stage1, _data,
+                                        menu=menu, novel=novel_text,
+                                    )
+                                    if stage1_problems:
+                                        baseline_stage1 = _data
+                                        baseline_coverage = clone_coverage
+                                        baseline_problems = list(stage1_problems)
                             else:
+                                _local_decision_attr = dict(decision.get("attribution") or {})
                                 rejection = pvr.LocalRevisionError(
                                     str(decision.get("code") or "local_revision_no_progress"),
                                     str(decision.get("path") or "patch"),
@@ -2883,28 +3271,141 @@ def _run_voice_route_two_stage_plan(
                 if _locked_cand is not None:
                     prepared = prepared_candidate
             else:
-                try:
-                    prepared_candidate = vr2.prepare(_data, novel_text, menu, eff_cap, eff_budget)
-                    _locked_cand, stage1_problems = validate_stage1_lock(
-                        prepared_candidate.projected, novel_text, budget_max=eff_budget,
-                        known_characters=_canonical_chars or None, shot_cap=eff_cap,
-                    )
-                except vr2.PickErrors as exc:
-                    _locked_cand = None
-                    stage1_problems = list(exc.problems) if getattr(exc, "problems", None) else [
-                        _problem(*issue) for issue in exc.issues
-                    ]
-                except vr2.VoiceCompileError as exc:
-                    _locked_cand = None
-                    stage1_problems = [_problem(exc.code, exc.path, str(exc))]
-                stage1_problems = _enrich_problems(
-                    stage1_problems, _data, menu=menu, novel=novel_text, cap=eff_cap,
+                retry_blocking = pvr.blocking_problems(baseline_problems)
+                _guarded_retry = bool(
+                    isinstance(baseline_stage1, dict)
+                    and pvr.is_protectable_stage1_baseline(baseline_stage1, menu=menu)
+                    and retry_blocking
                 )
-                if (stage1_problems and isinstance(_data, dict)
-                        and pvr.is_valid_stage1_structure(_data)):
-                    baseline_stage1 = _data
-                if _locked_cand is not None:
-                    prepared = prepared_candidate
+                if _guarded_retry:
+                    retry_scope = pvr.localize_baseline_scope(baseline_stage1, retry_blocking)
+                    local_scope = retry_scope
+                    try:
+                        pvr.guard_full_stage1_retry(
+                            baseline_stage1, _data, problems=retry_blocking,
+                            semantic_reverify_available=_semantic_reverify_available(),
+                            menu=menu,
+                            novel=novel_text,
+                        )
+                    except pvr.LocalRevisionError as exc:
+                        _local_rejected = True
+                        _local_rejection_code = exc.code
+                        rej = _problem(
+                            exc.code, exc.path, exc.reason, owner="stage1",
+                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                            protected_deps={
+                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                            },
+                        )
+                        stage1_problems = _enrich_problems(
+                            retry_blocking + [rej], baseline_stage1,
+                            menu=menu, novel=novel_text, cap=eff_cap,
+                        )
+                        _locked_cand = None
+                        prepared_candidate = None
+                        _data = None
+                        stage1_draft = baseline_stage1
+                    else:
+                        prepared_candidate, _locked_cand, _cand_pros, _cand_cov = _evaluate_stage1(_data)
+                        decision = pvr.adoption_decision(
+                            retry_blocking, _cand_pros,
+                            protected_fact_ids=retry_scope["protected_fact_ids"],
+                            protected_req_ids=retry_scope["protected_req_ids"],
+                            affected_fact_ids=retry_scope["affected_fact_ids"],
+                            baseline_coverage=baseline_coverage,
+                            baseline_verifier=_baseline_verify,
+                            baseline_stage1=baseline_stage1,
+                        )
+                        _retry_substantive = (
+                            pvr.detect_substantive_carrier_changes(
+                                baseline_stage1, _data, menu=menu, novel=novel_text,
+                            ) if decision.get("adopt") else []
+                        )
+                        if decision.get("adopt") and _retry_substantive and not _semantic_reverify_available():
+                            first_ch = _retry_substantive[0]
+                            ch_path = (
+                                f"fatal_victims[{first_ch['victim_name']}]"
+                                if first_ch.get("victim_name")
+                                else (
+                                    f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                                    if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                                )
+                            )
+                            _local_rejected = True
+                            _local_rejection_code = "local_revision_semantic_reverify_required"
+                            rej = _problem(
+                                _local_rejection_code, ch_path,
+                                "整稿重试改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
+                                owner="stage1",
+                                stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                                protected_deps={
+                                    "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                                    "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                                    "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                                },
+                            )
+                            stage1_problems = _enrich_problems(
+                                retry_blocking + [rej], baseline_stage1,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            )
+                            _locked_cand = None
+                            prepared_candidate = None
+                            _data = None
+                            stage1_draft = baseline_stage1
+                        elif decision.get("adopt"):
+                            stage1_problems = _cand_pros
+                            stage1_revision_diffs = pvr.build_revision_diff_evidence(
+                                stage1_initial_baseline or baseline_stage1, _data,
+                                menu=menu, novel=novel_text,
+                            )
+                            if _cand_pros:
+                                baseline_stage1 = _data
+                                baseline_problems = list(_cand_pros)
+                                baseline_coverage = _cand_cov
+                            if _locked_cand is not None:
+                                prepared = prepared_candidate
+                        else:
+                            _local_rejected = True
+                            _local_rejection_code = str(
+                                decision.get("code") or "local_revision_no_progress"
+                            )
+                            _local_decision_attr = dict(decision.get("attribution") or {})
+                            rej = _problem(
+                                _local_rejection_code,
+                                decision.get("path") or "patch",
+                                decision.get("reason") or "整稿重试未通过内容保护采纳裁决",
+                                owner="stage1",
+                                stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                                protected_deps={
+                                    "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                                    "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                                    "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                                },
+                            )
+                            stage1_problems = _enrich_problems(
+                                retry_blocking + [rej], baseline_stage1,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            )
+                            _locked_cand = None
+                            prepared_candidate = None
+                            _data = None
+                            stage1_draft = baseline_stage1
+                else:
+                    prepared_candidate, _locked_cand, stage1_problems, _stage1_coverage = _evaluate_stage1(_data)
+                    if stage1_problems and isinstance(_data, dict):
+                        baseline_cls = pvr.classify_stage1_baseline(_data, menu=menu)
+                        if baseline_cls == pvr.BASELINE_PROTECTABLE:
+                            baseline_stage1 = pvr.canonicalize_stage1_baseline(_data)
+                            if stage1_initial_baseline is None:
+                                stage1_initial_baseline = copy.deepcopy(baseline_stage1)
+                            baseline_coverage = _stage1_coverage
+                            baseline_problems = list(stage1_problems)
+                        elif baseline_cls == pvr.BASELINE_CORRUPT_IDENTITIES:
+                            _unprotectable_baseline = True
+                    if _locked_cand is not None:
+                        prepared = prepared_candidate
 
             # ---------------- Stage 1 evaluate ----------------
             stage1_passed = _locked_cand is not None and not stage1_problems
@@ -2922,6 +3423,13 @@ def _run_voice_route_two_stage_plan(
                         "problem_signature": _problem_signature(stage1_problems),
                     }
                     detail_extra = "；确定性诊断确认无可行解"
+                elif _unprotectable_baseline:
+                    stop_reason = "baseline_unprotectable"
+                    stop_evidence = {
+                        "reason": "Stage 1 首稿无法可靠建立事件/事实/义务身份，拒绝退化为无保护整稿重写",
+                        "problem_signature": _problem_signature(stage1_problems),
+                    }
+                    detail_extra = "；首稿身份不可建立，已显式拒收"
                 elif _local_rejected and _local_rejection_code in protected_codes:
                     stop_reason = "protected_scope_violation"
                     stop_evidence = {
@@ -2929,18 +3437,42 @@ def _run_voice_route_two_stage_plan(
                         "protected_fact_ids": list((local_scope or {}).get("protected_fact_ids") or ()),
                         "rolled_back_to_baseline": True,
                     }
+                    if _local_decision_attr is not None:
+                        stop_evidence["attribution"] = _local_decision_attr
+                    if local_scope is not None:
+                        stop_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
+                        stop_evidence["target_req_ids"] = list(local_scope.get("target_req_ids") or ())
                     detail_extra = "；受保护范围被越界改动，已回滚保留干净基线"
                 elif _local_rejected and _local_rejection_code == "local_revision_no_progress":
-                    stop_reason = "stagnation_identical_outcome"
                     state_basis = baseline_stage1 if isinstance(baseline_stage1, dict) else {}
-                    _repeat, stop_evidence = _state_repeat(
+                    repeated, state_evidence = _state_repeat(
                         "stage1", state_basis, pvr.blocking_problems(stage1_problems),
                         _raw_output,
                     )
-                    stop_evidence["rejection_code"] = _local_rejection_code
-                    detail_extra = "；局部修订未产生进展且无合法收敛"
+                    state_evidence["rejection_code"] = _local_rejection_code
+                    if _local_decision_attr is not None:
+                        state_evidence["attribution"] = _local_decision_attr
+                    if local_scope is not None:
+                        state_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
+                    if repeated:
+                        stop_reason = "stagnation_identical_outcome"
+                        stop_evidence = state_evidence
+                        detail_extra = "；局部修订未产生进展且同基线同问题同结果重复出现，立即停机"
+                    elif stage1_used >= STAGE1_CALL_LIMIT:
+                        stop_reason = "planning_budget_insufficient"
+                        stop_evidence = {
+                            **state_evidence,
+                            "stage_calls": _stage_calls(), "limit": STAGE1_CALL_LIMIT,
+                        }
+                        detail_extra = "；局部修订未产生进展且 Stage 1 调用包络耗尽"
+                    else:
+                        stop_evidence = state_evidence
+                        detail_extra = "；局部修订未产生进展，带拒绝反馈继续下一轮"
                 else:
-                    state_basis = _data if isinstance(_data, dict) else (baseline_stage1 or {})
+                    state_basis = (
+                        baseline_stage1 if isinstance(baseline_stage1, dict)
+                        else (_data if isinstance(_data, dict) else {})
+                    )
                     repeated, state_evidence = _state_repeat(
                         "stage1", state_basis, pvr.blocking_problems(stage1_problems),
                         _raw_output,
@@ -2948,12 +3480,20 @@ def _run_voice_route_two_stage_plan(
                     if repeated:
                         stop_reason = "stagnation_identical_outcome"
                         stop_evidence = state_evidence
+                        if _local_decision_attr is not None:
+                            stop_evidence["attribution"] = _local_decision_attr
+                        if local_scope is not None:
+                            stop_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
                         detail_extra = "；同基线同问题同结果重复出现，立即停机"
                     elif stage1_used >= STAGE1_CALL_LIMIT:
                         stop_reason = "planning_budget_insufficient"
                         stop_evidence = {
                             "stage_calls": _stage_calls(), "limit": STAGE1_CALL_LIMIT,
                         }
+                        if _local_decision_attr is not None:
+                            stop_evidence["attribution"] = _local_decision_attr
+                        if local_scope is not None:
+                            stop_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
                         detail_extra = "；Stage 1 调用包络耗尽"
                 next_action = "stop" if stop_reason else "retry_stage1"
                 attempt_row = {
@@ -3005,7 +3545,9 @@ def _run_voice_route_two_stage_plan(
                 break
 
             if review_is_callable:
-                packet = vr2.semantic_review_packet(prepared, novel_text)
+                packet = vr2.semantic_review_packet(
+                    prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
+                )
                 review_round = round_no
                 while True:
                     if review_used >= REVIEW_CALL_LIMIT:
@@ -3071,8 +3613,12 @@ def _run_voice_route_two_stage_plan(
                         )
                         stage1_problems = rev_probs
                         stage1_draft = _data if isinstance(_data, dict) else None
-                        if isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data):
+                        if isinstance(_data, dict) and pvr.is_protectable_stage1_baseline(_data, menu=menu):
                             baseline_stage1 = _data
+                            if stage1_initial_baseline is None:
+                                stage1_initial_baseline = copy.deepcopy(_data)
+                            baseline_problems = list(rev_probs)
+                            baseline_coverage = _evaluate_stage1(_data)[3]
                         stage1_limit_reached = stage1_used >= STAGE1_CALL_LIMIT
                         review_limit_reached = review_used >= REVIEW_CALL_LIMIT
                         can_continue = not stage1_limit_reached and not review_limit_reached
@@ -3143,7 +3689,9 @@ def _run_voice_route_two_stage_plan(
             _record_archive(stage_action, "ok", cid, [], _data,
                             attempt_no=stage1_try, next_action="stage1_semantic_review",
                             plan_in=stage1_draft, record_round=review_round)
-            packet = vr2.semantic_review_packet(prepared, novel_text)
+            packet = vr2.semantic_review_packet(
+                prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
+            )
             while True:
                 if _deadline_expired():
                     return _finish_fail(
@@ -3279,8 +3827,12 @@ def _run_voice_route_two_stage_plan(
                     break
                 stage1_problems = _rev_probs
                 stage1_draft = _data if isinstance(_data, dict) else None
-                if isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data):
+                if isinstance(_data, dict) and pvr.is_protectable_stage1_baseline(_data, menu=menu):
                     baseline_stage1 = _data
+                    if stage1_initial_baseline is None:
+                        stage1_initial_baseline = copy.deepcopy(_data)
+                    baseline_problems = list(_rev_probs)
+                    baseline_coverage = _evaluate_stage1(_data)[3]
                 if not can_retry_sem:
                     detail = "Stage 1 事实锁定未通过（%d 次尝试）：%s" % (
                         len([a for a in attempts if a.get("stage") == "stage1_lock"]),
@@ -3390,45 +3942,20 @@ def _run_voice_route_two_stage_plan(
                     "stage2_response_not_json", "", "Stage 2 回答不是可解析的 JSON 对象",
                 )]
             else:
-                try:
-                    fill = vr2.bind(_data, prepared, menu, novel_text, normalizations=attempt_norms)
-                    _merged, _probs = merge_and_validate_stage2(
-                        locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
-                    )
-                except vr2.PickErrors as exc:
-                    _merged = None
-                    _probs = list(exc.problems) if getattr(exc, "problems", None) else [
-                        _problem(*issue, owner="stage2") for issue in exc.issues
-                    ]
-                except vr2.VoiceCompileError as exc:
-                    _merged = None
-                    _owner = "stage1" if exc.code == "voice_contract_unsupported" else "stage2"
-                    _probs = [_problem(exc.code, exc.path, str(exc), owner=_owner)]
-                if _merged is not None and not _probs:
-                    _archive_plan = _merged
-                    _candidate, _probs = compile_locked_stage2_plan(
-                        locked, _merged, novel_text, budget_max=eff_budget,
-                        voice_context=dict(stage1=stage1_input, stage2=_data, prepared=prepared,
-                                           cap=eff_cap, budget=eff_budget),
-                    )
+                _diag = _diagnose_stage2_attempt(
+                    _data, voice_route=True, prepared=prepared, menu=menu,
+                    novel_text=novel_text, locked=locked, stage1_input=stage1_input,
+                    eff_budget=eff_budget, eff_cap=eff_cap, normalizations=attempt_norms,
+                )
+                _candidate = _diag["candidate"]
+                _probs = list(_diag["problems"])
+                _archive_plan = _diag["archive_plan"]
+                if _diag["capacity_diag"] is not None:
+                    res["revision"]["episode_capacity"] = _diag["capacity_diag"]
                 if _candidate is not None and not _probs:
                     if attempt_norms and isinstance(_candidate.get("lightweight_plan"), dict):
                         _candidate["lightweight_plan"]["normalizations"] = list(attempt_norms)
                     _archive_plan = _candidate
-                    _probs = _v2_admission_problems(_candidate, novel_text, budget_max)
-                    if not _probs and _episode_capacity_active(budget_max)[0]:
-                        _ep_probs, _ep_diag = _episode_capacity_problems(
-                            _candidate, novel_text, float(budget_max),
-                            stage1_input, menu=menu, cap=eff_cap,
-                        )
-                        res["revision"]["episode_capacity"] = _ep_diag
-                        if _ep_probs:
-                            _probs = _ep_probs
-                            _candidate = None
-                    if _probs:
-                        _candidate = None
-                elif _probs:
-                    _candidate = None
             _probs = _tag_problem_owners(_probs, stage1=False)
             if _probs:
                 _probs = _enrich_problems(
@@ -3525,6 +4052,9 @@ def _run_voice_route_two_stage_plan(
             stage2_normalizations = list(attempt_norms)
             if can_return_stage1:
                 baseline_stage1 = stage1_input if isinstance(stage1_input, dict) else baseline_stage1
+                baseline_problems = list(_probs)
+                if isinstance(stage1_input, dict):
+                    baseline_coverage = _evaluate_stage1(stage1_input)[3]
                 stage1_problems = list(_probs)
                 stage1_draft = stage1_input if isinstance(stage1_input, dict) else None
                 locked = None
@@ -3715,18 +4245,23 @@ def _run_two_stage_legacy_plan(
         except Exception as exc:  # noqa: BLE001
             print("[WARN] 两阶段规划留档失败（证据缺失，裁决不受影响）：%s" % exc)
 
-    def _finish_fail(code: str, detail: str, problems: list[dict] | None = None) -> dict:
+    def _finish_fail(code: str, detail: str, problems: list[dict] | None = None,
+                     *, stop_reason: str | None = None,
+                     stop_evidence: dict | None = None) -> dict:
         _set_acceptance(list(problems or []))
         res["revision"]["calls"] = calls
         res["revision"]["rounds"] = round_no
         res["revision"]["actions"] = actions
         res["revision"]["convergence"] = convergence
-        res["revision"]["stop_reason"] = code
-        return _fail(
+        result = _fail(
             res, code, detail,
             problems=list(problems or []),
             attempts=attempts,
         )
+        result["revision"]["stop_reason"] = stop_reason or code
+        if stop_evidence:
+            result["revision"]["stop_evidence"] = dict(stop_evidence)
+        return result
 
     voice_route = os.getenv(vr2.ENV, "").strip() == "1"
     prepared = None
@@ -3747,10 +4282,89 @@ def _run_two_stage_legacy_plan(
     stage1_problems: list[dict] = []
     stage1_draft = None
     baseline_stage1 = None
+    baseline_problems: list[dict] = []
+    baseline_coverage: dict | None = None
+    legacy_initial_baseline = None
+    legacy_revision_diffs: list[dict] = []
     locked: LockedStage1 | None = None
     attempt_no = 0
-    stage1_limit = 2
-    sem_retries = 0
+    stage1_limit = STAGE1_CALL_LIMIT if voice_route else 2
+    review_used = 0
+    legacy_failure_states: dict[str, set] = {"stage1": set()}
+
+    def _legacy_problem_signature(problems) -> str:
+        parts = []
+        for problem in problems or ():
+            if not isinstance(problem, dict):
+                continue
+            code = str(problem.get("code") or "")
+            parts.append(f"{code}|{pvr.canonical_ref_key(problem)}")
+        return ";".join(sorted(set(parts)))
+
+    def _legacy_state_repeat(scope: str, data_obj, problems, output_text: str = ""):
+        sha = pvr.baseline_sha256(data_obj) if isinstance(data_obj, dict) else ""
+        sig = _legacy_problem_signature(problems)
+        output_sha = hashlib.sha256(str(output_text or "").encode("utf-8")).hexdigest()
+        key = (sha, sig, output_sha)
+        bucket = legacy_failure_states.setdefault(scope, set())
+        evidence = {
+            "baseline_sha256": sha, "problem_signature": sig,
+            "output_sha256": output_sha, "scope": scope,
+        }
+        if key in bucket:
+            return True, evidence
+        bucket.add(key)
+        return False, evidence
+
+    def _legacy_evaluate(candidate):
+        diag = vr2.diagnose_stage1(
+            candidate, novel_text, menu, eff_cap, eff_budget,
+            known_characters=_canonical_chars or None,
+        )
+        cand_prepared = diag["prepared"]
+        problems = list(diag["problems"])
+        coverage = dict(diag["coverage"])
+        locked_cand = None
+        if cand_prepared is not None and not problems:
+            try:
+                locked_cand, lock_problems = validate_stage1_lock(
+                    cand_prepared.projected, novel_text, budget_max=eff_budget,
+                    known_characters=_canonical_chars or None, shot_cap=eff_cap,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed on validator error
+                locked_cand = None
+                lock_problems = [_problem("stage1_invalid", "", str(exc))]
+            coverage["checked_phases"] = tuple(sorted(
+                set(coverage.get("checked_phases") or ()) | {"lock"}
+            ))
+            coverage["unchecked_req_ids"] = tuple(coverage.get("unchecked_req_ids") or ())
+            if lock_problems:
+                locked_cand = None
+                problems = list(lock_problems)
+        problems = _enrich_problems(
+            problems, candidate if isinstance(candidate, dict) else None,
+            menu=menu, novel=novel_text, cap=eff_cap,
+        )
+        return cand_prepared, locked_cand, problems, coverage
+
+    def _legacy_baseline_verify():
+        if not isinstance(baseline_stage1, dict):
+            raise ValueError("baseline missing")
+        return list(_legacy_evaluate(baseline_stage1)[2])
+
+    legacy_protected_codes = frozenset({
+        "local_revision_out_of_scope", "local_revision_fact_deleted",
+        "local_revision_protected_mutated", "local_revision_requirement_deleted",
+        "local_revision_semantic_reverify_required",
+    })
+
+    def _legacy_semantic_reverify_available() -> bool:
+        return bool(
+            voice_route
+            and vr2.semantic_review_enabled(semantic_reviewer)
+            and review_used < REVIEW_CALL_LIMIT
+        )
+
     while attempt_no < stage1_limit:
         attempt_no += 1
         if _deadline_expired():
@@ -3765,9 +4379,28 @@ def _run_two_stage_legacy_plan(
         )
         local_scope = None
         local_allow_reorder = False
+        local_allowed_ops = None
+        local_target_req_ids = None
+        local_target_permissions = None
+        local_fact_permissions = None
+        local_contract_version = "v2.1"
         local_baseline_problems = pvr.blocking_problems(stage1_problems)
         if use_local:
             local_scope = pvr.localize_baseline_scope(baseline_stage1, local_baseline_problems)
+            local_contract_version = pvr.stage1_contract_version(baseline_stage1)
+            local_allowed_ops = sorted({
+                str(op) for p in local_baseline_problems if isinstance(p, dict)
+                for op in (((p.get("legal_actions") or {}).get("allowed_ops")) or ())
+            })
+            local_target_req_ids = pvr.target_req_ids_for_problems(
+                local_baseline_problems, baseline_stage1,
+            )
+            local_target_permissions = pvr.compute_target_permissions(
+                local_baseline_problems, baseline_stage1,
+            )
+            local_fact_permissions = pvr.compute_fact_permissions(
+                local_baseline_problems, baseline_stage1,
+            )
             local_allow_reorder = any(
                 str(p.get("category") or "") == "order_feasibility"
                 or "event_order" in str(p.get("code") or "")
@@ -3777,8 +4410,15 @@ def _run_two_stage_legacy_plan(
                 novel_text, baseline_stage1, stage1_problems, local_scope,
                 menu=menu, cap=eff_cap, budget=eff_budget, context=context,
                 allow_reorder=local_allow_reorder,
+                contract_version=local_contract_version,
+                allowed_ops=local_allowed_ops,
+                target_req_ids=local_target_req_ids,
             )
-            request_schema = pvr.local_patch_schema(allow_reorder=local_allow_reorder)
+            request_schema = pvr.local_patch_schema(
+                allow_reorder=local_allow_reorder,
+                contract_version=local_contract_version,
+                allowed_ops=local_allowed_ops,
+            )
         else:
             user_prompt = stage1_base + _feedback_block(
                 stage1_problems, stage1=True, draft=stage1_draft, voice_route=voice_route,
@@ -3808,9 +4448,13 @@ def _run_two_stage_legacy_plan(
             _record_archive(stage_action, "call_failed", cid, [], None,
                             attempt_no=attempt_no, next_action="stop", plan_in=stage1_draft)
             return _finish_fail("call_failed", str(getattr(_r, "error", "")), [])
+        _raw_output = str(getattr(_r, "text", "") or "")
         _data = _parse_outline_json(getattr(_r, "text", ""))
         _archive_plan_out = _data if isinstance(_data, dict) else None
         _local_rejected = False
+        _local_rejection_code = ""
+        _local_decision_attr = None
+        _legacy_unprotectable_baseline = False
         if _data is None:
             if use_local:
                 notice = _problem(
@@ -3828,6 +4472,9 @@ def _run_two_stage_legacy_plan(
                 )]
             _locked_cand = None
         elif use_local:
+            local_fatal_permissions = pvr.compute_fatal_victim_permissions(
+                local_baseline_problems, baseline_stage1, menu=menu, novel=novel_text,
+            )
             try:
                 applied = pvr.apply_local_patch(
                     baseline_stage1, _data,
@@ -3835,47 +4482,79 @@ def _run_two_stage_legacy_plan(
                     protected_fact_ids=local_scope["protected_fact_ids"],
                     protected_req_ids=local_scope["protected_req_ids"],
                     allow_reorder=local_allow_reorder,
+                    allowed_ops=local_allowed_ops,
+                    target_req_ids=local_target_req_ids,
+                    target_permissions=local_target_permissions,
+                    fact_permissions=local_fact_permissions,
+                    fatal_permissions=local_fatal_permissions,
+                    menu=menu,
+                    novel=novel_text,
                 )
-                clone = applied["stage1"]
-                clone_prepared = None
-                clone_locked = None
-                clone_probs: list[dict] = []
-                try:
-                    if voice_route:
-                        clone_prepared = vr2.prepare(clone, novel_text, menu, eff_cap, eff_budget)
-                    clone_locked, clone_probs = validate_stage1_lock(
-                        clone_prepared.projected if voice_route else clone, novel_text,
-                        budget_max=eff_budget, known_characters=_canonical_chars or None,
-                        shot_cap=eff_cap,
+                if (applied.get("lineage_requires_semantic_reverify")
+                        and not _legacy_semantic_reverify_available()):
+                    raise pvr.LocalRevisionError(
+                        "local_revision_semantic_reverify_required",
+                        "requirement_transitions",
+                        "义务 split/merge/replace 需要独立语义复核，当前语义复核未启用或配额已耗尽，禁止静默放行",
                     )
-                except vr2.PickErrors as exc:
-                    clone_probs = list(exc.problems) if getattr(exc, "problems", None) else [
-                        _problem(*issue) for issue in exc.issues
-                    ]
-                except vr2.VoiceCompileError as exc:
-                    clone_probs = [_problem(exc.code, exc.path, str(exc))]
-                clone_probs = _enrich_problems(
-                    clone_probs, clone, menu=menu, novel=novel_text, cap=eff_cap,
-                )
+                clone = applied["stage1"]
+                clone_prepared, clone_locked, clone_probs, clone_coverage = _legacy_evaluate(clone)
                 decision = pvr.adoption_decision(
                     local_baseline_problems, clone_probs,
                     protected_fact_ids=local_scope["protected_fact_ids"],
                     protected_req_ids=local_scope["protected_req_ids"],
                     affected_fact_ids=local_scope["affected_fact_ids"],
+                    baseline_coverage=baseline_coverage,
+                    baseline_verifier=_legacy_baseline_verify,
+                    baseline_stage1=baseline_stage1,
                 )
+                if (decision.get("adopt")
+                        and applied.get("substantive_changes")
+                        and not _legacy_semantic_reverify_available()):
+                    first_ch = applied["substantive_changes"][0]
+                    ch_path = (
+                        f"fatal_victims[{first_ch['victim_name']}]"
+                        if first_ch.get("victim_name")
+                        else (
+                            f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                            if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                        )
+                    )
+                    raise pvr.LocalRevisionError(
+                        "local_revision_semantic_reverify_required",
+                        ch_path,
+                        "局部修订改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽，禁止静默放行",
+                    )
                 if decision.get("adopt"):
                     _data = clone
                     _archive_plan_out = clone
                     prepared = clone_prepared
                     _locked_cand = clone_locked
                     stage1_problems = clone_probs
+                    legacy_revision_diffs = pvr.build_revision_diff_evidence(
+                        legacy_initial_baseline or baseline_stage1, clone,
+                        menu=menu, novel=novel_text, lineage=applied.get("lineage"),
+                    )
+                    if applied.get("lineage"):
+                        res["revision"].setdefault("lineage_audit", []).append({
+                            "round": round_no,
+                            "affected_fact_ids": list(local_scope["affected_fact_ids"]),
+                            "lineage": list(applied["lineage"]),
+                            "requires_semantic_reverify": bool(applied.get("requires_semantic_reverify")),
+                        })
                     if stage1_problems:
                         baseline_stage1 = clone
+                        baseline_problems = list(stage1_problems)
+                        baseline_coverage = clone_coverage
                     if applied.get("normalizations"):
                         stage1_draft = clone
                 else:
+                    _local_rejection_code = str(
+                        decision.get("code") or "local_revision_no_progress"
+                    )
+                    _local_decision_attr = dict(decision.get("attribution") or {})
                     rej = _problem(
-                        decision.get("code") or "local_revision_no_progress",
+                        _local_rejection_code,
                         decision.get("path") or "patch",
                         decision.get("reason") or "局部修订未通过采纳裁决",
                         owner="stage1",
@@ -3906,51 +4585,70 @@ def _run_two_stage_legacy_plan(
                             protected_fact_ids=local_scope["protected_fact_ids"],
                             protected_req_ids=local_scope["protected_req_ids"],
                             allow_reorder=local_allow_reorder,
+                            allowed_ops=local_allowed_ops,
+                            target_req_ids=local_target_req_ids,
+                            target_permissions=local_target_permissions,
+                            fact_permissions=local_fact_permissions,
+                            semantic_reverify_available=_legacy_semantic_reverify_available(),
+                            fatal_permissions=local_fatal_permissions,
+                            menu=menu,
+                            novel=novel_text,
                         )
                     except pvr.LocalRevisionError as guard_exc:
                         rejection = guard_exc
                     else:
-                        clone_prepared = None
-                        clone_locked = None
-                        clone_probs: list[dict] = []
-                        try:
-                            if voice_route:
-                                clone_prepared = vr2.prepare(_data, novel_text, menu, eff_cap, eff_budget)
-                            clone_locked, clone_probs = validate_stage1_lock(
-                                clone_prepared.projected if voice_route else _data, novel_text,
-                                budget_max=eff_budget, known_characters=_canonical_chars or None,
-                                shot_cap=eff_cap,
-                            )
-                        except vr2.PickErrors as f_exc:
-                            clone_probs = list(f_exc.problems) if getattr(f_exc, "problems", None) else [
-                                _problem(*issue) for issue in f_exc.issues
-                            ]
-                        except vr2.VoiceCompileError as f_exc:
-                            clone_probs = [_problem(f_exc.code, f_exc.path, str(f_exc))]
-                        clone_probs = _enrich_problems(
-                            clone_probs, _data, menu=menu, novel=novel_text, cap=eff_cap,
-                        )
+                        clone_prepared, clone_locked, clone_probs, clone_coverage = _legacy_evaluate(_data)
                         decision = pvr.adoption_decision(
                             local_baseline_problems, clone_probs,
                             protected_fact_ids=local_scope["protected_fact_ids"],
                             protected_req_ids=local_scope["protected_req_ids"],
                             affected_fact_ids=local_scope["affected_fact_ids"],
+                            baseline_coverage=baseline_coverage,
+                            baseline_verifier=_legacy_baseline_verify,
+                            baseline_stage1=baseline_stage1,
                         )
                         if decision.get("adopt"):
-                            rejection = None
-                            prepared = clone_prepared
-                            _locked_cand = clone_locked
-                            stage1_problems = clone_probs
-                            _archive_plan_out = _data
-                            if stage1_problems:
-                                baseline_stage1 = _data
+                            _ans_changes = pvr.detect_substantive_carrier_changes(
+                                baseline_stage1, _data, menu=menu, novel=novel_text,
+                            )
+                            if _ans_changes and not _legacy_semantic_reverify_available():
+                                first_ch = _ans_changes[0]
+                                ch_path = (
+                                    f"fatal_victims[{first_ch['victim_name']}]"
+                                    if first_ch.get("victim_name")
+                                    else (
+                                        f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                                        if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                                    )
+                                )
+                                rejection = pvr.LocalRevisionError(
+                                    "local_revision_semantic_reverify_required",
+                                    ch_path,
+                                    "完整稿改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
+                                )
+                            else:
+                                rejection = None
+                                prepared = clone_prepared
+                                _locked_cand = clone_locked
+                                stage1_problems = clone_probs
+                                _archive_plan_out = _data
+                                legacy_revision_diffs = pvr.build_revision_diff_evidence(
+                                    legacy_initial_baseline or baseline_stage1, _data,
+                                    menu=menu, novel=novel_text,
+                                )
+                                if stage1_problems:
+                                    baseline_stage1 = _data
+                                    baseline_problems = list(stage1_problems)
+                                    baseline_coverage = clone_coverage
                         else:
+                            _local_decision_attr = dict(decision.get("attribution") or {})
                             rejection = pvr.LocalRevisionError(
                                 decision.get("code") or "local_revision_no_progress",
                                 decision.get("path") or "patch",
                                 decision.get("reason") or "局部修订未通过采纳裁决",
                             )
                 if rejection is not None:
+                    _local_rejection_code = rejection.code
                     rej = _problem(
                         rejection.code, rejection.path, rejection.reason, owner="stage1",
                         stable_refs={"fact_ids": list(local_scope["affected_fact_ids"])},
@@ -3970,47 +4668,364 @@ def _run_two_stage_legacy_plan(
                     stage1_draft = baseline_stage1
                     _local_rejected = True
         else:
-            try:
-                if voice_route:
-                    prepared = vr2.prepare(_data, novel_text, menu, eff_cap, eff_budget)
-                _locked_cand, stage1_problems = validate_stage1_lock(
-                    prepared.projected if voice_route else _data, novel_text, budget_max=eff_budget,
-                    known_characters=_canonical_chars or None, shot_cap=eff_cap,
-                )
-            except vr2.PickErrors as exc:
-                _locked_cand = None
-                stage1_problems = list(exc.problems) if getattr(exc, "problems", None) else [
-                    _problem(*issue) for issue in exc.issues
-                ]
-            except vr2.VoiceCompileError as exc:
-                _locked_cand = None
-                stage1_problems = [_problem(exc.code, exc.path, str(exc))]
-            stage1_problems = _enrich_problems(
-                stage1_problems, _data, menu=menu, novel=novel_text, cap=eff_cap,
+            retry_blocking = pvr.blocking_problems(baseline_problems)
+            _guarded_retry = bool(
+                voice_route
+                and isinstance(baseline_stage1, dict)
+                and pvr.is_protectable_stage1_baseline(baseline_stage1, menu=menu)
+                and retry_blocking
             )
-            if (stage1_problems and isinstance(_data, dict)
-                    and pvr.is_valid_stage1_structure(_data)):
-                baseline_stage1 = _data
-        stage1_round = round_no
-        _run_sem_review = voice_route and vr2.semantic_review_enabled(semantic_reviewer)
-        if _locked_cand is not None and not stage1_problems and _run_sem_review:
-            review_packet = vr2.semantic_review_packet(prepared, novel_text)
-            if callable(semantic_reviewer):
-                raw_findings = semantic_reviewer(review_packet)
-                sem_issues = vr2.validate_semantic_findings(raw_findings, prepared)
-                if sem_issues:
-                    _locked_cand = None
+            if _guarded_retry:
+                retry_scope = pvr.localize_baseline_scope(baseline_stage1, retry_blocking)
+                local_scope = retry_scope
+                try:
+                    pvr.guard_full_stage1_retry(
+                        baseline_stage1, _data, problems=retry_blocking,
+                        semantic_reverify_available=_legacy_semantic_reverify_available(),
+                        menu=menu,
+                        novel=novel_text,
+                    )
+                except pvr.LocalRevisionError as exc:
+                    _local_rejected = True
+                    _local_rejection_code = exc.code
+                    rej = _problem(
+                        exc.code, exc.path, exc.reason, owner="stage1",
+                        stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                        protected_deps={
+                            "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                            "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                            "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                        },
+                    )
                     stage1_problems = _enrich_problems(
-                        [_problem(*issue) for issue in sem_issues], _data,
+                        retry_blocking + [rej], baseline_stage1,
                         menu=menu, novel=novel_text, cap=eff_cap,
                     )
-                    if isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data):
-                        baseline_stage1 = _data
-                    if sem_retries < 1:
-                        sem_retries += 1
-                        stage1_limit = max(stage1_limit, attempt_no + 1)
+                    _locked_cand = None
+                    prepared = None
+                    _data = None
+                    stage1_draft = baseline_stage1
+                else:
+                    prepared, _locked_cand, _cand_pros, _cand_cov = _legacy_evaluate(_data)
+                    decision = pvr.adoption_decision(
+                        retry_blocking, _cand_pros,
+                        protected_fact_ids=retry_scope["protected_fact_ids"],
+                        protected_req_ids=retry_scope["protected_req_ids"],
+                        affected_fact_ids=retry_scope["affected_fact_ids"],
+                        baseline_coverage=baseline_coverage,
+                        baseline_verifier=_legacy_baseline_verify,
+                        baseline_stage1=baseline_stage1,
+                    )
+                    _legacy_retry_substantive = (
+                        pvr.detect_substantive_carrier_changes(
+                            baseline_stage1, _data, menu=menu, novel=novel_text,
+                        ) if decision.get("adopt") else []
+                    )
+                    if (decision.get("adopt")
+                            and _legacy_retry_substantive
+                            and not _legacy_semantic_reverify_available()):
+                        first_ch = _legacy_retry_substantive[0]
+                        ch_path = (
+                            f"fatal_victims[{first_ch['victim_name']}]"
+                            if first_ch.get("victim_name")
+                            else (
+                                f"facts[{first_ch['fact_id']}].requirements[{first_ch['requirement_id']}]"
+                                if first_ch.get("requirement_id") else f"facts[{first_ch['fact_id']}]"
+                            )
+                        )
+                        _local_rejected = True
+                        _local_rejection_code = "local_revision_semantic_reverify_required"
+                        rej = _problem(
+                            _local_rejection_code, ch_path,
+                            "整稿重试改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
+                            owner="stage1",
+                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                            protected_deps={
+                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                            },
+                        )
+                        stage1_problems = _enrich_problems(
+                            retry_blocking + [rej], baseline_stage1,
+                            menu=menu, novel=novel_text, cap=eff_cap,
+                        )
+                        _locked_cand = None
+                        prepared = None
+                        _data = None
+                        stage1_draft = baseline_stage1
+                    elif decision.get("adopt"):
+                        stage1_problems = _cand_pros
+                        legacy_revision_diffs = pvr.build_revision_diff_evidence(
+                            legacy_initial_baseline or baseline_stage1, _data,
+                            menu=menu, novel=novel_text,
+                        )
+                        if _cand_pros:
+                            baseline_stage1 = _data
+                            baseline_problems = list(_cand_pros)
+                            baseline_coverage = _cand_cov
                     else:
-                        stage1_limit = attempt_no
+                        _local_rejected = True
+                        _local_rejection_code = str(
+                            decision.get("code") or "local_revision_no_progress"
+                        )
+                        _local_decision_attr = dict(decision.get("attribution") or {})
+                        rej = _problem(
+                            _local_rejection_code,
+                            decision.get("path") or "patch",
+                            decision.get("reason") or "整稿重试未通过内容保护采纳裁决",
+                            owner="stage1",
+                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
+                            protected_deps={
+                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
+                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
+                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
+                            },
+                        )
+                        stage1_problems = _enrich_problems(
+                            retry_blocking + [rej], baseline_stage1,
+                            menu=menu, novel=novel_text, cap=eff_cap,
+                        )
+                        _locked_cand = None
+                        prepared = None
+                        _data = None
+                        stage1_draft = baseline_stage1
+            else:
+                if voice_route:
+                    prepared, _locked_cand, stage1_problems, _stage1_coverage = _legacy_evaluate(_data)
+                else:
+                    try:
+                        _locked_cand, stage1_problems = validate_stage1_lock(
+                            _data, novel_text, budget_max=eff_budget,
+                            known_characters=_canonical_chars or None, shot_cap=eff_cap,
+                        )
+                    except vr2.PickErrors as exc:
+                        _locked_cand = None
+                        stage1_problems = list(exc.problems) if getattr(exc, "problems", None) else [
+                            _problem(*issue) for issue in exc.issues
+                        ]
+                    except vr2.VoiceCompileError as exc:
+                        _locked_cand = None
+                        stage1_problems = [_problem(exc.code, exc.path, str(exc))]
+                    stage1_problems = _enrich_problems(
+                        stage1_problems, _data, menu=menu, novel=novel_text, cap=eff_cap,
+                    )
+                if stage1_problems and isinstance(_data, dict):
+                    baseline_cls = pvr.classify_stage1_baseline(_data, menu=menu)
+                    if baseline_cls == pvr.BASELINE_PROTECTABLE:
+                        baseline_stage1 = pvr.canonicalize_stage1_baseline(_data)
+                        if legacy_initial_baseline is None:
+                            legacy_initial_baseline = copy.deepcopy(baseline_stage1)
+                        baseline_problems = list(stage1_problems)
+                        if voice_route:
+                            baseline_coverage = _stage1_coverage
+                    elif voice_route and baseline_cls == pvr.BASELINE_CORRUPT_IDENTITIES:
+                        _legacy_unprotectable_baseline = True
+        stage1_round = round_no
+        _stage1_passed_now = _locked_cand is not None and not stage1_problems
+        if not _stage1_passed_now:
+            _lstop_reason = ""
+            _lstop_evidence: dict = {}
+            _ldetail_extra = ""
+            if _legacy_unprotectable_baseline:
+                _lstop_reason = "baseline_unprotectable"
+                _lstop_evidence = {
+                    "reason": "Stage 1 首稿无法可靠建立事件/事实/义务身份，拒绝退化为无保护整稿重写",
+                    "problem_signature": _legacy_problem_signature(stage1_problems),
+                }
+                _ldetail_extra = "；首稿身份不可建立，已显式拒收"
+            elif _local_rejected and _local_rejection_code in legacy_protected_codes:
+                _lstop_reason = "protected_scope_violation"
+                _lstop_evidence = {
+                    "rejection_code": _local_rejection_code,
+                    "protected_fact_ids": list((local_scope or {}).get("protected_fact_ids") or ()),
+                    "rolled_back_to_baseline": True,
+                }
+                if _local_decision_attr is not None:
+                    _lstop_evidence["attribution"] = _local_decision_attr
+                if local_scope is not None:
+                    _lstop_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
+                    _lstop_evidence["target_req_ids"] = list(local_scope.get("target_req_ids") or ())
+                _ldetail_extra = "；受保护范围被越界改动，已回滚保留干净基线"
+            elif _local_rejected and _local_rejection_code == "local_revision_no_progress":
+                state_basis = baseline_stage1 if isinstance(baseline_stage1, dict) else {}
+                repeated, state_evidence = _legacy_state_repeat(
+                    "stage1", state_basis, pvr.blocking_problems(stage1_problems),
+                    _raw_output,
+                )
+                state_evidence["rejection_code"] = _local_rejection_code
+                if _local_decision_attr is not None:
+                    state_evidence["attribution"] = _local_decision_attr
+                if local_scope is not None:
+                    state_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
+                if repeated:
+                    _lstop_reason = "stagnation_identical_outcome"
+                    _lstop_evidence = state_evidence
+                    _ldetail_extra = "；局部修订未产生进展且同基线同问题同结果重复出现，立即停机"
+                elif attempt_no >= stage1_limit:
+                    _lstop_reason = "planning_budget_insufficient"
+                    _lstop_evidence = {
+                        **state_evidence,
+                        "stage_calls": {"stage1": attempt_no}, "limit": stage1_limit,
+                    }
+                    _ldetail_extra = "；局部修订未产生进展且 Stage 1 调用包络耗尽"
+            else:
+                state_basis = (
+                    baseline_stage1 if isinstance(baseline_stage1, dict)
+                    else (_data if isinstance(_data, dict) else {})
+                )
+                repeated, state_evidence = _legacy_state_repeat(
+                    "stage1", state_basis, pvr.blocking_problems(stage1_problems),
+                    _raw_output,
+                )
+                if _local_decision_attr is not None:
+                    state_evidence["attribution"] = _local_decision_attr
+                if local_scope is not None:
+                    state_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
+                if repeated:
+                    _lstop_reason = "stagnation_identical_outcome"
+                    _lstop_evidence = state_evidence
+                    _ldetail_extra = "；同基线同问题同结果重复出现，立即停机"
+                elif attempt_no >= stage1_limit:
+                    _lstop_reason = "planning_budget_insufficient"
+                    _lstop_evidence = {
+                        **state_evidence,
+                        "stage_calls": {"stage1": attempt_no}, "limit": stage1_limit,
+                    }
+                    _ldetail_extra = "；Stage 1 调用包络耗尽"
+            if _lstop_reason:
+                _tagged_problems = _tag_problem_owners(stage1_problems, stage1=True)
+                _codes = sorted(_code_set(_tagged_problems))
+                attempts.append({
+                    "stage": stage_action, "code": "illegal", "call_id": cid,
+                    "problems": _codes, "action": stage_action, "next_action": "stop",
+                    "stop_reason": _lstop_reason,
+                })
+                convergence.append({
+                    "round": stage1_round, "stage": stage_action, "attempt": attempt_no,
+                    "problem_codes": _codes, "next_action": "stop",
+                })
+                _record_archive(stage_action, "illegal", cid, _tagged_problems,
+                                _archive_plan_out,
+                                attempt_no=attempt_no, next_action="stop",
+                                plan_in=stage1_draft, record_round=stage1_round)
+                _lcode = (
+                    "BUDGET_INFEASIBLE" if "BUDGET_INFEASIBLE" in _codes
+                    else "stage1_lock_invalid"
+                )
+                _ldetail = "Stage 1 事实锁定未通过（%d 次尝试）：%s%s" % (
+                    len([a for a in attempts if a.get("stage") == "stage1_lock"]),
+                    _problem_digest(_tagged_problems) or "未知原因",
+                    _ldetail_extra,
+                )
+                return _finish_fail(
+                    _lcode, _ldetail, _tagged_problems,
+                    stop_reason=_lstop_reason, stop_evidence=_lstop_evidence,
+                )
+        _run_sem_review = voice_route and vr2.semantic_review_enabled(semantic_reviewer)
+        if _locked_cand is not None and not stage1_problems and _run_sem_review:
+            review_packet = vr2.semantic_review_packet(
+                prepared, novel_text, revision_diffs=legacy_revision_diffs or None,
+            )
+            if callable(semantic_reviewer):
+                while True:
+                    if review_used >= REVIEW_CALL_LIMIT:
+                        return _finish_fail(
+                            "stage1_lock_invalid",
+                            "语义复核调用包络耗尽（review_used=%d/%d）" % (review_used, REVIEW_CALL_LIMIT),
+                            stage1_problems or [],
+                            stop_reason="planning_budget_insufficient",
+                            stop_evidence={"stage_calls": {"stage1": attempt_no, "review": review_used}, "limit": REVIEW_CALL_LIMIT},
+                        )
+                    review_used += 1
+                    raw_findings = semantic_reviewer(review_packet)
+                    outcome = vr2.evaluate_semantic_review_payload(
+                        raw_findings, prepared, novel_text=novel_text,
+                    )
+                    if outcome["protocol_errors"]:
+                        protocol_problems = _tag_problem_owners(
+                            _enrich_problems(
+                                [_problem(*issue) for issue in outcome["protocol_errors"]], _data,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            ),
+                            stage1=True,
+                        )
+                        can_retry_protocol = review_used < REVIEW_CALL_LIMIT
+                        protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
+                        attempts.append({
+                            "stage": "stage1_semantic_review", "code": "illegal", "call_id": "",
+                            "problems": sorted(_code_set(protocol_problems)),
+                            "action": "stage1_semantic_review", "next_action": protocol_next,
+                        })
+                        convergence.append({
+                            "round": stage1_round, "stage": "stage1_semantic_review",
+                            "attempt": attempt_no, "problem_codes": sorted(_code_set(protocol_problems)),
+                            "next_action": protocol_next,
+                        })
+                        _record_archive("stage1_semantic_review", "illegal", "", protocol_problems,
+                                        raw_findings if isinstance(raw_findings, dict) else None,
+                                        attempt_no=attempt_no, next_action=protocol_next,
+                                        plan_in=review_packet, record_round=stage1_round)
+                        if can_retry_protocol:
+                            continue
+                        return _finish_fail(
+                            "semantic_review_protocol_invalid",
+                            "独立语义复核连续协议异常（%d 次复核）：%s" % (
+                                review_used, _problem_digest(protocol_problems),
+                            ),
+                            protocol_problems,
+                            stop_reason="semantic_review_protocol_invalid",
+                            stop_evidence={
+                                "protocol_codes": sorted(_code_set(protocol_problems)),
+                                "stage_calls": {"stage1": attempt_no, "review": review_used},
+                            },
+                        )
+                    sem_issues = outcome["issues"]
+                    if sem_issues:
+                        _locked_cand = None
+                        stage1_problems = _tag_problem_owners(
+                            _enrich_problems(
+                                [_problem(*issue) for issue in sem_issues], _data,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            ),
+                            stage1=True,
+                        )
+                        if isinstance(_data, dict) and pvr.is_protectable_stage1_baseline(_data, menu=menu):
+                            baseline_stage1 = _data
+                            if legacy_initial_baseline is None:
+                                legacy_initial_baseline = copy.deepcopy(_data)
+                            baseline_problems = list(stage1_problems)
+                            baseline_coverage = _legacy_evaluate(_data)[3]
+                        if attempt_no >= stage1_limit or review_used >= REVIEW_CALL_LIMIT:
+                            attempts.append({
+                                "stage": stage_action, "code": "illegal", "call_id": cid,
+                                "problems": sorted(_code_set(stage1_problems)),
+                                "action": stage_action, "next_action": "stop",
+                                "stop_reason": "planning_budget_insufficient",
+                            })
+                            convergence.append({
+                                "round": stage1_round, "stage": stage_action, "attempt": attempt_no,
+                                "problem_codes": sorted(_code_set(stage1_problems)), "next_action": "stop",
+                            })
+                            _record_archive(
+                                stage_action, "illegal", cid, stage1_problems, _archive_plan_out,
+                                attempt_no=attempt_no, next_action="stop",
+                                plan_in=stage1_draft, record_round=stage1_round,
+                            )
+                            return _finish_fail(
+                                "stage1_lock_invalid",
+                                "Stage 1 事实锁定未通过（%d 次尝试）：%s；复核与修订包络耗尽" % (
+                                    len([a for a in attempts if a.get("stage") == "stage1_lock"]),
+                                    _problem_digest(stage1_problems) or "未知原因",
+                                ),
+                                stage1_problems,
+                                stop_reason="planning_budget_insufficient",
+                                stop_evidence={
+                                    "stage_calls": {"stage1": attempt_no, "review": review_used},
+                                    "semantic_problem_signature": _legacy_problem_signature(stage1_problems),
+                                },
+                            )
+                    break
             else:
                 attempts.append({
                     "stage": "stage1_lock", "code": "ok", "call_id": cid,
@@ -4023,80 +5038,166 @@ def _run_two_stage_legacy_plan(
                 _record_archive("stage1_lock", "ok", cid, [], _data,
                                 attempt_no=attempt_no, next_action="stage1_semantic_review",
                                 plan_in=stage1_draft, record_round=stage1_round)
-                if _deadline_expired():
-                    return _finish_fail(
-                        "deadline_exhausted",
-                        "规划截止时刻已到（Stage 1 语义复核前，已尝试 %d 次）" % calls,
-                        stage1_problems,
+                protocol_reminder = ""
+                _legacy_sem_retry_stage1 = False
+                while True:
+                    if _deadline_expired():
+                        return _finish_fail(
+                            "deadline_exhausted",
+                            "规划截止时刻已到（Stage 1 语义复核前，已尝试 %d 次）" % calls,
+                            stage1_problems,
+                        )
+                    if review_used >= REVIEW_CALL_LIMIT:
+                        return _finish_fail(
+                            "stage1_lock_invalid",
+                            "语义复核调用包络耗尽（review_used=%d/%d）" % (review_used, REVIEW_CALL_LIMIT),
+                            stage1_problems or [],
+                            stop_reason="planning_budget_insufficient",
+                            stop_evidence={"stage_calls": {"stage1": attempt_no, "review": review_used}, "limit": REVIEW_CALL_LIMIT},
+                        )
+                    round_no += 1
+                    review_used += 1
+                    actions.append({"round": round_no, "action": "stage1_semantic_review"})
+                    _rev_prompt = (
+                        vr2.SEMANTIC_REVIEW_PROMPT
+                        + "\n待核验锁定记录\n"
+                        + json.dumps(review_packet, ensure_ascii=False, separators=(",", ":"))
+                        + "\n本章原文\n"
+                        + novel_text
+                        + protocol_reminder
                     )
-                round_no += 1
-                actions.append({"round": round_no, "action": "stage1_semantic_review"})
-                _rev_prompt = (
-                    vr2.SEMANTIC_REVIEW_PROMPT
-                    + "\n待核验锁定记录\n"
-                    + json.dumps(review_packet, ensure_ascii=False, separators=(",", ":"))
-                    + "\n本章原文\n"
-                    + novel_text
-                )
-                _rev_req = TextGenerationRequest(
-                    system_prompt=_OUTLINE_SYSTEM_PROMPT,
-                    user_prompt=_rev_prompt,
-                    max_tokens=_outline_max_tokens(),
-                    temperature=0.0,
-                    json_schema=vr2.SEMANTIC_REVIEW_SCHEMA,
-                    model=model,
-                    deadline_monotonic=_dl,
-                )
-                _rev_r = _svc.generate(_rev_req)
-                calls += 1
-                res["revision"]["calls"] = calls
-                rev_cid = str(getattr(_rev_r, "call_id", "") or "")
-                if not getattr(_rev_r, "success", False):
+                    _rev_req = TextGenerationRequest(
+                        system_prompt=_OUTLINE_SYSTEM_PROMPT,
+                        user_prompt=_rev_prompt,
+                        max_tokens=_outline_max_tokens(),
+                        temperature=0.0,
+                        json_schema=vr2.SEMANTIC_REVIEW_SCHEMA,
+                        model=model,
+                        deadline_monotonic=_dl,
+                    )
+                    _rev_r = _svc.generate(_rev_req)
+                    calls += 1
+                    res["revision"]["calls"] = calls
+                    rev_cid = str(getattr(_rev_r, "call_id", "") or "")
+                    if not getattr(_rev_r, "success", False):
+                        attempts.append({
+                            "stage": "stage1_semantic_review", "code": "call_failed", "call_id": rev_cid,
+                            "problems": ["call_failed"], "action": "stage1_semantic_review", "next_action": "stop",
+                        })
+                        _record_archive("stage1_semantic_review", "call_failed", rev_cid, [], None,
+                                        attempt_no=attempt_no, next_action="stop", plan_in=review_packet)
+                        return _finish_fail("call_failed", str(getattr(_rev_r, "error", "")), [])
+                    _rev_data = _parse_outline_json(getattr(_rev_r, "text", ""))
+                    if _rev_data is None:
+                        outcome = {
+                            "protocol_errors": [
+                                (vr2.SEMANTIC_PROTOCOL_ERROR, "semantic_review",
+                                 "语义复核回答不是可解析的 JSON 对象"),
+                            ],
+                            "issues": [], "is_legal_empty": False,
+                        }
+                    else:
+                        outcome = vr2.evaluate_semantic_review_payload(
+                            _rev_data, prepared, novel_text=novel_text, allow_bare_list=False,
+                        )
+                    if outcome["protocol_errors"]:
+                        protocol_problems = _tag_problem_owners(
+                            _enrich_problems(
+                                [_problem(*issue) for issue in outcome["protocol_errors"]], _data,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            ),
+                            stage1=True,
+                        )
+                        can_retry_protocol = review_used < REVIEW_CALL_LIMIT
+                        protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
+                        attempts.append({
+                            "stage": "stage1_semantic_review",
+                            "code": "illegal", "call_id": rev_cid,
+                            "problems": sorted(_code_set(protocol_problems)),
+                            "action": "stage1_semantic_review", "next_action": protocol_next,
+                        })
+                        convergence.append({
+                            "round": round_no, "stage": "stage1_semantic_review",
+                            "attempt": attempt_no,
+                            "problem_codes": sorted(_code_set(protocol_problems)),
+                            "next_action": protocol_next,
+                        })
+                        _record_archive("stage1_semantic_review", "illegal", rev_cid, protocol_problems,
+                                        _rev_data if isinstance(_rev_data, dict) else None,
+                                        attempt_no=attempt_no, next_action=protocol_next,
+                                        plan_in=review_packet)
+                        if can_retry_protocol:
+                            protocol_reminder = _semantic_protocol_reminder(protocol_problems)
+                            continue
+                        return _finish_fail(
+                            "semantic_review_protocol_invalid",
+                            "独立语义复核连续协议异常（%d 次复核）：%s" % (
+                                review_used, _problem_digest(protocol_problems),
+                            ),
+                            protocol_problems,
+                            stop_reason="semantic_review_protocol_invalid",
+                            stop_evidence={
+                                "protocol_codes": sorted(_code_set(protocol_problems)),
+                                "stage_calls": {"stage1": attempt_no, "review": review_used},
+                            },
+                        )
+                    sem_issues = outcome["issues"]
+                    _rev_probs = _enrich_problems(
+                        [_problem(*issue) for issue in sem_issues], _data,
+                        menu=menu, novel=novel_text, cap=eff_cap,
+                    )
+                    _rev_probs = _tag_problem_owners(_rev_probs, stage1=True)
+                    can_retry_sem = (
+                        bool(_rev_probs)
+                        and attempt_no < stage1_limit
+                        and review_used < REVIEW_CALL_LIMIT
+                    )
+                    _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if can_retry_sem else "stop")
                     attempts.append({
-                        "stage": "stage1_semantic_review", "code": "call_failed", "call_id": rev_cid,
-                        "problems": ["call_failed"], "action": "stage1_semantic_review", "next_action": "stop",
+                        "stage": "stage1_semantic_review",
+                        "code": "ok" if not _rev_probs else "illegal",
+                        "call_id": rev_cid,
+                        "problems": sorted(_code_set(_rev_probs)),
+                        "action": "stage1_semantic_review",
+                        "next_action": _rev_next,
                     })
-                    _record_archive("stage1_semantic_review", "call_failed", rev_cid, [], None,
-                                    attempt_no=attempt_no, next_action="stop", plan_in=review_packet)
-                    return _finish_fail("call_failed", str(getattr(_rev_r, "error", "")), [])
-                _rev_data = _parse_outline_json(getattr(_rev_r, "text", ""))
-                if not isinstance(_rev_data, dict) or not isinstance(_rev_data.get("findings"), list):
-                    sem_issues = [("stage1_semantic_insufficient", "semantic_review", "独立语义复核返回格式无效")]
-                else:
-                    sem_issues = vr2.validate_semantic_findings(_rev_data["findings"], prepared)
-                _rev_probs = _enrich_problems(
-                    [_problem(*issue) for issue in sem_issues], _data,
-                    menu=menu, novel=novel_text, cap=eff_cap,
-                )
-                _rev_probs = _tag_problem_owners(_rev_probs, stage1=True)
-                can_retry_sem = bool(_rev_probs) and sem_retries < 1
-                if can_retry_sem:
-                    sem_retries += 1
-                    stage1_limit = max(stage1_limit, attempt_no + 1)
-                _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if can_retry_sem else "stop")
-                attempts.append({
-                    "stage": "stage1_semantic_review",
-                    "code": "ok" if not _rev_probs else "illegal",
-                    "call_id": rev_cid,
-                    "problems": sorted(_code_set(_rev_probs)),
-                    "action": "stage1_semantic_review",
-                    "next_action": _rev_next,
-                })
-                convergence.append({
-                    "round": round_no, "stage": "stage1_semantic_review", "attempt": attempt_no,
-                    "problem_codes": sorted(_code_set(_rev_probs)), "next_action": _rev_next,
-                })
-                _record_archive("stage1_semantic_review", "ok" if not _rev_probs else "illegal",
-                                rev_cid, _rev_probs, _rev_data if isinstance(_rev_data, dict) else None,
-                                attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet)
-                if not _rev_probs:
-                    locked = _locked_cand
+                    convergence.append({
+                        "round": round_no, "stage": "stage1_semantic_review", "attempt": attempt_no,
+                        "problem_codes": sorted(_code_set(_rev_probs)), "next_action": _rev_next,
+                    })
+                    _record_archive("stage1_semantic_review", "ok" if not _rev_probs else "illegal",
+                                    rev_cid, _rev_probs, _rev_data if isinstance(_rev_data, dict) else None,
+                                    attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet)
+                    if not _rev_probs:
+                        locked = _locked_cand
+                        break
+                    stage1_problems = _rev_probs
+                    stage1_draft = _data if isinstance(_data, dict) else None
+                    if isinstance(_data, dict) and pvr.is_protectable_stage1_baseline(_data, menu=menu):
+                        baseline_stage1 = _data
+                        if legacy_initial_baseline is None:
+                            legacy_initial_baseline = copy.deepcopy(_data)
+                        baseline_problems = list(_rev_probs)
+                        baseline_coverage = _legacy_evaluate(_data)[3]
+                    if not can_retry_sem:
+                        return _finish_fail(
+                            "stage1_lock_invalid",
+                            "Stage 1 事实锁定未通过（%d 次尝试）：%s；语义复核与修订包络耗尽" % (
+                                len([a for a in attempts if a.get("stage") == "stage1_lock"]),
+                                _problem_digest(_rev_probs) or "未知原因",
+                            ),
+                            _rev_probs,
+                            stop_reason="planning_budget_insufficient",
+                            stop_evidence={
+                                "stage_calls": {"stage1": attempt_no, "review": review_used},
+                                "semantic_problem_signature": _legacy_problem_signature(_rev_probs),
+                            },
+                        )
+                    _legacy_sem_retry_stage1 = can_retry_sem
                     break
-                stage1_problems = _rev_probs
-                stage1_draft = _data if isinstance(_data, dict) else None
-                if isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data):
-                    baseline_stage1 = _data
-                if not can_retry_sem:
+                if locked is not None:
+                    break
+                if not _legacy_sem_retry_stage1:
                     break
                 continue
         stage1_problems = _tag_problem_owners(stage1_problems, stage1=True)
@@ -4168,7 +5269,7 @@ def _run_two_stage_legacy_plan(
     stage2_draft = None
     stage2_normalizations: list[dict] = []
     accepted_plan: dict | None = None
-    for attempt_no in (1, 2):
+    for attempt_no in range(1, STAGE2_CALL_LIMIT + 1):
         if _deadline_expired():
             return _finish_fail(
                 "deadline_exhausted",
@@ -4211,49 +5312,21 @@ def _run_two_stage_legacy_plan(
                 "stage2_response_not_json", "", "Stage 2 回答不是可解析的 JSON 对象",
             )]
         else:
-            try:
-                fill = (
-                    vr2.bind(_data, prepared, menu, novel_text, normalizations=attempt_norms)
-                    if voice_route else _data
-                )
-                _merged, _probs = merge_and_validate_stage2(
-                    locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
-                )
-            except vr2.PickErrors as exc:
-                _merged = None
-                _probs = list(exc.problems) if getattr(exc, "problems", None) else [
-                    _problem(*issue, owner="stage2") for issue in exc.issues
-                ]
-            except vr2.VoiceCompileError as exc:
-                _merged = None
-                _owner = "stage1" if exc.code == "voice_contract_unsupported" else "stage2"
-                _probs = [_problem(exc.code, exc.path, str(exc), owner=_owner)]
-            if _merged is not None and not _probs:
-                _archive_plan = _merged
-                _candidate, _probs = compile_locked_stage2_plan(
-                    locked, _merged, novel_text, budget_max=eff_budget,
-                    voice_context=dict(stage1=stage1_input, stage2=_data, prepared=prepared,
-                                       cap=eff_cap, budget=eff_budget) if voice_route else None,
-                )
+            _diag = _diagnose_stage2_attempt(
+                _data, voice_route=voice_route, prepared=prepared if voice_route else None,
+                menu=menu if voice_route else {}, novel_text=novel_text, locked=locked,
+                stage1_input=stage1_input if voice_route else None,
+                eff_budget=eff_budget, eff_cap=eff_cap, normalizations=attempt_norms,
+            )
+            _candidate = _diag["candidate"]
+            _probs = list(_diag["problems"])
+            _archive_plan = _diag["archive_plan"]
+            if _diag["capacity_diag"] is not None:
+                res["revision"]["episode_capacity"] = _diag["capacity_diag"]
             if _candidate is not None and not _probs:
                 if attempt_norms and isinstance(_candidate.get("lightweight_plan"), dict):
                     _candidate["lightweight_plan"]["normalizations"] = list(attempt_norms)
                 _archive_plan = _candidate
-                _probs = _v2_admission_problems(_candidate, novel_text, budget_max)
-                if not _probs and _episode_capacity_active(budget_max)[0]:
-                    _ep_probs, _ep_diag = _episode_capacity_problems(
-                        _candidate, novel_text, float(budget_max),
-                        stage1_input if voice_route else None,
-                        menu=menu if voice_route else None, cap=eff_cap,
-                    )
-                    res["revision"]["episode_capacity"] = _ep_diag
-                    if _ep_probs:
-                        _probs = _ep_probs
-                        _candidate = None
-                if _probs:
-                    _candidate = None
-            elif _probs:
-                _candidate = None
         _probs = _tag_problem_owners(_probs, stage1=False)
         if voice_route and _probs:
             _probs = _enrich_problems(

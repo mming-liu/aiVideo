@@ -213,10 +213,10 @@ def test_w14_5_punctuation_and_length_invariant_fact_routing():
     assert r1 is True and r2 is True
     assert route1 == route2 and route1["shot_repairable"] is True
 
-    # Abstract non-visual fact routes to plan_budget regardless of punctuation
+    # Carrier choice is no longer decided by surface keywords (semantic review owns it)
     r3, route3 = _route("甲守孝期满，考中诸生，是未婚青年。｜承载：B1/画面")
-    assert r3 is False
-    assert route3["responsibility_layer"] == "plan_budget"
+    assert r3 is True
+    assert route3["shot_repairable"] is True
 
 
 def test_r2_remember_feedback_does_not_exclude_replacement_missing():
@@ -296,10 +296,10 @@ def test_w15_2_physical_identity_prop_not_misclassified_as_non_visual():
 
     assert _check("甲把身份证放到桌上。｜承载：B1/画面") is True
     assert _check("甲把证件放到桌上。｜承载：B1/画面") is True
-    assert _check("甲十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜承载：B1/画面") is False
+    assert _check("甲十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜承载：B1/画面") is True
 
 
-def test_w15_3_plan_acceptance_catches_infeasible_pure_visual_fact_before_generation():
+def test_w15_3_plan_acceptance_has_no_keyword_visual_infeasible_gate():
     from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
 
     base_plan = {
@@ -318,7 +318,10 @@ def test_w15_3_plan_acceptance_catches_infeasible_pure_visual_fact_before_genera
         ],
     }
     probs = plan_acceptance_problems(base_plan, "媒人上门")
-    assert any(p.get("code") == "carrier_visual_infeasible" and p.get("path") == "required_facts[0].承载" for p in probs)
+    assert not any(
+        p.get("code") == "carrier_visual_infeasible" and p.get("path") == "required_facts[0].承载"
+        for p in probs
+    )
 
 
 def test_r2_publish_bundle_rollback_and_readback_verification(tmp_path, monkeypatch):

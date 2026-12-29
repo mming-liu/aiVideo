@@ -16,7 +16,6 @@ from step01_script_gen.plan_feasibility import (
     find_legal_split,
     is_sentence_end_terminated,
     norm_carrier_text,
-    pure_visual_fallback_allowed,
 )
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 
@@ -114,6 +113,17 @@ def _check_span(span, novel, path):
              and norm_carrier_text(novel[span.start:span.end]), "invalid_source_span", path)
 
 
+def _is_valid_single_span(novel: str, span: Span) -> bool:
+    """Single-span validity shared by pair compatibility and full diagnostics."""
+    if not (isinstance(span, Span) and type(span.start) is int and type(span.end) is int
+            and 0 <= span.start < span.end <= len(novel)):
+        return False
+    text = novel[span.start:span.end]
+    if not norm_carrier_text(text):
+        return False
+    return float(_estimate_duration(text)) > 0
+
+
 def source_union(novel, sources, path):
     _require(isinstance(sources, tuple) and sources, "missing_sources", path)
     for span in sources:
@@ -147,8 +157,8 @@ def _check_facts(novel, facts, characters):
             _require(req.speaker == "" if no_character else _label(req.speaker) and req.speaker in characters,
                      "invalid_speaker", req.uid)
             owners[req.uid] = (fact.uid, fact.event_id, req, sources)
-        if all(req.delivery == VISUAL for req in fact.requirements):
-            _require(pure_visual_fallback_allowed([fact.claim]), "carrier_visual_infeasible", fact.uid)
+        # Visual semantic sufficiency is reviewed by the independent semantic
+        # review; no keyword list vetoes a fact here.
         frozen.append(FactLock(fact.uid, fact.event_id, fact.claim, sources, fact.requirements))
     return tuple(frozen), owners
 
@@ -194,15 +204,10 @@ def _spans_merge_in_run(novel: str, left: Span, right: Span) -> tuple[bool, str]
 
 def _evaluate_merged_span(novel: str, span: Span, *, cap: float,
                           max_parts: int = 4) -> tuple[bool, int, float]:
-    if not (isinstance(span, Span) and type(span.start) is int and type(span.end) is int
-            and 0 <= span.start < span.end <= len(novel)):
+    if not _is_valid_single_span(novel, span):
         return False, 0, 0.0
     text = novel[span.start:span.end]
-    if not norm_carrier_text(text):
-        return False, 0, 0.0
     estimate = float(_estimate_duration(text))
-    if not estimate > 0:
-        return False, 0, 0.0
     if estimate <= cap + 0.01:
         return True, 1, estimate
     cuts = find_legal_split(text, cap=cap, max_parts=max_parts, source_spans=True)
@@ -225,6 +230,15 @@ def evaluate_span_pair_compatibility(novel: str, span_a: Span, span_b: Span, *,
     Mirrors `_voice_runs` + `compile_voice_units` part validation exactly, so the
     menu/timing diagnostics and the compiler can never disagree.
     """
+    if not (_is_valid_single_span(novel, span_a) and _is_valid_single_span(novel, span_b)):
+        return {
+            "compatible": False,
+            "relation": "invalid_span",
+            "merge_kind": "invalid",
+            "merged_span": None,
+            "merged_sec": None,
+            "split_parts": 0,
+        }
     left, right = sorted((span_a, span_b))
     merges, merge_kind = _spans_merge_in_run(novel, left, right)
     if not merges:
@@ -364,3 +378,254 @@ def compile_voice_units(novel: str, *, source_revision: str, facts: tuple[FactLo
     if failed or total > budget_max + 0.01:
         raise VoiceTimingError(failed, units, cap, budget_max)
     return VoiceLock(source_revision, frozen, tuple(units), total)
+
+
+def _collect_fact_issues(novel: str, facts, characters_set: set[str]):
+    """Collect every independently decidable fact/requirement issue without short-circuit."""
+    issues: list[tuple[str, str, str]] = []
+    owners: dict[str, tuple] = {}
+    seen_facts: set[str] = set()
+    for i, fact in enumerate(facts):
+        path = f"facts[{i}]"
+        fact_ok = (
+            isinstance(fact, FactLock) and _label(fact.uid) and fact.uid not in seen_facts
+            and _label(fact.event_id) and _label(fact.claim)
+        )
+        if not fact_ok:
+            issues.append(("invalid_fact", path, f"invalid_fact at {path}"))
+        if isinstance(fact, FactLock) and _label(fact.uid) and fact.uid not in seen_facts:
+            seen_facts.add(fact.uid)
+        if not isinstance(fact, FactLock):
+            continue
+        sources = None
+        if not (isinstance(fact.sources, tuple) and fact.sources):
+            issues.append(("missing_sources", path, f"missing_sources at {path}"))
+        elif any(not _is_valid_single_span(novel, span) for span in fact.sources):
+            issues.append(("invalid_source_span", path, f"invalid_source_span at {path}"))
+        else:
+            try:
+                sources = source_union(novel, tuple(fact.sources), path)
+            except VoiceCompileError as exc:
+                issues.append((exc.code, exc.path, str(exc)))
+        reqs = fact.requirements
+        if not (isinstance(reqs, tuple) and reqs):
+            issues.append(("missing_requirements", path, f"missing_requirements at {path}"))
+            reqs = ()
+        for req in reqs:
+            req_ok = (
+                isinstance(req, Requirement) and _label(req.uid) and req.uid not in owners
+                and req.delivery in (*DELIVERIES, VISUAL)
+            )
+            if not req_ok:
+                issues.append(("invalid_requirement", path, f"invalid_requirement at {path}"))
+            if not isinstance(req, Requirement):
+                continue
+            anchor_ok = _is_valid_single_span(novel, req.anchor)
+            if _label(req.uid) and not anchor_ok:
+                issues.append(("invalid_source_span", req.uid, f"invalid_source_span at {req.uid}"))
+            if (sources is not None and anchor_ok and _label(req.uid)
+                    and not any(s.contains(req.anchor) for s in sources)):
+                issues.append(("anchor_outside_fact", req.uid, f"anchor_outside_fact at {req.uid}"))
+            no_character = req.delivery in (VISUAL, DELIVERY_NARRATION)
+            speaker_ok = (req.speaker == "") if no_character else (
+                _label(req.speaker) and req.speaker in characters_set
+            )
+            if _label(req.uid) and not speaker_ok:
+                issues.append(("invalid_speaker", req.uid, f"invalid_speaker at {req.uid}"))
+            if req_ok and anchor_ok and _label(req.uid):
+                owners[req.uid] = (fact.uid, fact.event_id, req, sources)
+    return issues, owners
+
+
+def _collect_pick_issues(novel: str, picks, owners: dict):
+    """Collect every independently decidable selection issue without short-circuit."""
+    issues: list[tuple[str, str, str]] = []
+    selected: list[tuple] = []
+    covered: set[str] = set()
+    attempted: set[str] = set()
+    unchecked: set[str] = set()
+    for i, pick in enumerate(picks):
+        path = f"picks[{i}]"
+        if not (isinstance(pick, VoicePick) and isinstance(pick.requirement_ids, tuple)
+                and pick.requirement_ids):
+            issues.append(("invalid_pick", path, f"invalid_pick at {path}"))
+            if isinstance(pick, VoicePick) and isinstance(pick.requirement_ids, tuple):
+                for uid in pick.requirement_ids:
+                    if _label(uid):
+                        attempted.add(uid)
+                        unchecked.add(uid)
+            continue
+        syntactically_parsed = bool(_is_valid_single_span(novel, pick.span))
+        if not syntactically_parsed:
+            issues.append(("invalid_source_span", path, f"invalid_source_span at {path}"))
+            for uid in pick.requirement_ids:
+                if _label(uid):
+                    attempted.add(uid)
+                    unchecked.add(uid)
+            continue
+        events: set[str] = set()
+        timing_ids: list[str] = []
+        for uid in pick.requirement_ids:
+            if not _label(uid):
+                issues.append(("invalid_requirement_ref", path, f"invalid_requirement_ref at {path}"))
+                continue
+            attempted.add(uid)
+            if uid not in owners or uid in covered:
+                issues.append(("invalid_requirement_ref", path, f"invalid_requirement_ref at {path}"))
+                unchecked.add(uid)
+                continue
+            _, event, req, sources = owners[uid]
+            owner_match = req.delivery != VISUAL and (req.delivery, req.speaker) == (pick.delivery, pick.speaker)
+            if not owner_match:
+                issues.append(("voice_owner_mismatch", uid, f"voice_owner_mismatch at {uid}"))
+            if req.delivery == VISUAL:
+                covered.add(uid)
+                continue
+            if sources is None:
+                unchecked.add(uid)
+            else:
+                if not any(s.contains(pick.span) for s in sources):
+                    issues.append(("voice_outside_fact", uid, f"voice_outside_fact at {uid}"))
+                if not pick.span.contains(req.anchor):
+                    issues.append(("voice_missing_anchor", uid, f"voice_missing_anchor at {uid}"))
+            events.add(event)
+            covered.add(uid)
+            if req.delivery in (*DELIVERIES, VISUAL):
+                timing_ids.append(uid)
+            else:
+                unchecked.add(uid)
+        if len(events) > 1:
+            issues.append(("voice_event_conflict", path, f"voice_event_conflict at {path}"))
+        if timing_ids:
+            identity = (next(iter(events)) if len(events) == 1 else "", pick.delivery, pick.speaker)
+            selected.append((pick.span, identity, tuple(timing_ids)))
+    for uid, (_, _, req, _) in owners.items():
+        if req.delivery != VISUAL and uid not in covered and uid not in attempted:
+            issues.append(("voice_requirement_missing", uid, f"voice_requirement_missing at {uid}"))
+    return issues, selected, unchecked
+
+
+def collect_voice_compile_issues(
+    novel: str,
+    *,
+    source_revision: str,
+    facts,
+    picks,
+    characters,
+    budget_max: float,
+    shot_cap: float | None = None,
+) -> dict:
+    """Pure non-short-circuit diagnostics mirroring the atomic compiler phases.
+
+    Never raises for bad entries: every independently decidable issue is
+    collected with its phase, and selections that cannot be parsed/timed are
+    reported in ``unchecked_req_ids``.
+    """
+    issues: list[tuple[str, str, str]] = []
+    checked: set[str] = {"input"}
+    unchecked: set[str] = set()
+    cap = active_shot_cap()
+    if not (isinstance(novel, str) and novel.strip()
+            and sha256(novel.encode("utf8")).hexdigest() == source_revision):
+        issues.append(("source_revision_mismatch", "source_revision", "source_revision_mismatch at source_revision"))
+    input_ok = (isinstance(facts, tuple) and facts and isinstance(picks, tuple)
+                and isinstance(characters, tuple) and all(map(_label, characters)))
+    if not input_ok:
+        issues.append(("invalid_input", "facts", "invalid_input at facts"))
+    for key, value in (("budget_max", budget_max), ("shot_cap", cap if shot_cap is None else shot_cap)):
+        if not (type(value) in (float, int) and isfinite(value) and value > 0):
+            issues.append(("invalid_limit", key, f"invalid_limit at {key}"))
+    if issues:
+        return {
+            "ok": False,
+            "issues": issues,
+            "checked_phases": frozenset(checked),
+            "unchecked_req_ids": frozenset(unchecked),
+            "timing_error": None,
+            "units": (),
+            "owners": {},
+        }
+    if shot_cap is not None:
+        cap = min(cap, shot_cap)
+    characters_set = set(characters)
+    fact_issues, owners = _collect_fact_issues(novel, facts, characters_set)
+    issues.extend(fact_issues)
+    checked.add("facts")
+    pick_issues, selected, pick_unchecked = _collect_pick_issues(novel, picks, owners)
+    issues.extend(pick_issues)
+    unchecked |= pick_unchecked
+    checked.add("picks")
+
+    runs: list[tuple] = []
+    timing_issues: list[tuple[str, str, str]] = []
+    for span, identity, ids in sorted(selected):
+        if runs:
+            prev, prior_identity, prior_ids = runs[-1]
+            merges, _kind = _spans_merge_in_run(novel, prev, span)
+            if merges:
+                if identity != prior_identity:
+                    timing_issues.append((
+                        "voice_source_conflict", ids[0], f"voice_source_conflict at {ids[0]}",
+                    ))
+                    runs.append((span, identity, ids))
+                    continue
+                runs.pop()
+                span = Span(prev.start, max(prev.end, span.end))
+                ids = prior_ids + ids
+        runs.append((span, identity, ids))
+    ranges = {uid: span for span, _, ids in selected for uid in ids}
+    units: list[VoiceUnit] = []
+    failed: list[tuple] = []
+    for span, identity, ids in runs:
+        event, delivery, speaker = identity
+        text = novel[span.start:span.end]
+        cuts = [(0, len(text))]
+        estimate = float(_estimate_duration(text))
+        if estimate > cap + 0.01:
+            cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
+        parts = []
+        for left, right in cuts or ():
+            part = Span(span.start + left, span.start + right)
+            body = novel[part.start:part.end]
+            seconds = float(_estimate_duration(body))
+            if not norm_carrier_text(body) or not 0 < seconds <= cap + 0.01:
+                parts.clear()
+                break
+            parts.append((part, body, seconds))
+        if not parts:
+            failed.append((span, ids, estimate))
+            timing_issues.append((
+                "voice_unrepresentable", "、".join(ids) or f"[{span.start}:{span.end}]",
+                f"voice_unrepresentable at {span.start}:{span.end}",
+            ))
+            continue
+        for part, body, seconds in parts:
+            linked = tuple(sorted(
+                uid for uid in ids
+                if uid in ranges and ranges[uid].start < part.end and ranges[uid].end > part.start
+            ))
+            key = json.dumps(["diagnose", *identity, part.start, part.end], separators=(",", ":"))
+            units.append(VoiceUnit(
+                "v_" + sha256(key.encode()).hexdigest(), len(units) + 1, event, part, body,
+                delivery, speaker, seconds, linked, (),
+            ))
+    total = sum(u.duration_sec for u in units)
+    timing_error = None
+    if failed or total > budget_max + 0.01:
+        timing_error = VoiceTimingError(failed, units, cap, budget_max)
+        if not failed:
+            timing_issues.append((
+                "BUDGET_INFEASIBLE", "units",
+                f"BUDGET_INFEASIBLE at units（总估时 {total:.2f}s / 预算 {budget_max:g}s）",
+            ))
+    issues.extend(timing_issues)
+    checked.add("timing")
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "checked_phases": frozenset(checked),
+        "unchecked_req_ids": frozenset(unchecked),
+        "timing_error": timing_error,
+        "units": tuple(units),
+        "owners": owners,
+    }

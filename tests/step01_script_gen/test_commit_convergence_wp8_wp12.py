@@ -187,7 +187,7 @@ def test_wp9_evaluate_per_shot_commit_rejects_combination_checker_failed():
     assert res["script"] == before
 
 
-def test_wp10_abstract_pure_visual_fact_routes_to_plan_budget_even_with_flag_false(monkeypatch):
+def test_wp10_visual_carrier_mismatch_uses_explicit_repairable_not_keywords(monkeypatch):
     script = {
         "chapter_outline": {
             "required_facts": [
@@ -210,14 +210,19 @@ def test_wp10_abstract_pure_visual_fact_routes_to_plan_budget_even_with_flag_fal
     assert len(hits) == 1
     issue = hits[0]
     assert issue.code == "required_fact_carrier_mismatch"
-    assert issue.repairable is False
+    assert issue.repairable is True
     route = classify_issue_responsibility(issue.to_dict(), check_repairable_flag=False)
-    assert route["responsibility_layer"] == "plan_budget"
-    assert route["shot_repairable"] is False
+    assert route["shot_repairable"] is True
 
-    # Verify _repair_shot_warnings does NOT send F2 to shot repair
+    # Explicit repairable=False still routes to plan_budget and skips shot repair.
+    blocked = issue.to_dict()
+    blocked["repairable"] = False
+    blocked_route = classify_issue_responsibility(blocked, check_repairable_flag=False)
+    assert blocked_route["responsibility_layer"] == "plan_budget"
+    assert blocked_route["shot_repairable"] is False
+
     called = []
-    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: {"issues": [issue.to_dict()], "shots": {}})
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: {"issues": [blocked], "shots": {}})
     monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=lambda req: called.append(req)))
     rr._repair_shot_warnings(script, "", max_rounds=1)
     assert called == []

@@ -656,7 +656,6 @@ def answer_problems(
                         _quoted_list = "、".join(f"「{mq[:30]}」" for mq in _missing_quotes)
                         from step01_script_gen.plan_feasibility_parts.voice_represent import (
                             is_unrepresentable_voice_text,
-                            pure_visual_fallback_allowed,
                         )
                         from step01_script_gen.timecode import active_shot_cap
                         _unrep_quotes = [
@@ -719,16 +718,11 @@ def answer_problems(
                             _unrep_cap = float(active_shot_cap())
                             _unrep_list = "、".join(
                                 f"「{mq[:30]}」" for mq in _unrep_quotes)
-                            if pure_visual_fallback_allowed([_claim_txt]):
-                                _unrep_tail = (
-                                    '请将该事实改为 carrier="visual"，或拆分事实并在声载体事实的 '
-                                    "evidence 中仅保留 ≤%.0fs 的可完整念出引文" % _unrep_cap
-                                )
-                            else:
-                                _unrep_tail = (
-                                    "请保留声载体（勿改为纯画面），拆分事实并在声载体事实的 "
-                                    "evidence 中仅保留 ≤%.0fs 的可完整念出引文" % _unrep_cap
-                                )
+                            _unrep_tail = (
+                                "请拆分事实并在声载体事实的 evidence 中仅保留 ≤%.0fs 的可完整念出引文；"
+                                "若该事实可由画面独立交代，也可将该事实改为 carrier=\"visual\""
+                                % _unrep_cap
+                            )
                             _unrep_note = (
                                 "注意：缺失引文 %s 单句估时超 %.0fs 且句内无句末标点，"
                                 "不可完整写入单条 voice_text（会触发不可单镜表示）——请勿强塞进声音，"
@@ -2051,7 +2045,6 @@ def _over_limits(ctx, *, budget_max: float | None = None) -> str:
     cap = float(_lim["single_shot_sec"])
     from step01_script_gen.plan_feasibility_parts.voice_represent import (
         is_unrepresentable_voice_text,
-        pure_visual_fallback_allowed,
     )
     splittable, unbreakable = [], []
     for r in rows:
@@ -2069,22 +2062,11 @@ def _over_limits(ctx, *, budget_max: float | None = None) -> str:
         parts.append("单条超限 %s，请缩短或拆分为多条≤%gs的声音"
                      % ("、".join(splittable), cap))
     if unbreakable:
-        visual_ok, visual_no = [], []
-        for item, r in unbreakable:
-            (visual_ok if pure_visual_fallback_allowed(r.get("claims") or [])
-             else visual_no).append(item)
-        if visual_ok:
-            parts.append(
-                '单条超限且无合法句末切分点 %s：不可按逗号硬拆；请重选原文中≤%gs的完整短句，'
-                '或在可行时改由 carrier="visual" 画面承载'
-                % ("、".join(visual_ok), cap)
-            )
-        if visual_no:
-            parts.append(
-                "单条超限且无合法句末切分点 %s：不可按逗号硬拆；请保留声载体（勿改为纯画面），"
-                "重选原文中≤%gs的完整短句作为证据与声载体"
-                % ("、".join(visual_no), cap)
-            )
+        parts.append(
+            '单条超限且无合法句末切分点 %s：不可按逗号硬拆；请重选原文中≤%gs的完整短句作为证据与声载体，'
+            '并在需要时拆分事实；若该事实可由画面独立交代，也可改由 carrier="visual" 画面承载'
+            % ("、".join(item for item, _r in unbreakable), cap)
+        )
     return "；".join(parts) or "声音超限"
 
 

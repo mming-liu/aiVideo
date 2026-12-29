@@ -1117,21 +1117,14 @@ def _fits_budget(best, goal, ceiling):
 def _blocked_reason(row):
     from step01_script_gen.plan_feasibility_parts.voice_represent import (
         is_unrepresentable_voice_text,
-        pure_visual_fallback_allowed,
     )
 
     _unrep, _sec = is_unrepresentable_voice_text(
         str(row.get("text") or ""), cap=single_shot_sec())
-    _allow_visual = pure_visual_fallback_allowed(row.get("claims") or [])
     _cap = float(single_shot_sec())
     _escape = (
-        '（注意：该句内部无句末标点，不可按逗号硬拆；请勿强塞原句，'
-        + (
-            '请改选原文中 ≤%.0fs 的完整短句，或将对应事实改为 carrier="visual" 由画面承载）'
-            if _allow_visual else
-            '请保留声载体（勿改为纯画面），并改选原文中 ≤%.0fs 的完整短句作为证据与声载体，'
-            '保留必要言语意图与说话人）'
-        )
+        '（注意：该句内部无句末标点，不可按逗号硬拆；请改选原文中 ≤%.0fs 的完整短句作为证据与声载体，'
+        '保留必要言语意图与说话人；若该事实可由画面独立交代，也可改为 carrier="visual" 由画面承载）'
     ) % _cap
     for note in row.get("_candidate_notes") or []:
         if note.get("code") == "attribution_ambiguous":

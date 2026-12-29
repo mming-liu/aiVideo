@@ -145,8 +145,8 @@ def test_r9_1_wp1_pre_audit_early_return_charges_zero_budget(monkeypatch):
     assert budget.remaining == 1
 
 
-def test_r9_1_wp2_real_auto066_f3_routes_to_plan_budget_even_with_motion_targets():
-    """High-fidelity auto066 F3 record (repairable=True, motion_desc target) routes to plan_budget."""
+def test_r9_1_wp2_real_auto066_f3_motion_target_routes_shot_repair_and_out_of_range_routes_plan_budget():
+    """High-fidelity auto066 F3 record (repairable=True, motion_desc target) routes to shot_repair; out-of-range shot_id routes to plan_budget."""
     fx = load_r9_frozen_fixture("auto066_f3_carrier_mismatch.json")
     issue = fx["issue"]
     assert issue["code"] == "required_fact_carrier_mismatch"
@@ -155,9 +155,9 @@ def test_r9_1_wp2_real_auto066_f3_routes_to_plan_budget_even_with_motion_targets
     assert issue["repair_targets"] == [{"shot_id": "5", "field_path": "motion_desc"}]
 
     res = classify_issue_responsibility(issue, check_repairable_flag=True)
-    assert res["responsibility_layer"] == "plan_budget"
-    assert res["shot_repairable"] is False
-    assert res["return_path"] == "replan_or_voice_budget"
+    assert res["responsibility_layer"] == "shot"
+    assert res["shot_repairable"] is True
+    assert res["return_path"] == "shot_repair"
 
     # Also verify through production route_blocking_records with real DirectorRepair
     # on both original shot_id=5 and an in-range shot_id=1 where motion_desc is editable.
@@ -178,10 +178,12 @@ def test_r9_1_wp2_real_auto066_f3_routes_to_plan_budget_even_with_motion_targets
     }
     routed = commit_mod.route_blocking_records([issue, in_range_issue], [], compiled, repair)
     assert len(routed) == 2
-    for _stamped, r in routed:
-        assert r["responsibility_layer"] == "plan_budget"
-        assert r["shot_repairable"] is False
-        assert r["return_path"] == "replan_or_voice_budget"
+    assert routed[0][1]["responsibility_layer"] == "plan_budget"
+    assert routed[0][1]["shot_repairable"] is False
+    assert routed[0][1]["return_path"] == "replan_or_voice_budget"
+    assert routed[1][1]["responsibility_layer"] == "shot"
+    assert routed[1][1]["shot_repairable"] is True
+    assert routed[1][1]["return_path"] == "shot_repair"
 
 
 def test_r9_1_wp2_concrete_visual_fact_carrier_mismatch_still_shot_repairable():

@@ -367,9 +367,9 @@ def test_c3_3_three_dimension_gold_standard_and_local_revision_convergence(env, 
 # ---------------------------------------------------------------------------
 
 def _worst_path_payloads(stage1, stage2, ids):
-    bad_stage1 = _broken_stage1(stage1, "首轮失败：")
+    bad_stage1 = _broken_stage1(stage1)
     finding = _finding(
-        "requirement_to_carrier", "speaker_attribution_error", "F1", "R2", SPEECH1,
+        "requirement_to_carrier", "anchor_omits_key_conclusion", "F1", "R2", SPEECH1,
     )
     patch = _patch_for_f1(stage1, ids, claim="观测员摊开记录本并明确暴雪观测时限。")
     bad_stage2 = copy.deepcopy(stage2)
@@ -786,9 +786,9 @@ def test_f3_new_blocker_in_affected_scope_retries_and_protected_still_stops(env,
     scope_problems = [
         lpt._problem(*issue) for issue in route.validate_semantic_findings(
             [{
-                "dimension": "requirement_to_carrier", "code": "speaker_attribution_error",
+                "dimension": "requirement_to_carrier", "code": "anchor_omits_key_conclusion",
                 "fact_id": "F1", "requirement_id": "R2", "source_excerpt": SPEECH1,
-                "reason": "说话人需核对", "suggestion": "按原文核对说话人",
+                "reason": "锚点需覆盖完整结论", "suggestion": "按原文依据修订对应义务",
             }],
             route.prepare(stage1, novel, _menu(novel), CAP, BUDGET), novel_text=novel,
         )
@@ -803,7 +803,7 @@ def test_f3_new_blocker_in_affected_scope_retries_and_protected_still_stops(env,
     baseline_snapshot = json.dumps(stage1, ensure_ascii=False, sort_keys=True)
 
     finding = _finding(
-        "requirement_to_carrier", "speaker_attribution_error", "F1", "R2", SPEECH1,
+        "requirement_to_carrier", "anchor_omits_key_conclusion", "F1", "R2", SPEECH1,
     )
     bad_patch = _patch_for_f1(stage1, ids, claim="观测员摊开记录本并明确暴雪观测时限。")
     bad_patch["replace_facts"][0]["requirements"][1]["speaker"] = "旁人"
@@ -875,11 +875,12 @@ def test_f4_single_malformed_patch_allows_third_attempt_and_repeat_stagnates(env
     svc = _Svc([baseline, {"wrong_key": 123}, patch, stage2_payload])
     res = lw.generate_lightweight_outline_result(
         fixture["novel"], service=svc, budget_max=BUDGET,
+        semantic_reviewer=lambda packet: [],
     )
     assert res["executable"] is True, res.get("failure")
     assert len(svc.requests) == 4
     assert res["revision"]["stage_calls"] == {
-        "stage1": 3, "semantic_review": 0, "stage2": 1,
+        "stage1": 3, "semantic_review": 1, "stage2": 1,
     }
     stage1_rows = [
         row for row in res["revision"]["convergence"] if row.get("stage") == "stage1_lock"

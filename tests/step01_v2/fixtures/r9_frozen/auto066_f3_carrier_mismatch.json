@@ -22,8 +22,8 @@
     "repairable": true
   },
   "expected": {
-    "responsibility_layer": "plan_budget",
-    "shot_repairable": false,
-    "return_path": "replan_or_voice_budget"
+    "responsibility_layer": "shot",
+    "shot_repairable": true,
+    "return_path": "shot_repair"
   }
 }

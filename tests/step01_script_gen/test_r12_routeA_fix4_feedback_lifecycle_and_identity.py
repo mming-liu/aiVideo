@@ -219,13 +219,11 @@ def test_budget_limits_respect_all_bound_claims(kind, can_show):
                and r["kind"] == kind and r["index"] == 1]
     if kind == "dialogue":
         assert limits["est_sec"] == 22.63
-    assert limits["must_delete"] is can_show
-    if can_show:
-        assert "改成画面载体" in limits["hint"]
-    else:
-        assert limits["visual_fallback_forbidden"] is True
-        assert "改成画面载体" not in limits["hint"]
-        assert "连续原文独立分句" in limits["hint"]
+    assert limits["must_delete"] is False
+    assert "visual_fallback_forbidden" not in limits
+    assert "连续原文独立分句" in limits["hint"]
+    assert "改为画面载体" in limits["hint"]
+    assert "禁止" not in limits["hint"]
 
 
 def test_mixed_claims_match_kind_and_every_carrier():
@@ -236,7 +234,7 @@ def test_mixed_claims_match_kind_and_every_carrier():
     }
     for kind in ("dialogue", "narration"):
         limits = _budget_limits(plan, {}, {"kind": kind, "index": 1, "code": "budget_unrepresentable"})
-        assert limits["must_delete"] == (kind == "narration")
+        assert limits["must_delete"] is False
 
 
 def test_independent_clause_guidance_reaches_initial_and_regen():
@@ -249,35 +247,30 @@ def test_independent_clause_guidance_reaches_initial_and_regen():
 
 
 def test_wp1_unrepresentable_feedback_respects_pure_visual_feasibility():
-    assert is_pure_visual_fact_infeasible(_ABSTRACT_CLAIM) is True
+    assert is_pure_visual_fact_infeasible(_ABSTRACT_CLAIM) is False
     assert is_pure_visual_fact_infeasible(_VISIBLE_CLAIM) is False
-    assert is_pure_visual_fact_infeasible(_ABSTRACT_UNCOVERED_CLAIM) is True
+    assert is_pure_visual_fact_infeasible(_ABSTRACT_UNCOVERED_CLAIM) is False
 
     abst = _truncation_reason(_ABSTRACT_CLAIM)
-    assert "被截去的后文" in abst
-    assert "须保留覆盖该事实的完整原文" not in abst
-    assert 'carrier="visual"' not in abst
-    assert "不可按逗号切分" in abst
-    assert "保留声载体" in abst
-
     visible = _truncation_reason(_VISIBLE_CLAIM)
-    assert "被截去的后文" in visible
-    assert 'carrier="visual"' in visible
-    assert "不可按逗号切分" in visible
+    assert abst == visible
+    assert "被截去的后文" in abst
+    assert 'carrier="visual"' in abst
+    assert "不可按逗号切分" in abst
+    assert "重选原文中" in abst
+    assert "禁止" not in abst
 
 
 def test_wp1_uncovered_mixed_and_abstract_feedback_are_non_contradictory():
     unrep_only = f"甲在堂前说道：“{_COVERED_QUOTE}”甲又道：“{_LONG_QUOTE}”"
     reason_abs = _uncovered_reason(unrep_only, _ABSTRACT_UNCOVERED_CLAIM)
-    assert 'carrier="visual"' not in reason_abs
+    reason_vis = _uncovered_reason(unrep_only, _UNCOVERED_CLAIM)
+    assert reason_abs == reason_vis
+    assert 'carrier="visual"' in reason_abs
     assert "请勿强塞进声音" in reason_abs
     assert "请将缺失引文中的前置语句" not in reason_abs
     assert "拆分事实" in reason_abs
-
-    reason_vis = _uncovered_reason(unrep_only, _UNCOVERED_CLAIM)
-    assert 'carrier="visual"' in reason_vis
-    assert "请勿强塞进声音" in reason_vis
-    assert "请将缺失引文中的前置语句" not in reason_vis
+    assert "保留声载体" not in reason_abs
 
     mixed = (
         f"甲在堂前说道：“{_COVERED_QUOTE}”"
@@ -298,8 +291,7 @@ def test_wp1_uncovered_mixed_and_abstract_feedback_are_non_contradictory():
     assert hit["detail"]["unmatched_quotes"] == [_LONG_QUOTE, _SHORT_QUOTE]
 
     mixed_abs = _uncovered_reason(mixed, _ABSTRACT_UNCOVERED_CLAIM)
-    assert 'carrier="visual"' not in mixed_abs
-    assert "请勿强塞进声音" in mixed_abs
+    assert mixed_abs == reason_mixed
 
 
 def test_wp1_blocked_reason_and_over_limits_have_no_illegal_split_or_abstract_visual():
@@ -320,6 +312,7 @@ def test_wp1_blocked_reason_and_over_limits_have_no_illegal_split_or_abstract_vi
     })
     assert "不可按逗号硬拆" in visible_reason
     assert 'carrier="visual"' in visible_reason
+    assert "保留必要言语意图与说话人" in visible_reason
     assert "拆成多条 ≤15s 的连续台词节拍" not in visible_reason
 
     abstract_reason = vr._blocked_reason({
@@ -329,10 +322,11 @@ def test_wp1_blocked_reason_and_over_limits_have_no_illegal_split_or_abstract_vi
         "evidence": [long_no_end],
         "_candidate_notes": [],
     })
+    assert abstract_reason == visible_reason
     assert "不可按逗号硬拆" in abstract_reason
-    assert 'carrier="visual"' not in abstract_reason
+    assert 'carrier="visual"' in abstract_reason
     assert "拆成多条 ≤15s 的连续台词节拍" not in abstract_reason
-    assert "保留声载体" in abstract_reason
+    assert "禁止" not in abstract_reason
 
     def _row(text: str, claim: str) -> dict:
         return {
@@ -349,14 +343,16 @@ def test_wp1_blocked_reason_and_over_limits_have_no_illegal_split_or_abstract_vi
     assert "拆分为多条≤15s的声音" not in visible_over
     assert "不可按逗号硬拆" in visible_over
     assert 'carrier="visual"' in visible_over
+    assert "拆分事实" in visible_over
     abstract_over = lp._over_limits({"seconds": 20.0, "ceiling": 680.0, "rows": [
         _row(long_no_end, "甲自幼记得家中旧事，如今交代回城安排")]})
+    assert abstract_over == visible_over
     assert "拆分为多条≤15s的声音" not in abstract_over
-    assert 'carrier="visual"' not in abstract_over
+    assert 'carrier="visual"' in abstract_over
     assert "不可按逗号硬拆" in abstract_over
 
 
-def test_wp1_pure_visual_gate_still_rejects_abstract_claim():
+def test_wp1_pure_visual_gate_has_no_keyword_rejection():
     plan = {
         "characters": [{"name": "甲", "role": "当事人"}],
         "main_events": ["甲自幼订婚约"],
@@ -368,7 +364,7 @@ def test_wp1_pure_visual_gate_still_rejects_abstract_claim():
         "narration_lines": [],
     }
     problems = plan_acceptance_problems(plan, "甲自幼订婚约。")
-    assert any(p.get("code") == "carrier_visual_infeasible" for p in problems)
+    assert not any(p.get("code") == "carrier_visual_infeasible" for p in problems)
 
 
 # ---------------------------------------------------------------------------

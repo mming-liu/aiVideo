@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import copy
 import hashlib
 import json
+import re
 
 from shared.plan_cache import plan_digest
 from shared.speech_execution import DELIVERY_INNER, DELIVERY_NARRATION, DELIVERY_SPOKEN
 from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidence_quotes
 from step01_script_gen.timecode import _estimate_duration
 from step01_script_gen.plan_voice_compiler import (
-    VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError, compile_voice_units,
+    VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
+    collect_voice_compile_issues, compile_voice_units,
     evaluate_span_pair_compatibility, source_union,
 )
 
@@ -41,7 +44,7 @@ def _many(item):
 
 _TEXT = {"type": "string"}
 _IDS = _many(_TEXT)
-FACT_SCHEMA = {"name": "voice_lock_facts", "strict": True, "schema": _obj(
+LEGACY_FACT_SCHEMA = {"name": "voice_lock_facts", "strict": True, "schema": _obj(
     characters=_IDS,
     events=_many(_obj(id=_TEXT, summary=_TEXT, kind=_TEXT)),
     fatal_victims=_many(_obj(name=_TEXT, event_id=_TEXT, evidence_id=_TEXT, flashback_evidence_id=_TEXT)),
@@ -51,6 +54,15 @@ FACT_SCHEMA = {"name": "voice_lock_facts", "strict": True, "schema": _obj(
                                                  DELIVERY_SPOKEN, DELIVERY_INNER, DELIVERY_NARRATION, VISUAL]},
                                              speaker=_TEXT)))),
     voice_picks=_many(_obj(requirement_id=_TEXT, source_id=_TEXT)),
+)}
+FACT_SCHEMA = {"name": "voice_lock_facts", "strict": True, "schema": _obj(
+    characters=_IDS,
+    events=_many(_obj(id=_TEXT, summary=_TEXT, kind=_TEXT)),
+    fatal_victims=_many(_obj(name=_TEXT, event_id=_TEXT, evidence_id=_TEXT, flashback_evidence_id=_TEXT)),
+    facts=_many(_obj(id=_TEXT, event_id=_TEXT, claim=_TEXT, source_ids=_IDS,
+                     requirements=_many(_obj(id=_TEXT, statement=_TEXT, delivery={"type": "string", "enum": [
+                         DELIVERY_SPOKEN, DELIVERY_INNER, DELIVERY_NARRATION, VISUAL]},
+                         speaker=_TEXT, source_id=_TEXT, anchor_id=_TEXT)))),
 )}
 BEAT_SCHEMA = {"name": "voice_lock_beats", "strict": True, "schema": _obj(
     unsupported_fact_ids=_IDS,
@@ -64,20 +76,21 @@ characters 为规范角色名数组。events 按事件顺序列 id、summary、k
 facts 归纳为 3–12 条核心剧情事实，按事件与因果聚合，数量随内容调整。原文表供选材，保留推动剧情的关键信息。
 每条事实写 id、event_id、claim 和完整来源编号数组 source_ids，可引用任意编号（含标「仅来源」的整段）作完整依据。
 每条事实内部的 facts[i].requirements 数组只收录推动主线剧情、因果转折、人物关系与关键伏笔的必达信息，环境铺陈与重复修饰留作画面背景。
-每项只表达一种载体可独立交代的一件事。动作与问话同属一条事实时，完整来源保留两者，拆为可见动作 visual 与原话 spoken 两项，各有自己的 id 和锚点。
-spoken 和 inner_monologue 的 anchor_id 与 source_id 同在同一次闭合引语内部，后者完整包含前者。逐项核对说话人。
-先逐项核清主体、受事、时间、条件、否定、因果及言语意图，再为每项必达信息写 requirements：
-id 全章唯一，statement 是这项信息，anchor_id 是能证明它的最小充分原文编号，落在本事实完整来源内。
-delivery 选 spoken（台词）、inner_monologue（内心独白）、narration（旁白）、visual（仅凭动作结果可见），speaker 为台词或内心独白的角色名，其余填空串。
-voice_picks 为每项 narration、spoken、inner_monologue 各写一次 requirement_id、source_id，仅 visual 免选。选能完整覆盖该锚点的独立原文，台词与内心独白取引号内原话。
-原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。voice_picks 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段只用于 source_ids 或 visual。
+每项只表达一种载体可独立交代的一件事。动作与问话同属一条事实时，完整来源保留两者，拆为可见动作 visual 与原话 spoken 两项，各有自己的 id。
+每项写全 id、statement、delivery、speaker、source_id、anchor_id：
+id 全章唯一，statement 是这项信息；
+delivery 选 spoken（台词）、inner_monologue（内心独白）、narration（旁白）、visual（仅凭动作结果可见）；
+speaker 为台词或内心独白的角色名，其余填空串；
+source_id 为该义务选定的原文表编号，覆盖该义务并落在本事实完整来源内，台词与内心独白取引号内原话；
+anchor_id 是可选的细证据锚点编号，填空串表示以 source_id 同时作锚点，填非空编号时该编号落在 source_id 内部。
+先逐项核清主体、受事、时间、条件、否定、因果及言语意图，再写 requirements。程序按 source_id 与 anchor_id 派生声音段并计时，visual 免生声音段。
+原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。source_id 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段用于 source_ids 或 visual 的完整依据。
 按原文连续顺序选材，全章声音总估时控制在预算内，优先精炼对白与关键旁白；程序按选材取文与计时。
-本计划需要原文对白。无法用画面独立交代的主张保留声音。
+本计划需要原文对白。画面只能呈现可见动作与结果时用 visual。
 结构示例（占位值按本章替换，空数组按需填写）
 {"characters":["角色名"],"events":[{"id":"E1","summary":"事件概述","kind":"推进"}],"fatal_victims":[],
 "facts":[{"id":"F1","event_id":"E1","claim":"关键事实","source_ids":["@1"],
-"requirements":[{"id":"R1","statement":"必达信息","anchor_id":"@1","delivery":"spoken","speaker":"角色名"}]}],
-"voice_picks":[{"requirement_id":"R1","source_id":"@1"}]}"""
+"requirements":[{"id":"R1","statement":"必达信息","delivery":"spoken","speaker":"角色名","source_id":"@1","anchor_id":"@1"}]}]}"""
 
 BEAT_PROMPT = """依据锁定记录安排镜头，只输出 JSON。
 先独立对照完整事实来源、语义义务与实际声画，unsupported_fact_ids 仅填来源不足、说话人/发声方式错误或遗漏关键结论的锁定事实 F 编号，全部支持填 []。
@@ -141,6 +154,167 @@ def _shape(value, spec, path):
                and ("enum" not in spec or value in spec["enum"]), "voice_contract_value", path)
 
 
+def _collect_shape_issues(value, spec, path):
+    """Collect every independent contract-shape violation without short-circuiting."""
+    issues = []
+
+    def walk(val, node, at):
+        kind = node.get("type")
+        if kind == "object":
+            if not isinstance(val, dict):
+                issues.append(("voice_contract_fields", at, f"{at} 须为对象"))
+                return
+            expected = set(node["properties"].keys())
+            compat_optional = (
+                set(_OPTIONAL_FATAL_FIELDS) if at.startswith("stage1.fatal_victims[") else set()
+            )
+            required = expected - compat_optional
+            missing = sorted(required - val.keys())
+            extra = sorted(val.keys() - (expected | compat_optional))
+            if missing or extra:
+                parts = []
+                if missing:
+                    parts.append(
+                        "缺少" + "、".join(f"{at}.{str(k)[:60]}" for k in missing[:8])
+                    )
+                if extra:
+                    parts.append(
+                        "多余" + "、".join(f"{at}.{str(k)[:60]}" for k in extra[:8])
+                    )
+                issues.append(("voice_contract_fields", at, "；".join(parts)))
+            for name, child in node["properties"].items():
+                if name in val:
+                    walk(val[name], child, f"{at}.{name}")
+        elif kind == "array":
+            if not isinstance(val, list):
+                issues.append(("voice_contract_array", at, f"{at} 须为数组"))
+                return
+            for index, item in enumerate(val):
+                walk(item, node["items"], f"{at}[{index}]")
+        else:
+            if not isinstance(val, str):
+                issues.append(("voice_contract_value", at, f"{at} 须为字符串"))
+            elif val != val.strip():
+                issues.append(("voice_contract_value", at, f"{at} 首尾不得含空白"))
+            elif "enum" in node and val not in node["enum"]:
+                allowed = "/".join(str(item) for item in node["enum"])
+                issues.append(("voice_contract_value", at, f"{at} 须为 {allowed} 之一"))
+
+    walk(value, spec, path)
+    return issues
+
+
+def _has_inline_requirements(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    facts = data.get("facts")
+    if not isinstance(facts, list):
+        return False
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        reqs = fact.get("requirements")
+        if isinstance(reqs, list):
+            for req in reqs:
+                if isinstance(req, dict) and "source_id" in req:
+                    return True
+    return False
+
+
+def _looks_like_v21_contract(data) -> bool:
+    """True for inline-source payloads and empty v2.1 shells that still need contract diagnostics."""
+    if not isinstance(data, dict) or "voice_picks" in data:
+        return False
+    facts = data.get("facts")
+    if not isinstance(facts, list):
+        return False
+    if not facts:
+        return True
+    for fact in facts:
+        if not isinstance(fact, dict):
+            return False
+        reqs = fact.get("requirements")
+        if not isinstance(reqs, list):
+            return False
+        for req in reqs:
+            if not isinstance(req, dict) or "source_id" not in req:
+                return False
+    return True
+
+
+def normalize_stage1_contract(data, *, _collect_empty_sources: list | None = None) -> tuple[dict, str]:
+    """Dual-mode pure adapter: v2.1 inline source_id contract or v2.0 legacy picks.
+
+    Returns ``(canonical_view, contract_version)``.  The v2.1 canonical view
+    derives ``voice_picks`` and effective anchors deterministically without
+    ever overwriting an explicit anchor_id; visual requirements never receive a
+    pick.  Legacy v2.0 payloads keep their original anchor_id and voice_picks
+    bytes untouched so historical frozen plans stay strictly verified.
+    """
+    if not isinstance(data, dict):
+        raise VoiceCompileError("voice_contract_fields", "stage1")
+    has_picks_key = "voice_picks" in data
+    inline = _has_inline_requirements(data) or _looks_like_v21_contract(data)
+    if inline and has_picks_key:
+        raise VoiceCompileError("voice_contract_fields", "stage1.voice_picks")
+    if inline:
+        _shape(data, FACT_SCHEMA["schema"], "stage1")
+        canonical = {
+            "characters": list(data["characters"]),
+            "events": copy.deepcopy(data["events"]),
+            "fatal_victims": copy.deepcopy(data["fatal_victims"]),
+            "facts": [],
+            "voice_picks": [],
+        }
+        for fact in data["facts"]:
+            new_fact = {
+                "id": fact["id"],
+                "event_id": fact["event_id"],
+                "claim": fact["claim"],
+                "source_ids": list(fact["source_ids"]),
+                "requirements": [],
+            }
+            for req in fact["requirements"]:
+                if not req["source_id"].strip():
+                    path = f"stage1.facts[{fact['id']}].requirements[{req['id']}].source_id"
+                    if _collect_empty_sources is None:
+                        raise VoiceCompileError("voice_contract_value", path)
+                    _collect_empty_sources.append((
+                        "voice_contract_value",
+                        path,
+                        f"义务 {req['id']} 缺少非空 source_id",
+                        str(req["id"]),
+                    ))
+                    new_fact["requirements"].append({
+                        "id": req["id"],
+                        "statement": req["statement"],
+                        "anchor_id": req["anchor_id"],
+                        "delivery": req["delivery"],
+                        "speaker": req["speaker"],
+                    })
+                    continue
+                anchor = req["anchor_id"] or req["source_id"]
+                new_fact["requirements"].append({
+                    "id": req["id"],
+                    "statement": req["statement"],
+                    "anchor_id": anchor,
+                    "delivery": req["delivery"],
+                    "speaker": req["speaker"],
+                })
+                if req["delivery"] != VISUAL:
+                    canonical["voice_picks"].append({
+                        "requirement_id": req["id"],
+                        "source_id": req["source_id"],
+                    })
+            canonical["facts"].append(new_fact)
+        return canonical, "v2.1"
+    if has_picks_key:
+        _shape(data, LEGACY_FACT_SCHEMA["schema"], "stage1")
+        return copy.deepcopy(data), "v2.0_legacy"
+    _shape(data, FACT_SCHEMA["schema"], "stage1")
+    raise VoiceCompileError("voice_contract_fields", "stage1")
+
+
 def quoted_ranges(novel):
     """Yield exact inner coordinates, including a quotation wrapping the whole chapter."""
     for quote in parse_evidence_quotes("# " + novel + " #", min_norm_len=1):
@@ -161,9 +335,14 @@ class Prepared:
 
 
 class PickErrors(VoiceCompileError):
-    def __init__(self, issues, problems=None):
+    def __init__(self, issues, problems=None, coverage=None):
         self.issues = list(issues)
         self.problems = list(problems or [])
+        cov = coverage if isinstance(coverage, dict) else {}
+        self.coverage = {
+            "checked_phases": tuple(cov.get("checked_phases") or ()),
+            "unchecked_req_ids": tuple(cov.get("unchecked_req_ids") or ()),
+        }
         code, path, _ = self.issues[0]
         super().__init__(code, path)
 
@@ -173,20 +352,235 @@ class PickErrors(VoiceCompileError):
         return f"{head} {details}" if details else head
 
 
-def _structured_problems(issues, data, menu, novel, cap, *, owner=None):
-    """Attach unified StructuredProblem records to legacy (code, path, reason) tuples."""
+def _seq(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _raw_requirement_lookup(data):
+    mapping = {}
+    if isinstance(data, dict):
+        for fact in _seq(data.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            for req in _seq(fact.get("requirements")):
+                if isinstance(req, dict) and str(req.get("id") or ""):
+                    mapping[str(req["id"])] = (fact, req)
+    return mapping
+
+
+def _raw_source_id_map(data) -> dict[str, str]:
+    """Original requirement_id -> declared source_id (v2.1 inline contract)."""
+    mapping: dict[str, str] = {}
+    if isinstance(data, dict):
+        for fact in _seq(data.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            for req in _seq(fact.get("requirements")):
+                if not isinstance(req, dict):
+                    continue
+                rid = str(req.get("id") or "")
+                source_id = req.get("source_id")
+                if rid and isinstance(source_id, str) and source_id:
+                    mapping[rid] = source_id
+    return mapping
+
+
+def _structured_problems(issues, data, menu, novel, cap, *, owner=None, raw_source_ids=None):
+    """Attach unified StructuredProblem records with validator-produced evidence/legal_actions."""
     from step01_script_gen import plan_voice_revision as pvr
 
+    raw_source_ids = raw_source_ids if isinstance(raw_source_ids, dict) else {}
+    raw_data = data if isinstance(data, dict) else None
+    req_lookup = _raw_requirement_lookup(raw_data)
+    picks_by_req = {}
+    fact_sources_by_req = {}
+    if raw_data:
+        for pick in _seq(raw_data.get("voice_picks")):
+            if isinstance(pick, dict):
+                picks_by_req[str(pick.get("requirement_id") or "")] = str(pick.get("source_id") or "")
+        for fact in _seq(raw_data.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            fact_sources = list(_seq(fact.get("source_ids")))
+            for q in _seq(fact.get("requirements")):
+                if isinstance(q, dict) and str(q.get("id") or ""):
+                    fact_sources_by_req[str(q["id"])] = fact_sources
+    anchors_by_req = {
+        rid: str(req.get("anchor_id") or "") for rid, (_f, req) in req_lookup.items()
+    }
+    quotes = [span for span, _ in quoted_ranges(novel)] if isinstance(novel, str) else []
     out = []
     for issue in issues or ():
         code, path, reason = issue[0], issue[1], issue[2]
-        rec = pvr.enrich_problem(
-            {"code": code, "path": path, "reason": reason, "detail": reason,
-             **({"owner": owner} if owner else {})},
-            data if isinstance(data, dict) else None,
-            menu=menu, novel=novel, cap=cap,
+        rec = {"code": code, "path": path, "reason": reason, "detail": reason}
+        if owner:
+            rec["owner"] = owner
+        evidence: dict = {}
+        legal: dict = {}
+        target_refs = None
+        if code == "invalid_speaker":
+            id_text = f"{path or ''} {reason or ''}"
+            id_hits = list(dict.fromkeys(
+                m.group(0) for m in re.finditer(r"(?<![A-Za-z0-9_])R\d+(?![A-Za-z0-9_])", id_text)
+            ))
+            uid = id_hits[0] if id_hits else str(path or "").split(".", 1)[0]
+            fact, req = req_lookup.get(uid, (None, None))
+            evidence = {
+                "requirement_id": uid,
+                "missing_speaker": str((req or {}).get("speaker") or ""),
+                "current_characters": list(_seq((raw_data or {}).get("characters"))),
+            }
+            if fact is not None:
+                evidence["fact_id"] = str(fact.get("id") or "")
+            legal = {"allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE["invalid_speaker"])}
+            if uid in req_lookup:
+                target_refs = {"requirement_ids": [uid]}
+        elif code in ("voice_unrepresentable", "voice_source_conflict", "BUDGET_INFEASIBLE"):
+            id_text = f"{path or ''} {reason or ''}"
+            ids = list(dict.fromkeys(
+                m.group(0) for m in re.finditer(r"(?<![A-Za-z0-9_])R\d+(?![A-Za-z0-9_])", id_text)
+            ))
+            picked_refs = list(dict.fromkeys(
+                picks_by_req.get(uid, "") for uid in ids if picks_by_req.get(uid, "") in menu
+            ))
+            group_bases = {r.split(".", 1)[0] for r in picked_refs if "." in r}
+            requirements_obj = {}
+            for uid in ids:
+                _fact, req = req_lookup.get(uid, (None, None))
+                if req is not None and str(req.get("anchor_id") or "") in menu:
+                    requirements_obj[uid] = Requirement(
+                        uid, Span(*menu[str(req["anchor_id"])]),
+                        str(req.get("delivery") or ""), str(req.get("speaker") or ""),
+                    )
+            merged_span = None
+            merged_sec = None
+            if picked_refs:
+                starts = [menu[r][0] for r in picked_refs]
+                ends = [menu[r][1] for r in picked_refs]
+                merged_span = Span(min(starts), max(ends))
+                merged_sec = round(float(_estimate_duration(novel[merged_span.start:merged_span.end])), 2)
+            evidence = {
+                "requirement_ids": ids,
+                "selected_refs": picked_refs,
+                "anchor_refs": [anchors_by_req.get(uid, "") for uid in ids],
+                "merged_sec": merged_sec,
+                "cap_sec": cap,
+            }
+            single_candidates = []
+            pair_candidates = []
+            resplit_required = code == "voice_unrepresentable"
+            if menu and picked_refs and merged_span is not None and ids:
+                needs_quote = any(
+                    (req_lookup.get(uid, (None, {}))[1].get("delivery") in (DELIVERY_SPOKEN, DELIVERY_INNER))
+                    for uid in ids
+                )
+                picked_set = set(picked_refs)
+                for key, (start, end) in menu.items():
+                    in_group = key.split(".", 1)[0] in group_bases
+                    in_sub = merged_span.start <= start < end <= merged_span.end
+                    if not (in_group or in_sub) or (len(picked_set) == 1 and key in picked_set):
+                        continue
+                    cand_span = Span(start, end)
+                    if float(_estimate_duration(novel[start:end])) > cap + 0.01:
+                        continue
+                    if needs_quote and not any(q.contains(cand_span) for q in quotes):
+                        continue
+                    single_candidates.append(key)
+                single_candidates.sort(key=lambda k: menu[k])
+                single_candidates = single_candidates[:6]
+                pairs = _legal_pair_candidates(
+                    novel, menu, requirements_obj, ids, span=merged_span,
+                    group_bases=group_bases,
+                    source_keys={key for uid in ids for key in fact_sources_by_req.get(uid, ())},
+                    needs_quote=needs_quote, quotes=quotes, cap=cap,
+                )
+                for left, right, _rel, _sync in pairs:
+                    if [left, right] not in pair_candidates:
+                        pair_candidates.append([left, right])
+            legal = {
+                "allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE.get(code, [])),
+                "single_candidates": single_candidates,
+                "legal_pair_candidates": pair_candidates,
+                "resplit_required": resplit_required,
+                "resplit_source_ids": [],
+            }
+            if resplit_required:
+                fact_ids = []
+                for uid in ids:
+                    fact, _req = req_lookup.get(uid, (None, None))
+                    fid = str((fact or {}).get("id") or "")
+                    if fid and fid not in fact_ids:
+                        fact_ids.append(fid)
+                for fid in fact_ids:
+                    fact_obj = next(
+                        (f for f in _seq((raw_data or {}).get("facts"))
+                         if isinstance(f, dict) and str(f.get("id") or "") == fid),
+                        None,
+                    )
+                    for ref in _seq((fact_obj or {}).get("source_ids")):
+                        if (isinstance(ref, str) and ref
+                                and ref not in legal["resplit_source_ids"]):
+                            legal["resplit_source_ids"].append(ref)
+                legal["resplit_source_ids"] = legal["resplit_source_ids"][:8]
+            target_refs = {"requirement_ids": ids, "menu_refs": picked_refs}
+        elif code in (
+            "voice_missing_anchor", "voice_quote_missing", "voice_owner_mismatch",
+            "voice_outside_fact", "voice_requirement_missing",
+        ):
+            id_text = f"{path or ''} {reason or ''}"
+            ids = list(dict.fromkeys(
+                m.group(0) for m in re.finditer(r"(?<![A-Za-z0-9_])R\d+(?![A-Za-z0-9_])", id_text)
+            ))
+            uid = ids[0] if ids else str(path or "")
+            _fact_obj, _req_obj = req_lookup.get(uid, (None, None))
+            selected_ref = (
+                picks_by_req.get(uid, "")
+                or raw_source_ids.get(uid, "")
+                or str((_req_obj or {}).get("source_id") or "")
+                or anchors_by_req.get(uid, "")
+            )
+            anchor_ref = anchors_by_req.get(uid, "")
+            evidence = {
+                "requirement_id": uid,
+                "anchor_ref": anchor_ref,
+                "selected_ref": selected_ref,
+            }
+            if code == "voice_missing_anchor" and anchor_ref in menu:
+                a_start, a_end = menu[anchor_ref]
+                anchor_sec = float(_estimate_duration(novel[a_start:a_end]))
+                if anchor_sec > cap + 0.01:
+                    evidence["anchor_overlong"] = True
+                    evidence["anchor_sec"] = round(anchor_sec, 2)
+                    evidence["cap_sec"] = cap
+                    resplit_refs = [anchor_ref]
+                    for ref in _seq((_fact_obj or {}).get("source_ids")):
+                        if isinstance(ref, str) and ref and ref not in resplit_refs:
+                            resplit_refs.append(ref)
+                    legal = {
+                        "allowed_ops": [
+                            "patch_requirements",
+                            "update_fact_sources",
+                            "resplit_affected_requirements",
+                        ],
+                        "resplit_required": True,
+                        "resplit_source_ids": resplit_refs[:8],
+                    }
+            if uid in req_lookup:
+                target_refs = {"requirement_ids": [uid]}
+        if evidence:
+            rec["evidence"] = evidence
+        if legal:
+            rec["legal_actions"] = legal
+        if target_refs:
+            rec["target_refs"] = target_refs
+        enriched = pvr.enrich_problem(
+            rec, raw_data, menu=menu, novel=novel, cap=cap,
         )
-        out.append(rec)
+        rendered = pvr.render_problem_reason(enriched)
+        if rendered and rendered != enriched.get("reason"):
+            enriched["reason"] = rendered
+            enriched["detail"] = rendered
+        out.append(enriched)
     return out
 
 
@@ -207,16 +601,20 @@ def _bind_structured_data(prepared) -> dict:
     }
 
 
-def _pick_issues(data, requirements, menu, novel, cap, facts):
+def _pick_issues(data, requirements, menu, novel, cap, facts, declared_req_ids=None):
     """Check every declared selection before compiling. Suggestions never change the lock."""
     quotes = [span for span, _ in quoted_ranges(novel)]
     context = {}
     for raw, fact in zip(data["facts"], facts, strict=True):
-        sources = source_union(novel, fact.sources, fact.uid)
+        try:
+            sources = source_union(novel, fact.sources, fact.uid)
+        except VoiceCompileError:
+            sources = None
         for q in raw["requirements"]:
             context[q["id"]] = (raw, q["anchor_id"], sources)
     issues = []
     seen = set()
+    declared = set(declared_req_ids or ())
 
     def location(ref):
         if ref not in menu:
@@ -227,7 +625,18 @@ def _pick_issues(data, requirements, menu, novel, cap, facts):
     for i, pick in enumerate(data["voice_picks"]):
         uid, ref = pick["requirement_id"], pick["source_id"]
         path = f"voice_picks[{i}]"
-        if uid not in requirements or uid in seen:
+        if uid not in requirements:
+            if uid in declared and uid not in seen:
+                seen.add(uid)
+                if ref not in menu:
+                    issues.append((
+                        "stage1_source_ref_invalid", path,
+                        f"requirement_id={uid} source_id={location(ref)}",
+                    ))
+                continue
+            issues.append(("invalid_requirement_ref", path, f"未知或重复 requirement_id={uid[:40]}"))
+            continue
+        if uid in seen:
             issues.append(("invalid_requirement_ref", path, f"未知或重复 requirement_id={uid[:40]}"))
             continue
         seen.add(uid)
@@ -243,7 +652,7 @@ def _pick_issues(data, requirements, menu, novel, cap, facts):
         if req.delivery == VISUAL:
             issues.append(("voice_owner_mismatch", path, detail + " visual 只绑定画面"))
             continue
-        if not any(span.contains(selected) for span in sources):
+        if sources is not None and not any(span.contains(selected) for span in sources):
             issues.append(("voice_outside_fact", path, detail + f" 选材超出事实 {fact['id']} 的完整来源"))
         if not outside and selected.contains(req.anchor):
             continue
@@ -253,6 +662,8 @@ def _pick_issues(data, requirements, menu, novel, cap, facts):
             valid_anchor = any(q.contains(req.anchor) for q in quotes)
             options = []
             for key in dict.fromkeys(fact["source_ids"]):
+                if key not in menu:
+                    continue
                 span = Span(*menu[key])
                 if valid_anchor and not span.contains(req.anchor):
                     continue
@@ -615,56 +1026,415 @@ def check_contract_event_order(contract):
     return issues
 
 
-def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False):
-    """Separate the source lock from the evidence actually sent to legacy carriers."""
-    _shape(data, FACT_SCHEMA["schema"], "stage1")
-    facts, requirements, statements = [], {}, {}
-    for f in data["facts"]:
-        obligations = []
+def _diag_label(value) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.strip() == value
+
+
+def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
+                     timing_failed=(), raw_data=None):
+    problems = _structured_problems(
+        issues, data if isinstance(data, dict) else None, menu, novel, cap,
+        raw_source_ids=_raw_source_id_map(raw_data),
+    )
+    checked_set = frozenset(checked)
+    unchecked_set = frozenset(x for x in unchecked if isinstance(x, str) and x)
+    timing_failed_set = frozenset(x for x in timing_failed if isinstance(x, str) and x)
+    return {
+        "prepared": prepared,
+        "issues": list(issues),
+        "problems": problems,
+        "checked_phases": checked_set,
+        "unchecked_req_ids": unchecked_set,
+        "coverage": {
+            "checked_phases": tuple(sorted(checked_set)),
+            "unchecked_req_ids": tuple(sorted(unchecked_set)),
+            "timing_failed_req_ids": tuple(sorted(timing_failed_set)),
+        },
+    }
+
+
+def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False,
+                    known_characters=None) -> dict:
+    """Collect every independently decidable Stage 1 problem in one pass.
+
+    Shape errors stay fail-closed and terminate immediately; otherwise fact /
+    selection / timing / post phases are all evaluated independently without
+    letting the first bad entry hide later defects.
+    """
+    raw_input = data
+    empty_source_entries: list[tuple[str, str, str, str]] = []
+    try:
+        data, contract_version = normalize_stage1_contract(
+            data, _collect_empty_sources=empty_source_entries,
+        )
+    except VoiceCompileError as exc:
+        issue = (exc.code, exc.path, str(exc))
+        return _diagnose_result(
+            None, [issue], raw_input, menu, novel, cap, {"shape"}, set(),
+            raw_data=raw_input,
+        )
+    issues = [(c, p, r) for c, p, r, _uid in empty_source_entries]
+    empty_source_rids = {uid for _c, _p, _r, uid in empty_source_entries if uid}
+    declaration_issues: list[tuple[str, str, str]] = []
+    unchecked: set[str] = set(empty_source_rids)
+    visual_bad_source_refs: set[tuple[str, str]] = set()
+    checked = {"shape", "facts", "picks"}
+
+    if contract_version == "v2.1":
+        for fact in raw_input.get("facts") or ():
+            fact_sources = []
+            for ref in fact.get("source_ids") or ():
+                if ref in menu:
+                    fact_sources.append(Span(*menu[ref]))
+            union_spans = None
+            if fact_sources:
+                try:
+                    union_spans = source_union(
+                        novel, tuple(fact_sources), str(fact.get("id") or ""),
+                    )
+                except VoiceCompileError:
+                    union_spans = None
+            for item in fact.get("requirements") or ():
+                # Non-visual requirements are fully validated by _pick_issues from
+                # the canonical picks derived by normalize_stage1_contract; only
+                # visual obligations (which never receive a pick) are checked here.
+                if item.get("delivery") != VISUAL:
+                    continue
+                uid = str(item.get("id") or "")
+                if uid in empty_source_rids:
+                    continue
+                source_ref = str(item.get("source_id") or "")
+                anchor_ref = str(item.get("anchor_id") or "")
+                if not source_ref or source_ref not in menu:
+                    issues.append((
+                        "stage1_source_ref_invalid", source_ref or uid,
+                        f"requirement_id={uid} source_id={source_ref!r} 非法或不属于原文菜单",
+                    ))
+                    visual_bad_source_refs.add((uid, source_ref))
+                    if uid:
+                        unchecked.add(uid)
+                    continue
+                selected = Span(*menu[source_ref])
+                if union_spans is not None and not any(s.contains(selected) for s in union_spans):
+                    issues.append((
+                        "voice_outside_fact", uid,
+                        f"requirement_id={uid} source_id={source_ref} 越出事实 {fact.get('id')} 的完整来源 "
+                        f"{list(fact.get('source_ids') or [])}",
+                    ))
+                if anchor_ref:
+                    if anchor_ref not in menu:
+                        issues.append((
+                            "stage1_source_ref_invalid", anchor_ref,
+                            f"义务 {uid} 引用未知锚点编号 {anchor_ref}",
+                        ))
+                        visual_bad_source_refs.add((uid, anchor_ref))
+                        if uid:
+                            unchecked.add(uid)
+                    elif not selected.contains(Span(*menu[anchor_ref])):
+                        issues.append((
+                            "voice_missing_anchor", uid,
+                            f"requirement_id={uid} anchor_id={anchor_ref} 显式锚点未落在 source_id={source_ref} 内",
+                        ))
+
+    characters = tuple(data["characters"])
+    characters_set = set(characters)
+    if not characters:
+        declaration_issues.append((
+            "stage1_characters_invalid", "characters", "characters 至少包含一个角色",
+        ))
+    if known_characters:
+        known_set = {str(c).strip() for c in known_characters if str(c).strip()}
+        if known_set:
+            for ci, cname in enumerate(characters):
+                if cname not in known_set:
+                    issues.append((
+                        "stage1_character_unknown", f"characters[{ci}]",
+                        f"角色「{cname}」不在已知角色名册中",
+                    ))
+
+    event_ids = set()
+    seen_summaries = set()
+    if not data["events"]:
+        declaration_issues.append(("stage1_events_invalid", "events", "events 必须为非空数组"))
+    for ei, ev in enumerate(data["events"]):
+        eid = ev["id"]
+        summary = ev["summary"]
+        if not eid:
+            declaration_issues.append(("stage1_events_invalid", f"events[{ei}].id", "事件 id 不能为空"))
+            continue
+        if eid in event_ids:
+            declaration_issues.append((
+                "stage1_events_invalid", f"events[{ei}].id", f"重复事件 id：{eid}",
+            ))
+            continue
+        event_ids.add(eid)
+        if summary and summary in seen_summaries:
+            issues.append((
+                "stage1_event_duplicate_summary", f"events[{ei}].summary",
+                f"事件 {eid} 的 summary 与前面的事件重复（分集事件归属会有歧义）",
+            ))
+        elif summary:
+            seen_summaries.add(summary)
+
+    typed_facts = []
+    requirements = {}
+    statements = {}
+    pick_facts = []
+    fact_ids: set[str] = set()
+    declared_req_ids: set[str] = set()
+    if not data["facts"]:
+        declaration_issues.append(("stage1_facts_invalid", "facts", "facts 必须为非空数组"))
+    for i, f in enumerate(data["facts"]):
+        path = f"facts[{i}]"
+        fid = str(f["id"])
+        if not _diag_label(fid) or fid in fact_ids:
+            declaration_issues.append(("invalid_fact", path, f"invalid_fact at {path}"))
+        else:
+            fact_ids.add(fid)
+        src_spans = []
+        src_ok = True
+        for ref in f["source_ids"]:
+            if ref not in menu:
+                issues.append((
+                    "stage1_source_ref_invalid", ref, f"{path}（事实 {fid}）引用未知来源编号 {ref}",
+                ))
+                src_ok = False
+                continue
+            src_spans.append(Span(*menu[ref]))
+        if not f["requirements"]:
+            declaration_issues.append(("missing_requirements", path, f"missing_requirements at {path}"))
+        req_objs = []
         for item in f["requirements"]:
-            uid = item["id"]
-            _check(uid not in requirements and item["statement"], "invalid_requirement", uid)
-            req = Requirement(uid, _span(item["anchor_id"], menu), item["delivery"], item["speaker"])
-            obligations.append(req)
-            requirements[uid] = req
-            statements[uid] = item["statement"]
-        facts.append(FactLock(f["id"], f["event_id"], f["claim"],
-                              tuple(_span(ref, menu) for ref in f["source_ids"]), tuple(obligations)))
-    issues = _pick_issues(data, requirements, menu, novel, cap, facts)
-    if issues:
-        raise PickErrors(issues, _structured_problems(issues, data, menu, novel, cap))
-    picks = []
+            uid = str(item["id"])
+            if not item["statement"]:
+                issues.append((
+                    "invalid_requirement", uid or path,
+                    f"invalid_requirement at {uid or path}",
+                ))
+            delivery = item["delivery"]
+            speaker = item["speaker"]
+            if not _diag_label(uid) or uid in declared_req_ids:
+                declaration_issues.append(("invalid_requirement", path, f"invalid_requirement at {path}"))
+            else:
+                declared_req_ids.add(uid)
+            if _diag_label(uid):
+                no_character = delivery in (VISUAL, DELIVERY_NARRATION)
+                speaker_ok = speaker == "" if no_character else (
+                    _diag_label(speaker) and speaker in characters_set
+                )
+                if not speaker_ok:
+                    declaration_issues.append((
+                        "invalid_speaker", uid, f"invalid_speaker at {uid}",
+                    ))
+            aref = item["anchor_id"]
+            if uid in empty_source_rids and not aref:
+                unchecked.add(uid)
+                continue
+            if aref not in menu:
+                if (uid, aref) not in visual_bad_source_refs:
+                    issues.append((
+                        "stage1_source_ref_invalid", aref,
+                        f"义务 {uid} 引用未知锚点编号 {aref}",
+                    ))
+                if uid:
+                    unchecked.add(uid)
+                continue
+            req = Requirement(uid, Span(*menu[aref]), delivery, speaker)
+            req_objs.append(req)
+            if _diag_label(uid) and uid not in requirements:
+                requirements[uid] = req
+                statements[uid] = item["statement"]
+        if str(f["event_id"]) not in event_ids:
+            declaration_issues.append((
+                "stage1_fact_event_missing", f"{path}.event_id",
+                f"{fid} 引用未知事件 {str(f['event_id'])}",
+            ))
+        if src_ok:
+            if req_objs:
+                fact_lock = FactLock(
+                    fid, str(f["event_id"]), str(f["claim"]), tuple(src_spans), tuple(req_objs),
+                )
+                typed_facts.append(fact_lock)
+                pick_facts.append(fact_lock)
+            else:
+                pick_facts.append(FactLock(
+                    fid, str(f["event_id"]), str(f["claim"]), tuple(src_spans), (),
+                ))
+        else:
+            for req in req_objs:
+                if _diag_label(req.uid):
+                    unchecked.add(req.uid)
+            pick_facts.append(FactLock(
+                fid, str(f["event_id"]), str(f["claim"]), (), tuple(req_objs),
+            ))
+
+    issues.extend(_pick_issues(
+        data, requirements, menu, novel, cap, pick_facts, declared_req_ids,
+    ))
+
+    collect_picks = []
     for pick in data["voice_picks"]:
         uid = pick["requirement_id"]
-        req = requirements[uid]
-        selected = _span(pick["source_id"], menu)
-        picks.append(VoicePick(selected, req.delivery, req.speaker, (uid,)))
-    try:
-        lock = compile_voice_units(
-            novel, source_revision=hashlib.sha256(novel.encode()).hexdigest(), facts=tuple(facts),
-            picks=tuple(picks), characters=tuple(data["characters"]), budget_max=budget, shot_cap=cap,
-        )
-    except VoiceTimingError as exc:
-        timing_issues = _timing_issues(exc, data, novel, menu, requirements)
-        raise PickErrors(timing_issues, _structured_problems(timing_issues, data, menu, novel, cap)) from exc
-    _check(any(u.delivery == DELIVERY_SPOKEN for u in lock.units), "plan_no_dialogue_lines", "voice_picks")
-    post_issues = check_voice_event_order(data["events"], lock.units)
+        ref = pick["source_id"]
+        if ref not in menu:
+            if _diag_label(uid):
+                unchecked.add(uid)
+            continue
+        req = requirements.get(uid)
+        collect_picks.append(VoicePick(
+            Span(*menu[ref]), req.delivery if req else "", req.speaker if req else "", (uid,),
+        ))
+
+    collected = collect_voice_compile_issues(
+        novel, source_revision=hashlib.sha256(novel.encode()).hexdigest(),
+        facts=tuple(typed_facts), picks=tuple(collect_picks),
+        characters=characters, budget_max=budget, shot_cap=cap,
+    )
+    unchecked |= set(collected.get("unchecked_req_ids") or ())
+    collected_checked = set(collected.get("checked_phases") or ())
+    if "timing" in collected_checked:
+        checked.add("timing")
+    route_covered = {
+        "invalid_requirement_ref", "voice_owner_mismatch", "voice_outside_fact",
+        "voice_quote_missing", "voice_missing_anchor", "voice_requirement_missing",
+        "voice_unrepresentable", "BUDGET_INFEASIBLE",
+    }
+    for issue in collected.get("issues") or ():
+        code, ipath, reason = issue
+        if code in route_covered:
+            continue
+        if code == "invalid_input" and not typed_facts:
+            continue
+        if ipath.startswith("picks["):
+            ipath = "voice_picks[" + ipath[len("picks["):]
+        issues.append((code, ipath, reason))
+    timing_error = collected.get("timing_error")
+    if timing_error is not None:
+        issues.extend(_timing_issues(timing_error, data, novel, menu, requirements))
+
+    units = tuple(collected.get("units") or ())
+    unit_req_ids = {uid for u in units for uid in (u.requirement_ids or ())}
+    non_visual_ids = {
+        str(item.get("id") or "")
+        for fact in data["facts"]
+        for item in fact["requirements"]
+        if item.get("delivery") != VISUAL and str(item.get("id") or "")
+    }
+    timing_failed_ids: set[str] = set()
+    if timing_error is not None:
+        for failed_run in getattr(timing_error, "failed", ()) or ():
+            failed_ids = failed_run[1] if len(failed_run) > 1 else ()
+            for uid in failed_ids or ():
+                if _diag_label(str(uid)):
+                    unchecked.add(str(uid))
+                    timing_failed_ids.add(str(uid))
+    order_complete = (
+        "timing" in collected_checked
+        and timing_error is None
+        and non_visual_ids <= unit_req_ids
+    )
+    if order_complete:
+        checked.add("post_order")
+        issues.extend(check_voice_event_order(data["events"], units))
+    problem_keys = {(code, path) for code, path, _ in issues}
+    for entry in declaration_issues:
+        key = (entry[0], entry[1])
+        if key not in problem_keys:
+            issues.append(entry)
+            problem_keys.add(key)
+    blocking_codes = {
+        "voice_contract_value",
+        "invalid_fact", "missing_sources", "missing_requirements", "invalid_requirement",
+        "invalid_source_span", "anchor_outside_fact", "invalid_speaker",
+        "stage1_source_ref_invalid",
+        "invalid_requirement_ref", "voice_owner_mismatch", "voice_outside_fact",
+        "voice_quote_missing", "voice_missing_anchor", "voice_requirement_missing",
+        "voice_event_conflict", "voice_source_conflict",
+    }
+    selection_complete = not any(code in blocking_codes for code, _, _ in issues)
+    if (selection_complete and timing_error is None
+            and "timing" in collected_checked):
+        checked.add("post_dialogue")
+        if not any(u.delivery == DELIVERY_SPOKEN for u in units):
+            issues.append((
+                "plan_no_dialogue_lines", "voice_picks", "plan_no_dialogue_lines at voice_picks",
+            ))
+
+    checked.add("post")
+    seen_fatal: set[str] = set()
     for idx, fv in enumerate(data["fatal_victims"]):
+        name = str(fv.get("name") or "").strip()
+        fv_event = str(fv.get("event_id") or "").strip()
+        if not name:
+            issues.append((
+                "stage1_fatal_victims_invalid",
+                f"stage1.fatal_victims[{idx}].name",
+                f"死亡记录 fatal_victims[{idx}] 缺少非空死亡人物 name；请按原文死亡依据填写明确死亡人物姓名",
+            ))
+        elif name in seen_fatal:
+            issues.append((
+                "stage1_fatal_victims_invalid",
+                f"stage1.fatal_victims[{idx}].name",
+                f"死亡角色重复声明：{name}",
+            ))
+        if name:
+            seen_fatal.add(name)
+        if fv_event not in event_ids:
+            issues.append((
+                "stage1_fatal_victims_invalid",
+                f"stage1.fatal_victims[{idx}].event_id",
+                f"死亡记录「{name or f'#{idx}'}」的 event_id={fv_event!r} 不在 events 编号集合中；请更正为合法事件编号",
+            ))
         has_ev_key = "evidence_id" in fv
         ev_ref = str(fv.get("evidence_id") or "").strip()
         if not ev_ref and (not allow_legacy_fatal or has_ev_key):
-            post_issues.append((
+            issues.append((
                 "death_evidence_missing",
                 f"stage1.fatal_victims[{idx}].evidence_id",
                 f"确定死亡者「{fv['name']}」缺少非空死亡依据 evidence_id；请从原文表填写致死过程或确认死亡的原文编号",
             ))
-        elif ev_ref:
-            _span(ev_ref, menu)
+        elif ev_ref and ev_ref not in menu:
+            issues.append((
+                "stage1_source_ref_invalid",
+                f"stage1.fatal_victims[{idx}].evidence_id",
+                f"确定死亡者「{fv['name']}」的死亡依据 evidence_id 引用未知编号 {ev_ref}；请修正为原文表合法编号",
+            ))
         fb_ref = str(fv.get("flashback_evidence_id") or "").strip()
-        if fb_ref:
-            _span(fb_ref, menu)
-    if post_issues:
-        raise PickErrors(post_issues, _structured_problems(post_issues, data, menu, novel, cap))
+        if fb_ref and fb_ref not in menu:
+            issues.append((
+                "stage1_source_ref_invalid",
+                f"stage1.fatal_victims[{idx}].flashback_evidence_id",
+                f"确定死亡者「{fv['name']}」的倒叙依据 flashback_evidence_id 引用未知编号 {fb_ref}；请修正为合法原文编号或清空为空串",
+            ))
+
+    if issues:
+        return _diagnose_result(
+            None, issues, data, menu, novel, cap, checked, unchecked,
+            timing_failed=timing_failed_ids, raw_data=raw_input,
+        )
+
+    picks = []
+    for pick in data["voice_picks"]:
+        uid = pick["requirement_id"]
+        req = requirements[uid]
+        picks.append(VoicePick(_span(pick["source_id"], menu), req.delivery, req.speaker, (uid,)))
+    try:
+        lock = compile_voice_units(
+            novel, source_revision=hashlib.sha256(novel.encode()).hexdigest(), facts=tuple(typed_facts),
+            picks=tuple(picks), characters=characters, budget_max=budget, shot_cap=cap,
+        )
+    except VoiceTimingError as exc:
+        timing_issues = _timing_issues(exc, data, novel, menu, requirements)
+        return _diagnose_result(
+            None, timing_issues, data, menu, novel, cap, checked, unchecked,
+            timing_failed=timing_failed_ids, raw_data=raw_input,
+        )
+    except VoiceCompileError as exc:
+        issue = (exc.code, exc.path, str(exc))
+        return _diagnose_result(
+            None, [issue], data, menu, novel, cap, checked, unchecked,
+            timing_failed=timing_failed_ids, raw_data=raw_input,
+        )
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}
     rows = []
     for f in lock.facts:
@@ -676,7 +1446,30 @@ def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False)
                              carrier_mode="visual" if visual else "voice", evidence_spans=texts))
     projected["facts"] = rows
     snapshot = json.loads(json.dumps(asdict(lock), ensure_ascii=False))
-    return Prepared(lock, projected, snapshot)
+    return {
+        "prepared": Prepared(lock, projected, snapshot),
+        "issues": [],
+        "problems": [],
+        "checked_phases": frozenset(checked),
+        "unchecked_req_ids": frozenset(unchecked),
+        "coverage": {
+            "checked_phases": tuple(sorted(checked)),
+            "unchecked_req_ids": tuple(sorted(unchecked)),
+            "timing_failed_req_ids": tuple(sorted(timing_failed_ids)),
+        },
+    }
+
+
+def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False, known_characters=None):
+    """Separate the source lock from the evidence actually sent to legacy carriers."""
+    diag = diagnose_stage1(
+        data, novel, menu, cap, budget,
+        allow_legacy_fatal=allow_legacy_fatal, known_characters=known_characters,
+    )
+    if diag["prepared"] is not None and not diag["issues"]:
+        return diag["prepared"]
+    issues = diag["issues"] or [("stage1_invalid", "", "Stage 1 诊断未通过")]
+    raise PickErrors(issues, diag["problems"], coverage=diag["coverage"])
 
 
 SEMANTIC_DIMENSIONS = ("source_to_fact", "fact_to_requirement", "requirement_to_carrier")
@@ -719,17 +1512,17 @@ SEMANTIC_REVIEW_PROMPT = """独立核验已编译的事实来源、必达义务�
 按三维度逐项对照本章原文与锁定记录，复核只针对影响剧情推进、因果转折、主体、受事、否定、条件、时间、说话人与载体准确性的实质缺口，装饰性环境描写与重复修饰维持原样：
 1. 维度 source_to_fact（原文 → 核心事实）：核对每条事实是否遗漏主线核心剧情（fact_omits_key_plot）、否定或条件极性（negation_polarity_error）、确定死亡依据（death_evidence_missing）。
 2. 维度 fact_to_requirement（核心事实 → 必达义务）：核对事实内义务是否遗漏关键信息（requirement_omits_key_obligation）、否定或条件极性（negation_polarity_error）、死亡依据（death_evidence_missing）；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息。
-3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致）、delivery_mode_mismatch（出口台词标 spoken，心里想法标 inner_monologue，叙述标 narration，纯可见动作标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖该义务核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。
+3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致）、delivery_mode_mismatch（出口台词标 spoken，心里想法标 inner_monologue，叙述标 narration，纯可见动作标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖该义务核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。若锁定记录附带 revision_diffs（修订前后对照），须逐项核对修订后的锚点、选材与义务表述是否完整保留原义务的关键结论、否定、条件、主体与因果借口。
 每条 finding 必须写全以下 7 个字段：
 dimension 取 source_to_fact / fact_to_requirement / requirement_to_carrier；
 code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attribution_error / delivery_mode_mismatch / anchor_omits_key_conclusion / negation_polarity_error / death_evidence_missing；
-fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；
+fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，source_to_fact 的 fact_omits_key_plot 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
 source_excerpt 为本章原文中逐字依据片段；reason 为缺陷说明；suggestion 为正向修订依据。
 全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
 {"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
 
 
-def semantic_review_packet(prepared, novel):
+def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
     claims = {row["id"]: row["claim"] for row in prepared.projected["facts"]}
     units_by_req = {}
@@ -752,12 +1545,15 @@ def semantic_review_packet(prepared, novel):
             source_texts=[novel[s.start:s.end] for s in f.sources],
             requirements=reqs,
         ))
-    return dict(
+    packet = dict(
         characters=list(prepared.projected["characters"]),
         events=list(prepared.projected["events"]),
         fatal_victims=list(prepared.projected["fatal_victims"]),
         facts=facts,
     )
+    if revision_diffs:
+        packet["revision_diffs"] = list(revision_diffs)
+    return packet
 
 
 def _normalized_excerpt_text(text) -> str:
@@ -768,8 +1564,18 @@ def _protocol_issue(path: str, reason: str):
     return (SEMANTIC_PROTOCOL_ERROR, path, reason)
 
 
+class _SemanticFindingMessage(str):
+    """String finding message carrying the verbatim source_excerpt as structured data."""
+
+    def __new__(cls, value: str, source_excerpt: str = ""):
+        obj = super().__new__(cls, value)
+        obj.source_excerpt = source_excerpt
+        return obj
+
+
 def _semantic_finding_errors(item: dict, facts: dict, req_owner: dict,
-                             normalized_novel: str | None) -> list[str]:
+                             normalized_novel: str | None, *,
+                             raw_novel: str | None = None) -> list[str]:
     errors: list[str] = []
     for field in SEMANTIC_FINDING_FIELDS:
         if field not in item:
@@ -778,6 +1584,7 @@ def _semantic_finding_errors(item: dict, facts: dict, req_owner: dict,
     code = item.get("code")
     fact_id = item.get("fact_id")
     requirement_id = item.get("requirement_id")
+    chapter_omission = dimension == "source_to_fact" and code == "fact_omits_key_plot"
     if "dimension" in item and dimension not in SEMANTIC_DIMENSIONS:
         errors.append(f"dimension={dimension!r} 不属于 {list(SEMANTIC_DIMENSIONS)}")
     if "code" in item and code not in SEMANTIC_ISSUE_CODES:
@@ -789,16 +1596,25 @@ def _semantic_finding_errors(item: dict, facts: dict, req_owner: dict,
     ):
         errors.append(f"code={code} 与 dimension={dimension} 不匹配")
     if "fact_id" in item:
-        if not isinstance(fact_id, str) or not fact_id.strip():
-            errors.append("fact_id 须为非空锁定事实编号")
+        if not isinstance(fact_id, str):
+            errors.append("fact_id 须为字符串")
+        elif fact_id != fact_id.strip():
+            errors.append("fact_id 不得包含首尾空白")
+        elif not fact_id:
+            if not chapter_omission:
+                errors.append("fact_id 须为非空锁定事实编号")
         elif fact_id not in facts:
             errors.append(f"fact_id={fact_id!r} 不在锁定事实集合中")
     if "requirement_id" in item:
         if not isinstance(requirement_id, str):
             errors.append("requirement_id 须为字符串")
+        elif requirement_id != requirement_id.strip():
+            errors.append("requirement_id 不得包含首尾空白")
         elif not requirement_id:
             if dimension in ("fact_to_requirement", "requirement_to_carrier"):
                 errors.append(f"维度 {dimension} 须填写非空 requirement_id")
+        elif chapter_omission and isinstance(fact_id, str) and not fact_id:
+            errors.append("整章整事实遗漏 finding 的 requirement_id 须为空字符串")
         elif requirement_id not in req_owner:
             errors.append(f"requirement_id={requirement_id!r} 不在锁定义务集合中")
         elif isinstance(fact_id, str) and fact_id in facts and req_owner[requirement_id] != fact_id:
@@ -809,10 +1625,15 @@ def _semantic_finding_errors(item: dict, facts: dict, req_owner: dict,
         value = item.get(field)
         if not isinstance(value, str) or not value.strip():
             errors.append(f"{field} 须为非空字符串")
-    if isinstance(item.get("source_excerpt"), str) and item["source_excerpt"].strip() and normalized_novel is not None:
-        excerpt = _normalized_excerpt_text(item["source_excerpt"])
-        if not excerpt or excerpt not in normalized_novel:
-            errors.append("source_excerpt 不在本章原文中")
+    if isinstance(item.get("source_excerpt"), str) and item["source_excerpt"].strip():
+        raw_excerpt = item["source_excerpt"].strip()
+        if raw_novel is not None:
+            if raw_excerpt not in raw_novel:
+                errors.append("source_excerpt 须为本章原文中的逐字片段")
+        elif normalized_novel is not None:
+            excerpt = _normalized_excerpt_text(raw_excerpt)
+            if not excerpt or excerpt not in normalized_novel:
+                errors.append("source_excerpt 不在本章原文中")
     return errors
 
 
@@ -834,6 +1655,7 @@ def validate_semantic_findings(findings, prepared, *, novel_text=None):
         return []
     facts = {f.uid: f for f in prepared.lock.facts}
     req_owner = {q.uid: f.uid for f in prepared.lock.facts for q in f.requirements}
+    raw_novel = novel_text if isinstance(novel_text, str) else None
     normalized_novel = (
         _normalized_excerpt_text(novel_text) if isinstance(novel_text, str) else None
     )
@@ -846,7 +1668,9 @@ def validate_semantic_findings(findings, prepared, *, novel_text=None):
                 path, f"语义复核条目格式无效（期望对象，实际为 {type(item).__name__}）",
             ))
             continue
-        errors = _semantic_finding_errors(item, facts, req_owner, normalized_novel)
+        errors = _semantic_finding_errors(
+            item, facts, req_owner, normalized_novel, raw_novel=raw_novel,
+        )
         if errors:
             protocol.append(_protocol_issue(path, "；".join(errors)))
             continue
@@ -855,13 +1679,15 @@ def validate_semantic_findings(findings, prepared, *, novel_text=None):
         fact_id = str(item["fact_id"])
         requirement_id = str(item["requirement_id"])
         target = requirement_id or fact_id
+        if not target and dimension == "source_to_fact" and code == "fact_omits_key_plot":
+            target = "chapter"
         reason = str(item["reason"]).strip()
         suggestion = str(item["suggestion"]).strip()
         excerpt = str(item["source_excerpt"]).strip()
         full_msg = (
             f"[{dimension}/{code}] {reason}。原文依据：「{excerpt}」。修订依据：{suggestion}"
         )
-        issues.append((code, target, full_msg))
+        issues.append((code, target, _SemanticFindingMessage(full_msg, source_excerpt=excerpt)))
     if protocol:
         return protocol
     return issues
@@ -957,31 +1783,55 @@ def _covering_menu_refs(anchor, menu):
     return [ref for _, _, ref in matches]
 
 
-def bind(data, prepared, menu, novel, *, normalizations=None):
-    """Two-phase declared-index binder: separate existence/duplicate/missing/order/event/type/joint coverage."""
-    _shape(data, BEAT_SCHEMA["schema"], "stage2")
-    locked_facts = {f.uid for f in prepared.lock.facts}
+def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
+    """Collect every independently determinable Stage 2 binding issue in one pass.
+
+    Structural key/type failures are gathered per beat and the business checks
+    still run over all usable fields, including beats after a malformed one.
+    An unknown ``source_id`` only skips span-coordinate comparisons; all other
+    binding/order/mount/hook checks continue.  The returned ``fill`` is a
+    best-effort merge input used by downstream diagnostic layers.
+    """
+    issues = list(_collect_shape_issues(data, BEAT_SCHEMA["schema"], "stage2"))
+    shape_bad = bool(issues)
     _bind_cap = None
     try:
         from step01_script_gen.plan_feasibility import active_shot_cap
         _bind_cap = active_shot_cap()
     except Exception:  # noqa: BLE001 - cap only feeds evidence text
         _bind_cap = None
-    if data["unsupported_fact_ids"]:
-        bad_ids = [fid for fid in data["unsupported_fact_ids"] if fid not in locked_facts]
+    if not isinstance(data, dict):
+        return {
+            "issues": issues,
+            "problems": _structured_problems(
+                issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
+            ) if issues else [],
+            "fill": None,
+            "hard_error": None,
+        }
+    locked_facts = {f.uid for f in prepared.lock.facts}
+    unsupported = data.get("unsupported_fact_ids")
+    valid_unsupported = False
+    if isinstance(unsupported, list) and unsupported:
+        bad_ids = [
+            fid for fid in unsupported if not (isinstance(fid, str) and fid in locked_facts)
+        ]
         if bad_ids:
-            _issues = [(
+            issues.append((
                 "stage2_unsupported_fact_id_invalid",
                 "unsupported_fact_ids",
                 f"unsupported_fact_ids 含未知编号 {bad_ids}；合法事实编号：{', '.join(sorted(locked_facts))}，全部支持填 []",
-            )]
-            raise PickErrors(
-                _issues,
-                _structured_problems(
-                    _issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
-                ),
-            )
-        raise VoiceCompileError("voice_contract_unsupported", ",".join(data["unsupported_fact_ids"])[:180])
+            ))
+        else:
+            valid_unsupported = True
+    if not shape_bad and valid_unsupported:
+        joined = ",".join(str(fid) for fid in unsupported)[:180]
+        return {
+            "issues": [],
+            "problems": [],
+            "fill": None,
+            "hard_error": {"code": "voice_contract_unsupported", "path": joined},
+        }
     refs = {q.uid: [] for f in prepared.lock.facts for q in f.requirements}
     req_meta = {q.uid: (f.event_id, q.delivery, q.speaker, q.anchor)
                 for f in prepared.lock.facts for q in f.requirements}
@@ -993,39 +1843,62 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
     legal_spoken_vids = [f"V{u.sequence}" for u in prepared.lock.units if u.delivery == DELIVERY_SPOKEN]
     events = {e["id"] for e in prepared.projected["events"]}
     death_spans = {}
+    known_fatal_names = set()
     for fv in prepared.projected.get("fatal_victims") or []:
+        if isinstance(fv, dict) and isinstance(fv.get("name"), str) and fv["name"]:
+            known_fatal_names.add(fv["name"])
         ev_ref = fv.get("evidence_id")
         if ev_ref and ev_ref in menu:
             fb_ref = fv.get("flashback_evidence_id")
             fb_span = Span(*menu[fb_ref]) if fb_ref and fb_ref in menu else None
             death_spans[fv["name"]] = (fv["event_id"], Span(*menu[ev_ref]), ev_ref, fb_span)
-    lines, narrations, beats, deaths, issues = [], [], [], [], []
+    lines, narrations, beats, deaths = [], [], [], []
     seen_voice_pos = {}
     declared_voices = []
     declared_visuals = set()
+    visual_declared_at = {}
     mounted_spoken = {}
-    for i, b in enumerate(data["shot_beats"], 1):
+    raw_beats = data.get("shot_beats")
+    beat_items = raw_beats if isinstance(raw_beats, list) else []
+    fill_beats_ok = isinstance(raw_beats, list)
+
+    def _text(value):
+        return value if isinstance(value, str) else ""
+
+    for i, b in enumerate(beat_items, 1):
+        if not isinstance(b, dict):
+            beats.append(dict(
+                event_id="", text="", purpose="", source="", carrier="画面", speaker="",
+            ))
+            continue
         path = f"shot_beats[{i-1}]"
-        if b["event_id"] not in events or not b["text"] or not b["purpose"]:
+        b_event = _text(b.get("event_id"))
+        b_text = _text(b.get("text"))
+        b_purpose = _text(b.get("purpose"))
+        b_source_id = _text(b.get("source_id"))
+        b_voice_id = _text(b.get("voice_id"))
+        raw_visual_ids = b.get("visual_ids") if isinstance(b.get("visual_ids"), list) else []
+        raw_fatal = b.get("fatal_victims") if isinstance(b.get("fatal_victims"), list) else []
+        if b_event not in events or not b_text or not b_purpose:
             issues.append((
                 "stage2_beat_invalid",
                 path,
-                f"字段 event_id={b['event_id']!r}（合法范围：{', '.join(sorted(events))}），text 与 purpose 须非空",
+                f"字段 event_id={b_event!r}（合法范围：{', '.join(sorted(events))}），text 与 purpose 须非空",
             ))
         span = None
         source = ""
-        if b["source_id"] not in menu:
+        if b_source_id not in menu:
             issues.append((
                 "stage2_beat_source_invalid",
                 f"{path}.source_id",
-                f"source_id={b['source_id']!r} 不在原文表中；请选用原文表 @编号",
+                f"source_id={b_source_id!r} 不在原文表中；请选用原文表 @编号",
             ))
         else:
-            span = Span(*menu[b["source_id"]])
+            span = Span(*menu[b_source_id])
             source = novel[span.start:span.end]
         speaker, carrier = "", "画面"
         beat_unit = None
-        vid = b["voice_id"]
+        vid = b_voice_id
         if vid:
             if vid not in unit_by_vid:
                 issues.append((
@@ -1044,11 +1917,11 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                 beat_unit = u
                 seen_voice_pos[vid] = i
                 declared_voices.append((i, path, vid, u))
-                if b["event_id"] in events and b["event_id"] != u.event_id:
+                if b_event in events and b_event != u.event_id:
                     issues.append((
                         "voice_event_conflict",
                         f"{path}.event_id",
-                        f"voice_id={vid} 属于事件 {u.event_id}，当前 event_id={b['event_id']!r}；请将本拍归入 {u.event_id}",
+                        f"voice_id={vid} 属于事件 {u.event_id}，当前 event_id={b_event!r}；请将本拍归入 {u.event_id}",
                     ))
                 if u.delivery != DELIVERY_SPOKEN:
                     narrations.append({"text": u.text, "source": u.text})
@@ -1062,7 +1935,10 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     refs[uid].append(f"B{i}/{carrier}")
         beat_visual_candidates = []
         seen_in_beat = set()
-        for uid in b["visual_ids"]:
+        for raw_uid in raw_visual_ids:
+            if not isinstance(raw_uid, str):
+                continue
+            uid = raw_uid
             if uid not in visuals and beat_unit is not None and uid in beat_unit.requirement_ids:
                 if isinstance(normalizations, list):
                     normalizations.append(dict(
@@ -1085,16 +1961,24 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                         f"visual_ids 错误值 {uid!r} 不存在；合法 visual_ids：{', '.join(legal_visual_ids) or '无'}",
                     ))
                 continue
-            declared_visuals.add(uid)
-            v_ev, v_anchor = visuals[uid]
-            if v_ev != b["event_id"]:
+            if uid in seen_in_beat:
                 issues.append((
                     "visual_binding_invalid",
                     f"{path}.visual_ids",
-                    f"视觉义务 {uid} 属于事件 {v_ev}，当前拍 event_id={b['event_id']!r}；请移至事件 {v_ev} 的节拍",
+                    f"视觉义务 {uid} 在 B{i} 内重复填入 visual_ids，同一节拍只能绑定一次",
                 ))
-            elif refs[uid] or uid in seen_in_beat:
-                prev_loc = ",".join(refs[uid]) if refs[uid] else f"B{i}/画面"
+                continue
+            declared_visuals.add(uid)
+            v_ev, v_anchor = visuals[uid]
+            if v_ev != b_event:
+                issues.append((
+                    "visual_binding_invalid",
+                    f"{path}.visual_ids",
+                    f"视觉义务 {uid} 属于事件 {v_ev}，当前拍 event_id={b_event!r}；请移至事件 {v_ev} 的节拍",
+                ))
+            elif uid in visual_declared_at:
+                prev_beat = visual_declared_at[uid]
+                prev_loc = ",".join(refs[uid]) if refs[uid] else f"B{prev_beat}/画面"
                 issues.append((
                     "visual_binding_invalid",
                     f"{path}.visual_ids",
@@ -1102,6 +1986,7 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                 ))
             else:
                 seen_in_beat.add(uid)
+                visual_declared_at[uid] = i
                 beat_visual_candidates.append((uid, v_anchor))
         if beat_visual_candidates:
             legal_sources = {uid: _covering_menu_refs(v_anchor, menu) for uid, v_anchor in beat_visual_candidates}
@@ -1122,7 +2007,7 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                         f"{path}.visual_ids",
                         f"视觉义务 {uids_str} 无共同来源交集，无法由单拍单个 source_id 同时覆盖；请拆分为独立节拍分别绑定（{per_item}）",
                     ))
-                elif span is not None and b["source_id"] in common_sources:
+                elif span is not None and b_source_id in common_sources:
                     for uid, _ in beat_visual_candidates:
                         refs[uid].append(f"B{i}/画面")
                 elif span is not None:
@@ -1130,8 +2015,22 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     issues.append((
                         "visual_binding_invalid",
                         f"{path}.visual_ids",
-                        f"本拍 source_id={b['source_id']}[{span.start}:{span.end}] 未同时覆盖视觉义务 {uids_str}；共同合法来源：{', '.join(common_sources[:3])}",
+                        f"本拍 source_id={b_source_id}[{span.start}:{span.end}] 未同时覆盖视觉义务 {uids_str}；共同合法来源：{', '.join(common_sources[:3])}",
                     ))
+                else:
+                    uids_str = "、".join(uid for uid, _ in beat_visual_candidates)
+                    issues.append((
+                        "visual_binding_invalid",
+                        f"{path}.visual_ids",
+                        f"本拍 source_id={b_source_id!r} 不在原文表中，无法覆盖视觉义务 {uids_str} 的锚点；请改选覆盖锚点的原文表编号",
+                    ))
+                    for uid, _ in beat_visual_candidates:
+                        if not legal_sources[uid]:
+                            issues.append((
+                                "visual_binding_invalid",
+                                f"{path}.visual_ids",
+                                f"视觉义务 {uid} 的锚点在原文表中没有可覆盖来源",
+                            ))
             else:
                 uid, v_anchor = beat_visual_candidates[0]
                 if span is not None and not span.contains(v_anchor):
@@ -1140,23 +2039,53 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     issues.append((
                         "visual_binding_invalid",
                         f"{path}.visual_ids",
-                        f"视觉义务 {uid} 锚点 [{v_anchor.start}:{v_anchor.end}] 未被本拍 source_id={b['source_id']}[{span.start}:{span.end}] 覆盖；请改选覆盖该锚点的原文表编号{hint}",
+                        f"视觉义务 {uid} 锚点 [{v_anchor.start}:{v_anchor.end}] 未被本拍 source_id={b_source_id}[{span.start}:{span.end}] 覆盖；请改选覆盖该锚点的原文表编号{hint}",
                     ))
                 elif span is not None:
                     refs[uid].append(f"B{i}/画面")
-        for victim_name in b["fatal_victims"]:
+                else:
+                    issues.append((
+                        "visual_binding_invalid",
+                        f"{path}.visual_ids",
+                        f"本拍 source_id={b_source_id!r} 不在原文表中，无法覆盖视觉义务 {uid} 的锚点；请改选覆盖锚点的原文表编号",
+                    ))
+                    if not legal_sources[uid]:
+                        issues.append((
+                            "visual_binding_invalid",
+                            f"{path}.visual_ids",
+                            f"视觉义务 {uid} 的锚点在原文表中没有可覆盖来源",
+                        ))
+        for victim_name in raw_fatal:
+            if not isinstance(victim_name, str):
+                continue
+            if victim_name not in known_fatal_names:
+                issues.append((
+                    "stage2_fatal_victim_unknown",
+                    f"{path}.fatal_victims",
+                    f"死亡节拍 B{i} 绑定了未锁定死亡角色「{victim_name}」；合法死亡角色：{', '.join(sorted(known_fatal_names)) or '无'}",
+                ))
+                continue
             if victim_name in death_spans and span is not None:
                 d_ev, d_span, d_ref, fb_span = death_spans[victim_name]
-                if b["event_id"] == d_ev and span.end <= d_span.start and not (fb_span is not None and span.contains(fb_span)):
+                if b_event == d_ev and span.end <= d_span.start and not (fb_span is not None and span.contains(fb_span)):
                     issues.append((
                         "stage2_fatal_beat_premature",
                         f"{path}.fatal_victims",
-                        f"角色「{victim_name}」在事件 {d_ev} 内死亡绑定过早：本拍 source_id={b['source_id']}[{span.start}:{span.end}] 早于死亡依据 {d_ref}[{d_span.start}:{d_span.end}]；请改绑至覆盖或晚于死亡依据的节拍",
+                        f"角色「{victim_name}」在事件 {d_ev} 内死亡绑定过早：本拍 source_id={b_source_id}[{span.start}:{span.end}] 早于死亡依据 {d_ref}[{d_span.start}:{d_span.end}]；请改绑至覆盖或晚于死亡依据的节拍",
                     ))
-        beats.append(dict(event_id=b["event_id"], text=b["text"], purpose=b["purpose"],
+            elif victim_name in death_spans and span is None:
+                d_ev, _d_span, d_ref, _fb_span = death_spans[victim_name]
+                issues.append((
+                    "stage2_fatal_beat_source_invalid",
+                    f"{path}.fatal_victims",
+                    f"角色「{victim_name}」（事件 {d_ev}）的死亡节拍 source_id={b_source_id!r} 不在原文表中，无法核验与死亡依据 {d_ref} 的时间顺序；请改选覆盖或晚于死亡依据的原文表编号",
+                ))
+        beats.append(dict(event_id=b_event, text=b_text, purpose=b_purpose,
                           source=source, carrier=carrier, speaker=speaker))
-        deaths.extend(dict(name=n, beat_index=i) for n in b["fatal_victims"])
-    issues.extend(check_beat_event_order(prepared.projected["events"], data["shot_beats"]))
+        deaths.extend(
+            dict(name=n, beat_index=i) for n in raw_fatal if isinstance(n, str)
+        )
+    issues.extend(check_beat_event_order(prepared.projected["events"], beat_items))
     max_seq = 0
     max_vid = ""
     max_beat = 0
@@ -1186,7 +2115,8 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                 uid,
                 f"视觉义务 {uid}（事件 {v_ev}，锚点 [{v_anchor.start}:{v_anchor.end}]）未在任何节拍 visual_ids 中绑定",
             ))
-    hooks = data["hook_voice_ids"]
+    raw_hooks = data.get("hook_voice_ids")
+    hooks = [h for h in raw_hooks if isinstance(h, str)] if isinstance(raw_hooks, list) else []
     seen_hooks = set()
     for vid in hooks:
         if vid in seen_hooks:
@@ -1218,17 +2148,34 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
                     "hook_voice_ids",
                     f"hook_voice_ids 错误值 {vid!r} 不存在；合法 spoken 编号：{', '.join(legal_spoken_vids) or '无'}，若无需指定对白则填 []",
                 ))
-    if issues:
-        raise PickErrors(
-            issues,
-            _structured_problems(
-                issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
-            ),
+    fill = None
+    if fill_beats_ok:
+        fill = dict(
+            shot_beats=beats,
+            dialogue_lines=lines,
+            narration_lines=narrations,
+            beat_fatal_victims=deaths,
+            end_hook=_text(data.get("end_hook")),
+            hook_spoken=[mounted_spoken[v] for v in hooks if v in mounted_spoken],
+            fact_bindings=[dict(fact_id=k, carriers=v) for k, v in refs.items()],
         )
-    return dict(shot_beats=beats, dialogue_lines=lines, narration_lines=narrations,
-                beat_fatal_victims=deaths, end_hook=data["end_hook"],
-                hook_spoken=[mounted_spoken[v] for v in hooks],
-                fact_bindings=[dict(fact_id=k, carriers=v) for k, v in refs.items()])
+    problems = (
+        _structured_problems(
+            issues, _bind_structured_data(prepared), menu, novel, _bind_cap, owner="stage2",
+        ) if issues else []
+    )
+    return {"issues": issues, "problems": problems, "fill": fill, "hard_error": None}
+
+
+def bind(data, prepared, menu, novel, *, normalizations=None):
+    """Two-phase declared-index binder: separate existence/duplicate/missing/order/event/type/joint coverage."""
+    result = bind_diagnostics(data, prepared, menu, novel, normalizations=normalizations)
+    if result["issues"]:
+        raise PickErrors(result["issues"], result["problems"])
+    hard = result["hard_error"]
+    if hard:
+        raise VoiceCompileError(hard["code"], hard["path"])
+    return result["fill"]
 
 
 def attach(plan, stage1, stage2, prepared, cap, budget):

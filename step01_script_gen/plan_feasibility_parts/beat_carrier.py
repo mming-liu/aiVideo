@@ -518,18 +518,10 @@ def apply_voice_order_projection(plan) -> tuple:
                   "mapping": {str(o): _old_to_new[o] for o in _new_order}}
 
 
-_NON_VISUAL_FACT_MARKERS = (
-    "期满", "考中", "未婚", "已婚", "多年", "自幼", "实则", "暗中",
-    "假装", "谎称", "心想", "心中", "暗自", "以为", "得知", "听说",
-    "暴富", "接掌家业", "真实身份", "隐瞒身份",
-    # General habitual / past-history / negation / exception markers that
-    # cannot be conveyed solely by a single silent shot's visual/motion text.
-    "从不", "从未", "从来", "向来", "一向", "素来", "以往", "此前",
-    "曾经", "破例", "头一回", "第一次", "唯一一次", "并非", "其实", "原来",
-)
-
-
 def is_pure_visual_fact_infeasible(claim: str) -> bool:
-    """Single source of truth: whether a claim cannot be conveyed by pure visual carrier alone."""
-    text = str(claim or "")
-    return any(m in text for m in _NON_VISUAL_FACT_MARKERS)
+    """No lexical/keyword veto decides carrier feasibility.
+
+    Visual semantic sufficiency is owned by independent semantic review; this
+    compatibility helper never rejects a claim by surface wording.
+    """
+    return False

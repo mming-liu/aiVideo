@@ -2924,11 +2924,8 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
             kinds = {str(c.get("kind") or "") for c in carriers}
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])
-            from step01_script_gen.plan_feasibility import is_pure_visual_fact_infeasible
 
             pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
-            pure_visual = bool(kinds) and not (kinds & {_FC_DIALOGUE, _FC_NARRATION})
-            unexpressible_visual = pure_visual and is_pure_visual_fact_infeasible(claim)
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
             shot_ids = [s.get("index") for s in delivered
@@ -2938,17 +2935,15 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                 message=(
                     f"必达信息 F{pos + 1}（{claim[:26]}…）声明由 {labels} 承载，"
                     f"但交付镜头 {shot_ids} 的指定载体没有充分的画面/播出正文证据。"
-                    + ("该事实含抽象/多段背景信息，纯画面载体无法单独表达，须回规划层改配旁白/对白。"
-                       if unexpressible_visual else
-                       "修法：让承载镜头的画面描述或实际发声窗口表达这条"
-                       "信息，或把承载改指向真正表达它的镜头。")),
+                    "修法：让承载镜头的画面描述或实际发声窗口表达这条"
+                    "信息，或把承载改指向真正表达它的镜头；语义充分性由语义复核归因。"),
                 shot_id=primary.get("index") if isinstance(primary, dict) else None,
                 entity_id=fact_uids[pos], field_path=field_path,
                 evidence=("承载=%s；交付镜头=%s；实际载体=%s"
                           % (labels, shot_ids, "｜".join(carrier_texts)[:100]))[:200],
                 related_shot_ids=shot_ids,
                 repair_targets=targets,
-                repairable=bool(targets) and not pure_voice and not unexpressible_visual))
+                repairable=bool(targets) and not pure_voice))
     return issues
 
 

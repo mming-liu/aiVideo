@@ -537,6 +537,7 @@ def test_r9_1_1_wp3_rejects_raw_planning_issue_without_return_path_on_direct_rep
         "shot_id": 1,
         "related_shot_ids": [1],
         "repair_targets": [{"shot_id": "1", "field_path": "motion_desc"}],
+        "repairable": False,
         "source_revision": "rev-raw-f3",
     }
     raw_f3.pop("return_path", None)

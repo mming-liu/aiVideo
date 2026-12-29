@@ -295,11 +295,11 @@ def _fixed_patch(fixture):
     return {
         "replace_facts": [{
             "id": "F3", "event_id": "E1",
-            "claim": "钟表匠交代校准怀表并核对齿轮。", "source_ids": [quote_ref],
+            "claim": "钟表匠交代校准怀表并核对齿轮与修理单据。", "source_ids": [quote_ref],
             "requirements": [
                 {"id": "R3", "statement": "校准怀表游丝并核对齿轮库存。", "anchor_id": alts[0],
                  "delivery": "spoken", "speaker": "钟表匠"},
-                {"id": "R4", "statement": "核对齿轮库存。", "anchor_id": alts[0],
+                {"id": "R4", "statement": "按姓氏与日期登记修理单据。", "anchor_id": alts[0],
                  "delivery": "spoken", "speaker": "钟表匠"},
             ],
         }],
@@ -413,6 +413,7 @@ def test_c2_3_local_revision_fixes_single_fact_and_keeps_protected_byte_identica
     svc = _Svc([baseline, patch, _build_voice_stage2(prepared, fixture["menu"])])
     res = lw.generate_lightweight_outline_result(
         fixture["novel"], service=svc, budget_max=BUDGET,
+        semantic_reviewer=lambda packet: [],
     )
     assert res["executable"] is True, res.get("failure")
     assert [str((r.json_schema or {}).get("name") or "") for r in svc.requests] == [
@@ -453,6 +454,7 @@ def test_c2_4_local_revision_guards_rollback_and_no_progress(chat_env):
     # 2) Omitting affected F3 (delete fact attempt) -> fact_deleted.
     deleted = _fixed_patch(fixture)
     deleted["replace_facts"] = []
+    deleted["replace_voice_picks"] = []
     with pytest.raises(pvr.LocalRevisionError) as exc_deleted:
         pvr.apply_local_patch(baseline, deleted, **kwargs)
     assert exc_deleted.value.code == "local_revision_fact_deleted"
@@ -729,8 +731,19 @@ def test_p0_2_extract_stable_refs_no_reason_bleed_or_event_spread():
         baseline, menu=fixture["menu"], novel=fixture["novel"], cap=CAP,
     )
     assert explicit["stable_refs"]["fact_ids"] == ["F3"]
-    assert set(explicit["stable_refs"]["requirement_ids"]) == {"R3", "R4"}
+    assert explicit["target_refs"]["requirement_ids"] == ["R3"]
+    assert explicit["stable_refs"]["requirement_ids"] == ["R3"]
+    assert "R4" in explicit["dependencies"]["sibling_req_ids"]
     assert "R1" not in explicit["stable_refs"]["requirement_ids"]
+    r4_problem = pvr.enrich_problem(
+        {
+            "code": "speaker_attribution_error", "owner": "stage1", "path": "",
+            "reason": "F3 的 R4 问题",
+            "stable_refs": {"fact_ids": ["F3"], "requirement_ids": ["R4"]},
+        },
+        baseline, menu=fixture["menu"], novel=fixture["novel"], cap=CAP,
+    )
+    assert pvr.canonical_ref_key(explicit) != pvr.canonical_ref_key(r4_problem)
 
     order_problem = pvr.enrich_problem(
         {

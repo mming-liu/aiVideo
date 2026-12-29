@@ -159,7 +159,7 @@ def test_entry_voice_lock_and_source_projection(records):
             production.admit_production_plan(bad, novel)
 
 
-@pytest.mark.parametrize("case", ["missing", "unknown", "wrong_span", "wrong_speaker", "silent"])
+@pytest.mark.parametrize("case", ["missing", "unknown", "wrong_span", "wrong_speaker", "bad_anchor"])
 def test_reject_before_fill(records, case):
     novel, first, _ = _case()
     if case == "missing":
@@ -171,8 +171,7 @@ def test_reject_before_fill(records, case):
     elif case == "wrong_speaker":
         first["facts"][0]["requirements"][1]["speaker"] = "旁人"
     else:
-        first["facts"][0]["requirements"][2]["delivery"] = "visual"
-        first["voice_picks"].pop(0)
+        first["facts"][0]["requirements"][2]["anchor_id"] = "@9999"
     result, svc = _run(novel, first, first)
     assert not result["executable"] and svc.schemas == [route.FACT_SCHEMA["name"]] * 2
 
@@ -247,10 +246,15 @@ def test_atomic_quote_pick_feedback_and_split_recovery(records, delivery, fix_pi
     if not fix_pick:
         bad["voice_picks"][0]["source_id"] = action
     before = copy.deepcopy(bad)
-    result, svc = _run(novel, bad, first, second)
+    result, svc = _run(novel, bad, first, second, semantic_reviewer=lambda packet: [])
     assert result["executable"] and bad == before
     codes = [p["code"] for p in records[0]["problems_out"]]
-    assert codes == ["voice_missing_anchor" if fix_pick else "voice_quote_missing", "voice_requirement_missing"]
+    expected = ["voice_missing_anchor" if fix_pick else "voice_quote_missing", "voice_requirement_missing"]
+    assert codes[:2] == expected
+    if not fix_pick:
+        assert "voice_unrepresentable" in codes[2:]
+    else:
+        assert codes == expected
     retry = svc.requests[1].user_prompt.split("[voice_", 1)[1]
     assert "requirement_id=B" in retry and "锚点在引语外" in retry
     assert f"anchor_id={action}[" in retry and f"source_id={speech if fix_pick else action}[" in retry
@@ -357,7 +361,8 @@ def test_pick_outside_fact_reported_alongside_missing_pick(records):
     result, svc = _run(novel, first, first)
     assert not result["executable"]
     issues = records[0]["problems_out"]
-    assert [p["code"] for p in issues] == ["voice_outside_fact", "voice_requirement_missing"]
+    assert [p["code"] for p in issues][:2] == ["voice_outside_fact", "voice_requirement_missing"]
+    assert "voice_unrepresentable" in [p["code"] for p in issues][2:]
     retry = svc.requests[1].user_prompt
     assert "requirement_id=A" in retry and f"anchor_id={part}[" in retry and "C  narration" in retry
 
@@ -1147,7 +1152,7 @@ def test_t1_overlap_merge_feedback_candidates_sync_guidance_and_round2_convergen
         hook_voice_ids=[],
     )
 
-    result, svc = _run(novel, round1, round2, stage2)
+    result, svc = _run(novel, round1, round2, stage2, semantic_reviewer=lambda packet: [])
     assert result["executable"], result.get("failure")
     assert len(svc.requests) == 3
     assert records[0]["problems_out"][0]["code"] == "voice_unrepresentable"
@@ -1481,7 +1486,7 @@ def _sem_reject_finding(reason="名册内说话人归属与本镜来源不符", 
 
 def _det_invalid_stage1(first):
     bad = copy.deepcopy(first)
-    bad["characters"] = ["旁人"]
+    bad["facts"][0]["requirements"][1]["speaker"] = "旁人"
     return bad
 
 
@@ -1589,8 +1594,10 @@ def test_r12_sem_reselect_llm_scenario3_reselect_broken_deterministic_stops(reco
     monkeypatch.setenv(route.SEMANTIC_REVIEW_ENV, "1")
     novel, first, second = _case()
     bad = _det_invalid_stage1(first)
+    broken_roster = copy.deepcopy(first)
+    broken_roster["characters"] = ["旁人"]
     reject_review = {"findings": [_sem_reject_finding()]}
-    result, svc = _run(novel, bad, first, reject_review, bad, {"findings": []}, second)
+    result, svc = _run(novel, bad, first, reject_review, broken_roster, {"findings": []}, second)
     assert result["executable"] is False
     assert result["failure"]["code"] == "stage1_lock_invalid"
     assert len(svc.requests) == 4
@@ -1603,7 +1610,8 @@ def test_r12_sem_reselect_llm_scenario3_reselect_broken_deterministic_stops(reco
     assert records[-1]["stage"] == "stage1_lock"
     assert records[-1]["stage_attempt"] == 3
     assert records[-1]["next_action"] == "stop"
-    assert "invalid_speaker" in result["acceptance"]["codes"]
+    assert "local_revision_protected_mutated" in result["acceptance"]["codes"]
+    assert "invalid_speaker" not in result["acceptance"]["codes"]
 
 
 def test_r12_sem_reselect_callable_scenario3_reselect_broken_deterministic_stops(records):

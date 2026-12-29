@@ -526,14 +526,13 @@ def test_rule_stage2_cannot_split_locked_speech_at_comma(rounds):
     assert "stage2_illegal_voice_split" in {p["code"] for p in rounds[1]["problems_out"]}
 
 
-def test_rule_abstract_claim_cannot_escape_with_visual_mode(rounds):
+def test_rule_abstract_claim_visual_mode_has_no_keyword_gate():
     draft, _, _ = _rule_case()
     visual = copy.deepcopy(draft)
     visual["facts"][0]["carrier_mode"] = "visual"
-    svc = _Svc([draft, visual])
-    res = lw.generate_lightweight_outline_result(_RULE_NOVEL, service=svc, budget_max=600)
-    assert not res["executable"] and svc.schemas == [STAGE1_SCHEMA_NAME] * 2
-    assert "carrier_visual_infeasible" in res["acceptance"]["codes"]
+    locked, probs = lpt.validate_stage1_lock(visual, _RULE_NOVEL, shot_cap=15)
+    assert locked is not None and probs == []
+    assert "carrier_visual_infeasible" not in {p["code"] for p in probs}
 
 
 def test_rule_retries_without_a_parsed_draft_and_archives_failed_request(rounds):

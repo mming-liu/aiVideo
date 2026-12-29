@@ -182,12 +182,18 @@ def test_overlapping_choices_preserve_union_and_related_facts():
     reject("voice_source_conflict", text, [facts[0], replace(facts[1], event_id="elsewhere")], picks)
 
 
-def test_visual_only_cannot_replace_history_or_negation():
+def test_visual_only_has_no_keyword_gate_and_still_checks_anchor():
+    for text in ("此前从未有船获准通行。", "从前没有船获准通行。"):
+        span = Span(0, len(text))
+        fact = FactLock("f", "e", text, (span,), (Requirement("r", span, "visual"),))
+        lock = compile_case(text, [fact], [])
+        assert lock.units == () and lock.total_sec == 0
     text = "此前从未有船获准通行。"
     span = Span(0, len(text))
-    fact = FactLock("f", "e", text, (span,), (Requirement("r", span, "visual"),))
-    reject("carrier_visual_infeasible", text, [fact], [])
-    spoken = replace(fact, requirements=(Requirement("r", span, "narration"),))
+    spoken = replace(
+        FactLock("f", "e", text, (span,), (Requirement("r", span, "visual"),)),
+        requirements=(Requirement("r", span, "narration"),),
+    )
     reject("voice_missing_anchor", text, [spoken],
            [VoicePick(Span(text.index("有船"), span.end), "narration", "", ("r",))])
 
