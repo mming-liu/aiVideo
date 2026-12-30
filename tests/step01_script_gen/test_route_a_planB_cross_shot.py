@@ -856,11 +856,17 @@ def test_exp3_ch01_106_misaligned_spoken_ranges_reject_wrong_range_proof(monkeyp
     combined72 = entry72["omitted_before"] + entry72["omitted_after"]
     assert combined71.strip(), entry71
     assert combined72.strip(), entry72
+    anchor71_text = novel[4672:4721]
+    anchor72_text = novel[4721:4756]
+    assert anchor71_text + anchor72_text == unit.text
 
-    wrong_range = _spoken_proof(
-        entry71, "R71",
-        excerpt="你们来的正好，去把公子的马车赶到水边来，我和听香姑娘要扶公子马上回城。",
-    )
+    # P2-1 contract: a spoken proof excerpt must fall inside its
+    # requirement.anchor subrange, not merely somewhere in unit.text.
+    wrong_excerpt = "你们来的正好，去把公子的马车赶到水边来，我和听香姑娘要扶公子马上回城。"
+    assert wrong_excerpt in unit.text
+    assert wrong_excerpt not in anchor71_text
+    assert wrong_excerpt in anchor72_text
+    wrong_range = _spoken_proof(entry71, "R71", excerpt=wrong_excerpt)
     wrong_outcome = route.evaluate_semantic_review_payload(
         {
             "findings": [],
@@ -907,12 +913,21 @@ def test_exp3_ch01_106_misaligned_spoken_ranges_reject_wrong_range_proof(monkeyp
     aligned_checks = _spoken_checks(aligned_packet)
     aligned71 = _check_entry(aligned_checks, "R71", text=aligned_unit.text, speaker="张十三")
     aligned72 = _check_entry(aligned_checks, "R72", text=aligned_unit.text, speaker="张十三")
+    aligned_anchor71_text = novel[4672:4721]
+    aligned_anchor72_text = novel[4721:4756]
+    assert aligned_anchor71_text + aligned_anchor72_text == aligned_unit.text
+    aligned71_excerpt = "且慢，我刚刚收到城里传来的消息"
+    aligned72_excerpt = "去把公子的马车赶到水边来"
+    assert aligned71_excerpt in aligned_anchor71_text and aligned71_excerpt in aligned_unit.text
+    assert aligned72_excerpt in aligned_anchor72_text and aligned72_excerpt in aligned_unit.text
+    assert aligned71_excerpt not in aligned_anchor72_text
+    assert aligned72_excerpt not in aligned_anchor71_text
     passed = route.evaluate_semantic_review_payload(
         {
             "findings": [],
             "spoken_proofs": [
-                _spoken_proof(aligned71, "R71", excerpt="且慢，我刚刚收到城里传来的消息"),
-                _spoken_proof(aligned72, "R72", excerpt="去把公子的马车赶到水边来"),
+                _spoken_proof(aligned71, "R71", excerpt=aligned71_excerpt),
+                _spoken_proof(aligned72, "R72", excerpt=aligned72_excerpt),
             ],
         },
         aligned_prepared, novel_text=novel,
@@ -1039,19 +1054,19 @@ def _exp4_fixtures():
     return [
         pytest.param(
             novel_over, menu_over, stage_over, BUDGET, "voice_unrepresentable",
-            {"min_merged_sec": CAP}, id="overlong_no_natural_cut",
+            {"min_merged_sec": CAP, "unsolvable": True}, id="overlong_no_natural_cut",
         ),
         pytest.param(
             novel_anchor, menu_anchor, stage_anchor, BUDGET, "anchor_outside_fact",
-            {}, id="anchor_outside_fact",
+            {"repairable": True}, id="anchor_outside_fact",
         ),
         pytest.param(
             novel_nonquote, menu_nonquote, stage_nonquote, BUDGET, "voice_quote_missing",
-            {}, id="non_quote_spoken",
+            {"repairable": True}, id="non_quote_spoken",
         ),
         pytest.param(
             novel_budget, menu_budget, stage_budget, 1.0, "BUDGET_INFEASIBLE",
-            {}, id="budget_overflow",
+            {"unsolvable": True}, id="budget_overflow",
         ),
     ]
 
@@ -1077,6 +1092,31 @@ def test_exp4_no_solution_structured_diagnostics_without_blind_retry(
     assert "R1" in refs.get("requirement_ids", []) or "R1" in (problem.get("path") or "")
     if "min_merged_sec" in extra:
         assert float(problem["evidence"]["merged_sec"]) > extra["min_merged_sec"]
+    if extra.get("repairable"):
+        allowed = set(problem["legal_actions"]["allowed_ops"])
+        if expected_code == "anchor_outside_fact":
+            # The repairable anchor error must expose both the fix ops and the
+            # fact-scoped quote candidate diagnostic (no legal candidate outside it).
+            assert {"update_fact_sources", "patch_requirements"} <= allowed
+            anchor_problems = [p for p in diag["problems"] if p.get("code") == "anchor_outside_fact"]
+            assert anchor_problems and "update_fact_sources" in (
+                anchor_problems[0].get("legal_actions", {}).get("allowed_ops") or []
+            )
+            quote_problems = [p for p in diag["problems"] if p.get("code") == "voice_missing_anchor"]
+            assert quote_problems, diag["problems"]
+            quote_evidence = quote_problems[0].get("evidence") or {}
+            assert quote_evidence.get("anchor_outside_quote") is True
+            quote_legal = quote_problems[0].get("legal_actions") or {}
+            assert quote_legal.get("single_candidates") == []
+            assert quote_legal.get("legal_pair_candidates") == []
+        else:
+            assert expected_code == "voice_quote_missing"
+            assert {"update_fact_sources", "patch_requirements"} <= allowed
+            evidence = problem.get("evidence") or {}
+            assert evidence.get("no_candidate_reason") == "no_quote_in_fact_sources"
+            assert evidence.get("quote_candidates_in_fact") == []
+            carrier_recheck = str(evidence.get("carrier_recheck") or "")
+            assert "narration" in carrier_recheck and "patch_requirements" in carrier_recheck
 
     _enable_planb(monkeypatch)
     payloads = [copy.deepcopy(stage1) for _ in range(3)]
@@ -1084,7 +1124,6 @@ def test_exp4_no_solution_structured_diagnostics_without_blind_retry(
     result = lw.generate_lightweight_outline_result(
         novel, service=service, budget_max=budget,
     )
-    assert len(service.requests) == 1, [req.json_schema.get("name") for req in service.requests]
     assert result.get("executable") is False and result.get("plan") is None
     failure = result.get("failure") or {}
     failure_codes = {problem.get("code") for problem in failure.get("problems") or []}
@@ -1094,6 +1133,22 @@ def test_exp4_no_solution_structured_diagnostics_without_blind_retry(
         if item.get("code") == expected_code:
             assert item.get("legal_actions", {}).get("allowed_ops")
             assert item.get("target_refs") is not None
+    if extra.get("unsolvable"):
+        # Only physically/contractually unsolvable drafts must stop before any
+        # blind retry; repairable drafts may use a repair round below.
+        assert len(service.requests) == 1, [
+            req.json_schema.get("name") for req in service.requests
+        ]
+    else:
+        assert extra.get("repairable")
+        revision = result.get("revision") or {}
+        # A repairable draft keeps its repair opportunity, and identical repeats
+        # are stopped by the no-progress fuse instead of looping blindly.
+        assert len(service.requests) == revision.get("calls") == 2, revision
+        assert len(service.requests) < len(payloads), revision
+        assert revision.get("stop_reason") == "stagnation_identical_outcome", revision
+        stop = revision.get("stop_evidence") or {}
+        assert stop.get("rejection_code") == "local_revision_no_progress", stop
 
 
 # ---------------------------------------------------------------------------
@@ -1179,24 +1234,36 @@ def test_neg2_different_speakers_cannot_merge_cross_shot_unit(monkeypatch):
     assert caught.value.code == "voice_source_conflict"
 
 
+def test_neg2_same_speaker_overlapping_picks_legal_control(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    text = "甲说：“你先走我随后就到”"
+    start = text.index("你先走")
+    end = text.index("”")
+    whole = Span(start, end)
+    reqs = (
+        Requirement("R1", Span(start, start + 3), "spoken", "甲"),
+        Requirement("R2", Span(start + 3, end), "spoken", "甲"),
+    )
+    fact = FactLock("F1", "E1", "甲连续发言。", (Span(0, len(text)),), reqs)
+    picks = (
+        VoicePick(whole, "spoken", "甲", ("R1",)),
+        VoicePick(whole, "spoken", "甲", ("R2",)),
+    )
+    lock = compile_voice_units(
+        text, source_revision=sha256(text.encode("utf-8")).hexdigest(),
+        facts=(fact,), picks=picks, characters=("甲",),
+        budget_max=120.0, shot_cap=CAP,
+    )
+    assert len(lock.units) == 1
+    assert lock.units[0].text == "你先走我随后就到"
+    assert set(lock.units[0].requirement_ids) == {"R1", "R2"}
+
+
 # ---------------------------------------------------------------------------
 # Neg-3: cross-quote merge must fail closed
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("separator", [
-    "”，停了一下又说：“",
-    "”“",
-])
-def test_neg3_cross_quote_merge_rejected(monkeypatch, separator):
-    monkeypatch.setenv(PLANB_ENV, "1")
-    q1 = (
-        "我们先去北门附近仔细查看现场情况并记录所有到港船只的编号与人员信息"
-        "同时核对值班记录"
-    )
-    q2 = (
-        "然后再回到值班室整理材料并把今天的检查结果向主管完整汇报一遍"
-        "最后签字确认"
-    )
+def _cross_quote_case(separator, q1, q2):
     text = "甲说：“" + q1 + separator + q2 + "”"
     start = text.index(q1)
     end = text.index(q2) + len(q2)
@@ -1206,12 +1273,120 @@ def test_neg3_cross_quote_merge_rejected(monkeypatch, separator):
         (Requirement("R1", Span(start, start + 4), "spoken", "甲"),),
     )
     pick = VoicePick(span, "spoken", "甲", ("R1",))
-    with pytest.raises(VoiceCompileError):
+    return text, fact, pick
+
+
+@pytest.mark.parametrize("separator", [
+    "”，停了一下又说：“",
+    "”“",
+])
+def test_neg3_short_cross_quote_merge_rejected_with_explicit_code(monkeypatch, separator):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    q1 = "先去北门查看现场情况"
+    q2 = "再回值班室整理材料"
+    text, fact, pick = _cross_quote_case(separator, q1, q2)
+    # Below the 15s cap, so timing cannot mask the same-closed-quote guard.
+    assert float(_estimate_duration(text)) <= CAP
+    with pytest.raises(VoiceCompileError) as caught:
         compile_voice_units(
             text, source_revision=sha256(text.encode("utf-8")).hexdigest(),
             facts=(fact,), picks=(pick,), characters=("甲",),
             budget_max=120.0, shot_cap=CAP,
         )
+    assert caught.value.code
+    assert caught.value.code != "voice_unrepresentable"
+    assert caught.value.path
+
+
+@pytest.mark.parametrize("separator", [
+    "”，停了一下又说：“",
+    "”“",
+])
+def test_neg3_long_cross_quote_never_generates_cross_shot_spans(monkeypatch, separator):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    q1 = (
+        "我们先去北门附近仔细查看现场情况并记录所有到港船只的编号与人员信息"
+        "同时核对值班记录"
+    )
+    q2 = (
+        "然后再回到值班室整理材料并把今天的检查结果向主管完整汇报一遍"
+        "最后签字确认"
+    )
+    text, fact, pick = _cross_quote_case(separator, q1, q2)
+    assert float(_estimate_duration(text)) > CAP
+    try:
+        lock = compile_voice_units(
+            text, source_revision=sha256(text.encode("utf-8")).hexdigest(),
+            facts=(fact,), picks=(pick,), characters=("甲",),
+            budget_max=120.0, shot_cap=CAP,
+        )
+    except VoiceCompileError as caught:
+        assert caught.code
+        return
+    assert not any(getattr(unit, "cross_shot_spans", None) for unit in lock.units), (
+        "cross-quote merge must never be authorized as cross_shot_spans"
+    )
+    pytest.fail("cross-quote merge must fail closed instead of compiling")
+
+
+def test_neg3_same_closed_quote_legal_control(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    quote = "先去北门查看现场情况，再回值班室整理材料。"
+    text = "甲说：“" + quote + "”"
+    start = text.index(quote)
+    end = start + len(quote)
+    fact = FactLock(
+        "F1", "E1", "甲说明查看与整理安排。", (Span(0, len(text)),),
+        (Requirement("R1", Span(start, start + 4), "spoken", "甲"),),
+    )
+    pick = VoicePick(Span(start, end), "spoken", "甲", ("R1",))
+    lock = compile_voice_units(
+        text, source_revision=sha256(text.encode("utf-8")).hexdigest(),
+        facts=(fact,), picks=(pick,), characters=("甲",),
+        budget_max=120.0, shot_cap=CAP,
+    )
+    assert len(lock.units) == 1
+    unit = lock.units[0]
+    assert unit.text == quote
+    assert unit.delivery == "spoken" and unit.speaker == "甲"
+    assert not getattr(unit, "cross_shot_spans", None)
+
+
+def _direct_sentence_split_plan():
+    """Batch 0-legal frozen plan with a sentence-end legal split (no Batch 2 fields)."""
+    quote = (
+        "值班员先逐项核对到港货船的登记编号与箱体封条编号并记录核验结果。"
+        "随后按照货单检查箱内货物种类数量以及外包装完好情况并交由仓库主管复核签字归档。"
+    )
+    spans = _assert_cross_shot_spans(
+        quote, pf.find_legal_split(quote, cap=CAP, source_spans=True),
+    )
+    assert len(spans) >= 2
+    plan = {
+        "main_events": ["值班员说明港口核验流程"],
+        "required_facts": [],
+        "shot_beats": ["节拍：核对货物｜载体：台词1"],
+        "dialogue_lines": [quote],
+        "narration_lines": [],
+        "hook_spoken": [],
+        "lightweight_plan": {"contract_version": "lightweight_outline.v1"},
+        "voice_units": [{
+            "unit_uid": "d01",
+            "source_kind": "novel_speech",
+            "echo_text": quote,
+            "speaker": "值班员",
+            "voice_delivery": "spoken",
+        }],
+        "speech": {
+            "schema": speech.SCHEMA,
+            "version": speech.CONTRACT_VERSION,
+            "voices": {"D1": {"voice_delivery": "spoken", "unit_uid": "d01"}},
+        },
+    }
+    rows = authoring.authoring_voice_index(plan)
+    assert len(rows) == 1 and rows[0]["id"] == "D1"
+    assert _pairs(rows[0]["legal_split_spans"]) == spans
+    return plan, quote, spans, {row["id"]: row for row in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -1219,26 +1394,20 @@ def test_neg3_cross_quote_merge_rejected(monkeypatch, separator):
 # ---------------------------------------------------------------------------
 
 def test_neg4_cross_timeline_cross_shot_voice_rejected(monkeypatch):
-    menu = _run_menu(ANON_NOVEL_24)
-    ref = _menu_ref(ANON_NOVEL_24, menu, ANON_QUOTE_24)
-    stage1 = _single_spoken_stage1(
-        ref, "值班员",
-        "值班员说明港口逐项核对货船登记、货物与人员并交由主管复核签字归档。",
-        "值班员说明仓库核验记录流程。",
-    )
-    plan, _result, _service = _run_two_stage_plan(monkeypatch, ANON_NOVEL_24, stage1)
-    spans = _pairs(_voice_row(plan, ANON_QUOTE_24)["legal_split_spans"])
-    same = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
+    monkeypatch.setenv(PLANB_ENV, "1")
+    plan, quote, spans, _voices = _direct_sentence_split_plan()
+    same = _director_ir(plan, "值班员", spans, quote)
     compiled = compile_chapter(same, plan)
-    assert compiled["shots"]
+    assert len(compiled["shots"]) == len(spans)
     timelines = [None, "past"] + [None] * (len(spans) - 2)
-    bad = _director_ir(plan, "值班员", spans, ANON_QUOTE_24, timelines=timelines)
+    bad = _director_ir(plan, "值班员", spans, quote, timelines=timelines)
+    assert bad["shots"][1]["timeline"] == "past"
     with pytest.raises(SpatialIrError) as caught:
         compile_chapter(bad, plan)
-    assert caught.value.code
-    assert ("TIMELINE" in caught.value.code.upper()
-            or "SPEECH" in caught.value.code.upper()
-            or "时间线" in str(caught.value))
+    # Batch 3 must reject the cross-timeline split with a timeline-specific
+    # code, not any broad SPEECH_* error.
+    assert caught.value.code == "SPEECH_TIMELINE_MISMATCH"
+    assert caught.value.path
 
 
 # ---------------------------------------------------------------------------
@@ -1278,28 +1447,24 @@ def test_neg5_degenerate_cross_shot_spans_rejected(monkeypatch):
 
 
 def test_neg5_non_adjacent_split_shots_with_blank_middle_fail_closed(monkeypatch):
-    menu = _run_menu(ANON_NOVEL_24)
-    ref = _menu_ref(ANON_NOVEL_24, menu, ANON_QUOTE_24)
-    stage1 = _single_spoken_stage1(
-        ref, "值班员",
-        "值班员说明港口逐项核对货船登记、货物与人员并交由主管复核签字归档。",
-        "值班员说明仓库核验记录流程。",
-    )
-    plan, _result, _service = _run_two_stage_plan(monkeypatch, ANON_NOVEL_24, stage1)
-    spans = _pairs(_voice_row(plan, ANON_QUOTE_24)["legal_split_spans"])
+    monkeypatch.setenv(PLANB_ENV, "1")
+    plan, quote, spans, voices = _direct_sentence_split_plan()
     assert len(spans) >= 2
+    legal = _director_ir(plan, "值班员", spans, quote)
+    assert not voice_assignment_issues(legal, voices)
+    compiled = compile_chapter(legal, plan)
+    assert len(compiled["shots"]) == len(spans)
     # Keep the authorized text spans but interleave a silent/blank shot between
     # the first two parts, so the windows are no longer on adjacent shots.
-    ir = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
-    shots = ir["shots"]
-    silent = copy.deepcopy(shots[0])
+    silent = copy.deepcopy(legal["shots"][0])
     silent.pop("speech", None)
     silent["frames"]["first"]["visual_note"] = "空镜停顿。"
     silent["frames"]["last"]["visual_note"] = "空镜停顿。"
-    ir["shots"] = [shots[0], silent, *shots[1:]]
-    with pytest.raises(SpatialIrError) as caught:
-        compile_chapter(ir, plan)
-    assert caught.value.code
+    ir = copy.deepcopy(legal)
+    ir["shots"] = [legal["shots"][0], silent, *legal["shots"][1:]]
+    issues = voice_assignment_issues(ir, voices)
+    assert any(issue["code"] == "SPEECH_SPLIT_MISMATCH"
+               and issue["path"] == "speech.D1" for issue in issues), issues
 
 
 def test_neg5_empty_or_blank_spoken_proofs_rejected(monkeypatch):
@@ -1327,6 +1492,28 @@ def test_neg5_empty_or_blank_spoken_proofs_rejected(monkeypatch):
             payload, prepared, novel_text=novel,
         )
         assert outcome["protocol_errors"] and not outcome["is_legal_empty"], payload
+
+
+def test_neg5_legacy_voice_spans_contiguous_legal_control():
+    plan = {
+        "narration_lines": [{"text": "测试文本", "source": "测试文本", "fact_refs": []}],
+        "dialogue_lines": [],
+        "shot_beats": ["B1：远景｜载体：旁白1", "B2：近景"],
+        "voice_spans": {"N1": ["1", "2"]},
+    }
+    shots = [
+        {"index": 1, "duration": 5.0, "narration_segment": "测试文本",
+         "plan_refs": {"beats": ["B1"], "lines": []}},
+        {"index": 2, "duration": 5.0, "narration_segment": "",
+         "plan_refs": {"beats": ["B2"], "lines": []}},
+    ]
+    units = pf.voice_units(plan, shots)
+    assert len(units) == 1
+    unit = units[0]
+    assert unit["id"] == "N1"
+    assert unit["text"] == "测试文本"
+    assert unit["shot_indexes"] == ["1", "2"]
+    assert unit["start_shot"] == "1" and unit["end_shot"] == "2"
 
 
 def test_neg5_legacy_voice_spans_degenerate_inputs_still_rejected():
