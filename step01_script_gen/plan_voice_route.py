@@ -727,7 +727,8 @@ def _in_fact_quote_candidates(
         text = novel[span.start:span.end]
         if not norm_carrier_text(text):
             continue
-        if float(_estimate_duration(text)) <= cap + 0.01:
+        feasible, _ = _voice_feasibility(novel, span, DELIVERY_SPOKEN, cap, quotes=quotes)
+        if feasible:
             options.append(key)
     if req_anchor is not None:
         options.sort(key=lambda k: (
@@ -761,6 +762,7 @@ class _StructuredIssueMessage(str):
         candidate_defects: dict | None = None,
         source_excerpt: str = "",
         dimension: str = "",
+        field: str = "",
     ):
         obj = super().__new__(cls, value)
         obj.requirement_id = str(requirement_id or "")
@@ -772,6 +774,7 @@ class _StructuredIssueMessage(str):
         obj.candidate_defects = candidate_defects
         obj.source_excerpt = str(source_excerpt or "")
         obj.dimension = str(dimension or "")
+        obj.field = str(field or "")
         return obj
 
 
@@ -1013,6 +1016,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
         )
         msg_pick_status = str(getattr(reason, "pick_status", "") or "")
         msg_conflict_sources = tuple(getattr(reason, "conflict_sources", ()) or ())
+        msg_field = str(getattr(reason, "field", "") or "")
         if code == "invalid_speaker":
             uid = resolved_ids[0] if resolved_ids else str(path or "").split(".", 1)[0]
             fact, req = req_lookup.get(uid, (None, None))
@@ -1350,7 +1354,12 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                     req_anchor_span is not None
                     and any(src.contains(req_anchor_span) for src in non_quote_spans)
                 )
-                if anchor_in_fact:
+                anchor_feasible = False
+                if anchor_in_fact and req_anchor_span is not None:
+                    anchor_feasible, _ = _voice_feasibility(
+                        novel, req_anchor_span, req_delivery, cap, quotes=quotes,
+                    )
+                if anchor_in_fact and not anchor_feasible:
                     resplit_refs = [effective_anchor_ref]
                     for ref in _seq((_fact_obj or {}).get("source_ids")):
                         if isinstance(ref, str) and ref and ref not in resplit_refs:
@@ -1371,6 +1380,17 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
             if valid_ids:
                 uid = valid_ids[0]
                 evidence = {"requirement_id": uid}
+                field_name = msg_field
+                if not field_name:
+                    if code == "anchor_outside_fact":
+                        field_name = "anchor_id"
+                    elif (
+                        code == "stage1_source_ref_invalid"
+                        and pick_selected_ref
+                    ):
+                        field_name = "source_id"
+                if field_name:
+                    evidence["field"] = field_name
                 pick_entry = pick_index.get(uid)
                 eff_status = msg_pick_status or (pick_entry["status"] if pick_entry else "")
                 eff_conflicts = (
@@ -1489,7 +1509,9 @@ def _pick_issues(data, requirements, menu, novel, cap, facts, declared_req_ids=N
         if ref not in menu:
             issues.append((
                 "stage1_source_ref_invalid", path,
-                _StructuredIssueMessage(detail, requirement_id=uid, pick_source_id=ref),
+                _StructuredIssueMessage(
+                    detail, requirement_id=uid, pick_source_id=ref, field="source_id",
+                ),
             ))
             return
         selected = Span(*menu[ref])
@@ -2295,7 +2317,11 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
                 if not source_ref or source_ref not in menu:
                     issues.append((
                         "stage1_source_ref_invalid", source_ref or uid,
-                        f"requirement_id={uid} source_id={source_ref!r} 非法或不属于原文菜单",
+                        _StructuredIssueMessage(
+                            f"requirement_id={uid} source_id={source_ref!r} 非法或不属于原文菜单",
+                            requirement_id=uid, pick_source_id=source_ref,
+                            field="source_id",
+                        ),
                     ))
                     visual_bad_source_refs.add((uid, source_ref))
                     if uid:
@@ -2312,7 +2338,10 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
                     if anchor_ref not in menu:
                         issues.append((
                             "stage1_source_ref_invalid", anchor_ref,
-                            f"义务 {uid} 引用未知锚点编号 {anchor_ref}",
+                            _StructuredIssueMessage(
+                                f"义务 {uid} 引用未知锚点编号 {anchor_ref}",
+                                requirement_id=uid, field="anchor_id",
+                            ),
                         ))
                         visual_bad_source_refs.add((uid, anchor_ref))
                         if uid:
@@ -2422,7 +2451,10 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
                 if (uid, aref) not in visual_bad_source_refs:
                     issues.append((
                         "stage1_source_ref_invalid", aref,
-                        f"义务 {uid} 引用未知锚点编号 {aref}",
+                        _StructuredIssueMessage(
+                            f"义务 {uid} 引用未知锚点编号 {aref}",
+                            requirement_id=uid, field="anchor_id",
+                        ),
                     ))
                 if uid:
                     unchecked.add(uid)
@@ -2530,10 +2562,11 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         and timing_error is None
         and non_visual_ids <= unit_req_ids
     )
-    if "timing" in collected_checked and timing_error is None:
+    if "timing" in collected_checked and (timing_error is None or units):
         # Partial order check exposes every inversion independently decidable
-        # among the valid units even while another obligation lacks a unit;
-        # missing units remain unchecked and never count as order passed.
+        # among the valid units even while another obligation lacks a unit or
+        # timing failed on another run; missing units remain unchecked and
+        # never count as order passed.
         checked.add("post_order" if order_complete else "post_order_partial")
         issues.extend(check_voice_event_order(data["events"], units))
     problem_keys = {(code, path) for code, path, _ in issues}

@@ -1841,6 +1841,9 @@ def canonical_ref_key(problem: dict) -> str:
         if values:
             parts.append(key + "=" + ",".join(str(v) for v in sorted(values, key=str)))
     evidence = (problem or {}).get("evidence") if isinstance(problem, dict) else None
+    field_name = str(evidence.get("field") or "") if isinstance(evidence, dict) else ""
+    if field_name:
+        parts.append("field=" + field_name)
     if (
         isinstance(evidence, dict)
         and evidence.get("pick_status") == "duplicate_conflict"
@@ -2176,11 +2179,11 @@ def build_rejection_feedback(
         if text and text not in actions:
             actions.append(text)
 
-    action_problems = list(remaining)
-    for base_problem in local_baseline_problems or ():
-        if not isinstance(base_problem, dict) or _is_local_rejection_notice(base_problem):
-            continue
-        action_problems.append(base_problem)
+    action_problems = [
+        base_problem for base_problem in (local_baseline_problems or ())
+        if isinstance(base_problem, dict)
+        and not _is_local_rejection_notice(base_problem)
+    ]
     for problem in action_problems:
         code = str(problem.get("code") or "")
         refs = extract_stable_refs(problem, baseline_stage1)
@@ -3546,22 +3549,13 @@ def _audit_requirement_lineage(
             target_reqs = [clone_fact_reqs[tid] for tid in mapped_to_ids if tid in clone_fact_reqs]
             sigs = []
             for target_req in target_reqs:
-                target_rid = str(target_req.get("id") or "")
-                cand_pick_entry = cand_pick_index.get(target_rid)
-                source_ref = (
-                    target_req.get("source_id") if contract_version == "v2.1"
-                    else (
-                        cand_pick_entry["unique_source"]
-                        if (cand_pick_entry and cand_pick_entry["status"] == "unique")
-                        else (
-                            tuple(sorted(cand_pick_entry["sources"]))
-                            if cand_pick_entry else target_req.get("anchor_id")
-                        )
-                    )
+                eff_source, eff_anchor, _status, _conflicts = _effective_pick_state(
+                    target_req, cand_pick_index, contract_version,
                 )
                 sigs.append((
-                    target_req.get("statement"), target_req.get("delivery"),
-                    source_ref, target_req.get("anchor_id"),
+                    str(target_req.get("statement") or ""),
+                    str(target_req.get("delivery") or ""),
+                    eff_source, eff_anchor,
                 ))
             if target_reqs and len(set(sigs)) != len(sigs):
                 raise LocalRevisionError(
@@ -3862,6 +3856,7 @@ def apply_local_patch(
                 )
     replace_map = {fact["id"]: fact for fact in replace_facts}
     order_auth_facts: set[str] = set()
+    migration_auth_reqs: set[str] = set()
     if restricted and "reassign_fact_event" in (ops or set()):
         if isinstance(fact_permissions, dict):
             order_auth_facts = {
@@ -3871,6 +3866,19 @@ def apply_local_patch(
             }
         else:
             order_auth_facts = set(affected)
+        if isinstance(target_permissions, dict):
+            for rid, perm in target_permissions.items():
+                if not isinstance(perm, dict):
+                    continue
+                perm_ops = {str(op) for op in (perm.get("ops") or ())}
+                if "reassign_fact_event" not in perm_ops:
+                    continue
+                if target_set is not None and str(rid) not in target_set:
+                    continue
+                migration_auth_reqs.add(str(rid))
+        elif target_set is not None:
+            migration_auth_reqs = {str(rid) for rid in target_set}
+    baseline_pick_index = _index_voice_picks(baseline_stage1)
     seen_ids: list[str] = []
     for fact in replace_facts:
         fid = fact["id"]
@@ -3943,6 +3951,60 @@ def apply_local_patch(
                     str(q.get("id") or ""): q
                     for q in _seq(fact.get("requirements")) if isinstance(q, dict)
                 }
+                incoming_rids = [
+                    rid for rid in cand_reqs_map if rid not in base_reqs_map
+                ]
+                if added_sources:
+                    if not incoming_rids:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope",
+                            f"replace_facts[{fid}].source_ids",
+                            f"reassign_fact_event 无迁入义务时禁止追加来源 {added_sources}",
+                        )
+                    needed_sources: set[str] = set()
+                    base_source_spans = (
+                        [Span(*menu[ref]) for ref in base_sources if ref in menu]
+                        if isinstance(menu, dict) else []
+                    )
+                    for rid in incoming_rids:
+                        owner = fact_by_req.get(rid)
+                        owner_req = next(
+                            (
+                                q for q in _seq((facts_by_id.get(owner) or {}).get("requirements"))
+                                if isinstance(q, dict) and str(q.get("id") or "") == rid
+                            ),
+                            None,
+                        )
+                        if owner_req is None or not isinstance(menu, dict):
+                            raise LocalRevisionError(
+                                "local_revision_out_of_scope",
+                                f"replace_facts[{fid}].requirements",
+                                f"迁移义务 {rid} 缺少可核验的来源菜单，禁止追加来源",
+                            )
+                        req_source, _req_anchor, _req_status, _req_conflicts = (
+                            _effective_pick_state(owner_req, baseline_pick_index, contract_version)
+                        )
+                        if not req_source or req_source not in menu:
+                            raise LocalRevisionError(
+                                "local_revision_out_of_scope",
+                                f"replace_facts[{fid}].requirements",
+                                f"迁移义务 {rid} 的来源 {req_source!r} 不在原文表中，禁止追加来源",
+                            )
+                        selection = Span(*menu[req_source])
+                        if any(span.contains(selection) for span in base_source_spans):
+                            continue
+                        for ref in added_sources:
+                            if ref in menu and Span(*menu[ref]).contains(selection):
+                                needed_sources.add(ref)
+                    unneeded_sources = [
+                        ref for ref in added_sources if ref not in needed_sources
+                    ]
+                    if unneeded_sources:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope",
+                            f"replace_facts[{fid}].source_ids",
+                            f"reassign_fact_event 追加来源 {unneeded_sources} 非迁入义务实际所需",
+                        )
                 for rid, base_req in base_reqs_map.items():
                     if rid in cand_reqs_map and cand_reqs_map[rid] != base_req:
                         raise LocalRevisionError(
@@ -3953,6 +4015,12 @@ def apply_local_patch(
                 for rid in cand_reqs_map:
                     if rid in base_reqs_map:
                         continue
+                    if rid not in migration_auth_reqs:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}].requirements",
+                            f"reassign_fact_event 迁移义务 {rid} 不在本次目标义务集合 "
+                            f"{sorted(migration_auth_reqs) or '无'} 内，禁止无关义务迁移",
+                        )
                     owner = fact_by_req.get(rid)
                     if not owner or owner == fid or owner not in order_auth_facts:
                         raise LocalRevisionError(
@@ -3988,6 +4056,11 @@ def apply_local_patch(
                 for rid in base_reqs_map:
                     if rid in cand_reqs_map:
                         continue
+                    if rid not in migration_auth_reqs:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}]",
+                            f"reassign_fact_event 义务 {rid} 不在本次目标义务集合内，禁止迁移",
+                        )
                     destinations = [
                         ofid for ofid in order_auth_facts
                         if ofid != fid and ofid in replace_map
@@ -4612,6 +4685,8 @@ def apply_local_patch(
                 if isinstance(req, dict) and str(req.get("id") or ""):
                     clone_req_owners.setdefault(str(req["id"]), []).append(fid)
         for rid, owner in fact_by_req.items():
+            if rid not in migration_auth_reqs:
+                continue
             if owner not in affected_set or owner not in order_auth_facts:
                 continue
             owners = clone_req_owners.get(rid) or []
@@ -5866,8 +5941,9 @@ def _guard_added_requirements(
             q.get("source_id") if contract_version == "v2.1"
             else cand_pick_src.get(rid, q.get("anchor_id"))
         )
+        effective_anchor = q.get("anchor_id") or source_ref
         sig = (
-            q.get("statement"), q.get("delivery"), source_ref, q.get("anchor_id"),
+            q.get("statement"), q.get("delivery"), source_ref, effective_anchor,
         )
         sig_by_rid[rid] = sig
         sig_counts[sig] = sig_counts.get(sig, 0) + 1

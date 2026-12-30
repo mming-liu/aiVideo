@@ -237,7 +237,7 @@ def test_batchA_ad2_diagnose_post_phases_truthful_and_not_newly_introduced(monke
     ]
 
 
-def test_batchA_ad2_post_order_hidden_by_timing_is_not_newly_introduced():
+def test_batchA_ad2_post_order_exposed_under_timing_is_not_newly_introduced():
     assert pvr._diagnose_phase_for_problem({"code": "plan_no_dialogue_lines"}) == "post_dialogue"
     assert pvr._diagnose_phase_for_problem(
         {"code": "stage1_voice_event_order_conflict"}
@@ -287,7 +287,10 @@ def test_batchA_ad2_post_order_hidden_by_timing_is_not_newly_introduced():
         ],
     }
     base_diag = route.diagnose_stage1(baseline, novel, menu, CAP, BUDGET)
-    assert {code for code, _, _ in base_diag["issues"]} == {"voice_unrepresentable"}
+    assert {code for code, _, _ in base_diag["issues"]} == {
+        "voice_unrepresentable", "stage1_voice_event_order_conflict",
+    }
+    assert "post_order_partial" in base_diag["checked_phases"]
     assert "post_order" not in base_diag["checked_phases"]
     assert base_diag["unchecked_req_ids"] == frozenset({"R3"})
     assert base_diag["coverage"]["timing_failed_req_ids"] == ("R3",)
@@ -314,8 +317,12 @@ def test_batchA_ad2_post_order_hidden_by_timing_is_not_newly_introduced():
         baseline_stage1=baseline,
     )
     assert decision["adopt"] is False
+    assert decision["resolved_count"] == 1
     assert decision["code"] == "local_revision_unverified_residual"
     assert decision["attribution"]["newly_introduced"] == []
+    assert [x["code"] for x in decision["attribution"]["preexisting"]] == [
+        "stage1_voice_event_order_conflict",
+    ]
     unproven_codes = {x["code"] for x in decision["attribution"]["unproven"]}
     assert "stage1_voice_event_order_conflict" in unproven_codes
 

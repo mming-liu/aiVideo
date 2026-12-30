@@ -2760,12 +2760,121 @@ def _planb_authorized_voice_texts(plan: dict, cap: float | None = None) -> set[s
     return _planb_authorized_units_texts(units, cap=cap)
 
 
+def _planb_authorized_voice_records(plan: dict, cap: float | None = None) -> dict:
+    """Bind each validated cross-shot lock unit to its actual plan carrier record.
+
+    The key is ``(kind, index)`` using the 1-based dialogue/narration numbering
+    of the plan.  A record matches only when the validated lock unit, the
+    ``voice_units`` carrier row at that index and the plan ``speech.voices``
+    delivery record agree on unit identity, exact text, speaker and delivery.
+    """
+    if not (planb_cross_shot_enabled() and isinstance(plan, dict)):
+        return {}
+    contract = plan.get("voice_contract")
+    lock = contract.get("lock") if isinstance(contract, dict) else None
+    units = lock.get("units") if isinstance(lock, dict) else None
+    if not isinstance(units, list) or not units:
+        return {}
+    effective_cap = float(active_shot_cap() if cap is None else cap)
+    from step01_script_gen.plan_feasibility import (
+        plan_dialogue_lines, plan_narration_entries,
+    )
+
+    dialogue = plan_dialogue_lines(plan)
+    narration = [
+        str(entry.get("text") or "") for entry in plan_narration_entries(plan)
+    ]
+    voice_units = plan.get("voice_units")
+    speech = plan.get("speech")
+    voices = speech.get("voices") if isinstance(speech, dict) else None
+    if not (isinstance(voice_units, list) and isinstance(voices, dict)):
+        return {}
+
+    def _row_for(kind: str, index: int):
+        rows = [
+            row for row in voice_units
+            if isinstance(row, dict)
+            and str(row.get("source_kind") or "") == kind
+        ]
+        if not (1 <= index <= len(rows)):
+            return None
+        return rows[index - 1]
+
+    ordered = sorted(
+        [unit for unit in units if isinstance(unit, dict)],
+        key=lambda unit: str(unit.get("delivery") or "") != "spoken",
+    )
+    spoken_units = [
+        unit for unit in ordered if str(unit.get("delivery") or "") == "spoken"
+    ]
+    narration_units = [
+        unit for unit in ordered if str(unit.get("delivery") or "") != "spoken"
+    ]
+
+    def _validated_cross_shot(unit, expected_delivery: str) -> dict | None:
+        if not isinstance(unit, dict):
+            return None
+        text = unit.get("text")
+        delivery = str(unit.get("delivery") or "")
+        spans = unit.get("cross_shot_spans")
+        if (
+            delivery != expected_delivery
+            or not isinstance(text, str) or not text
+            or not spans
+        ):
+            return None
+        try:
+            validate_cross_shot_spans(text, spans, cap=effective_cap)
+        except (ValueError, VoiceCompileError):
+            return None
+        entry = {
+            "unit_uid": str(unit.get("unit_uid") or ""),
+            "text": text,
+            "speaker": str(unit.get("speaker") or ""),
+            "delivery": delivery,
+        }
+        return entry if entry["unit_uid"] else None
+
+    records: dict[tuple[str, int], dict] = {}
+    for kind, units_for_kind, lines, prefix, expected_delivery, source_kind in (
+        ("dialogue", spoken_units, dialogue, "D", "spoken", "novel_speech"),
+        ("narration", narration_units, narration, "N", "inner_monologue", "novel_narration"),
+    ):
+        for pos, lock_unit in enumerate(units_for_kind, 1):
+            if pos > len(lines):
+                break
+            unit = _validated_cross_shot(lock_unit, expected_delivery)
+            if unit is None:
+                continue
+            text = lines[pos - 1]
+            if text != unit["text"]:
+                continue
+            row = _row_for(source_kind, pos)
+            if not isinstance(row, dict):
+                continue
+            if (
+                row.get("locked_unit_uid") != unit["unit_uid"]
+                or row.get("echo_text") != text
+                or str(row.get("speaker") or "") != unit["speaker"]
+            ):
+                continue
+            meta = voices.get(f"{prefix}{pos}")
+            if (
+                not isinstance(meta, dict)
+                or str(meta.get("unit_uid") or "") != str(row.get("unit_uid") or "")
+                or str(meta.get("voice_delivery") or "") != expected_delivery
+            ):
+                continue
+            records[(kind, pos)] = dict(unit)
+    return records
+
+
 def _filter_planb_acceptance_problems(problems: list, plan: dict,
                                        cap: float | None = None) -> list:
     """Allow only the representability record of compiler-verified cross-shot voices."""
     if not planb_cross_shot_enabled():
         return list(problems or [])
-    authorized = _planb_authorized_voice_texts(plan, cap=cap)
+    authorized = _planb_authorized_voice_records(plan, cap=cap)
     if not authorized:
         return list(problems or [])
     from step01_script_gen.plan_feasibility import (
@@ -2779,33 +2888,44 @@ def _filter_planb_acceptance_problems(problems: list, plan: dict,
     filtered: list = []
     for item in problems or []:
         if isinstance(item, dict) and item.get("code") == "budget_unrepresentable":
-            kind = str(item.get("kind") or "")
-            text = ""
-            idx = item.get("index")
-            if kind in ("dialogue", "D"):
-                if type(idx) is int and 1 <= idx <= len(dialogue):
-                    text = dialogue[idx - 1]
-                else:
-                    match = re.search(
-                        r"dialogue_lines\[(\d+)\]", str(item.get("path") or ""),
-                    )
-                    if match:
-                        pos = int(match.group(1))
-                        if 0 <= pos < len(dialogue):
-                            text = dialogue[pos]
-            elif kind in ("narration", "N"):
-                if type(idx) is int and 1 <= idx <= len(narration):
-                    text = narration[idx - 1]
-                else:
-                    match = re.search(
-                        r"narration_lines\[(\d+)\]", str(item.get("path") or ""),
-                    )
-                    if match:
-                        pos = int(match.group(1))
-                        if 0 <= pos < len(narration):
-                            text = narration[pos]
-            if text and norm_carrier_text(text) in authorized:
-                continue
+            raw_kind = str(item.get("kind") or "")
+            path = str(item.get("path") or "")
+            path_kind = ""
+            if "dialogue_lines[" in path:
+                path_kind = "dialogue"
+            elif "narration_lines[" in path:
+                path_kind = "narration"
+            if raw_kind in ("dialogue", "D"):
+                kind = "dialogue"
+            elif raw_kind in ("narration", "N"):
+                kind = "narration"
+            elif not raw_kind:
+                kind = path_kind
+            else:
+                kind = ""
+            if path_kind and kind and path_kind != kind:
+                kind = ""
+            path_pos = None
+            match = re.search(r"(?:dialogue|narration)_lines\[(\d+)\]", path)
+            if match:
+                path_pos = int(match.group(1)) + 1
+            raw_idx = item.get("index")
+            idx = (
+                raw_idx if type(raw_idx) is int and raw_idx >= 1
+                else path_pos
+            )
+            if (
+                path_pos is not None and type(raw_idx) is int
+                and raw_idx >= 1 and raw_idx != path_pos
+            ):
+                idx = None
+            if kind and idx is not None and not isinstance(raw_idx, bool):
+                lines = dialogue if kind == "dialogue" else narration
+                if 1 <= idx <= len(lines):
+                    text = lines[idx - 1]
+                    record = authorized.get((kind, idx))
+                    if record and text == record["text"]:
+                        continue
         filtered.append(item)
     return filtered
 
