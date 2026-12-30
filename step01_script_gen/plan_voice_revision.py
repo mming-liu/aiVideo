@@ -1836,7 +1836,13 @@ def canonical_ref_key(problem: dict) -> str:
     # ``menu_refs`` are volatile candidate/evidence ids (for example a newly
     # surfaced quote candidate or a corrected anchor) and never define defect
     # identity.  Keep only stable target refs and a stable error-position key.
-    for key in ("requirement_ids", "voice_ids", "beat_indices"):
+    code_for_key = str((problem or {}).get("code") or "")
+    ref_keys = (
+        ("requirement_ids", "beat_indices")
+        if (code_for_key == "stage1_voice_event_order_conflict" and refs.get("requirement_ids"))
+        else ("requirement_ids", "voice_ids", "beat_indices")
+    )
+    for key in ref_keys:
         values = refs.get(key) or []
         if values:
             parts.append(key + "=" + ",".join(str(v) for v in sorted(values, key=str)))
@@ -1844,6 +1850,9 @@ def canonical_ref_key(problem: dict) -> str:
     field_name = str(evidence.get("field") or "") if isinstance(evidence, dict) else ""
     if field_name:
         parts.append("field=" + field_name)
+    order_rel = str(evidence.get("order_relation") or "") if isinstance(evidence, dict) else ""
+    if order_rel and code_for_key == "stage1_voice_event_order_conflict":
+        parts.append("order_relation=" + order_rel)
     if (
         isinstance(evidence, dict)
         and evidence.get("pick_status") == "duplicate_conflict"

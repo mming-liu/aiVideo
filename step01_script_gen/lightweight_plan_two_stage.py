@@ -3129,6 +3129,24 @@ def _diagnose_stage2_attempt(
     }
 
 
+def _voice_stage1_cache_key(candidate, cap: float, budget: float, known_characters):
+    """Per-run digest key for cached Stage 1 diagnostics and gate preflight."""
+    if not isinstance(candidate, dict):
+        return None
+    from step01_script_gen import plan_voice_revision as pvr
+    from step01_script_gen import plan_voice_route as vr2
+
+    try:
+        digest = pvr.baseline_sha256(candidate)
+    except (TypeError, ValueError):
+        return None
+    return (
+        digest, float(cap), float(budget),
+        tuple(known_characters or ()),
+        bool(vr2.planb_cross_shot_enabled()),
+    )
+
+
 def _run_voice_route_two_stage_plan(
     novel_text: str,
     model=None,
@@ -3286,7 +3304,17 @@ def _run_voice_route_two_stage_plan(
             parts.append(f"{code}|{pvr.canonical_ref_key(problem)}")
         return ";".join(sorted(set(parts)))
 
+    stage1_eval_cache: dict = {}
+    stage1_gate_cache: dict = {}
+
+    def _stage1_cache_key(candidate):
+        return _voice_stage1_cache_key(candidate, eff_cap, eff_budget, _canonical_chars)
+
     def _evaluate_stage1(candidate):
+        cache_key = _stage1_cache_key(candidate)
+        if cache_key is not None and cache_key in stage1_eval_cache:
+            cached = stage1_eval_cache[cache_key]
+            return cached[0], cached[1], list(cached[2]), dict(cached[3])
         diag = vr2.diagnose_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
             known_characters=_canonical_chars or None,
@@ -3315,7 +3343,24 @@ def _run_voice_route_two_stage_plan(
             problems, candidate if isinstance(candidate, dict) else None,
             menu=menu, novel=novel_text, cap=eff_cap,
         )
+        if cache_key is not None:
+            stage1_eval_cache[cache_key] = (
+                cand_prepared, locked_cand, list(problems), dict(coverage),
+            )
         return cand_prepared, locked_cand, problems, coverage
+
+    def _stage1_gate_preflight(candidate):
+        cache_key = _stage1_cache_key(candidate)
+        if cache_key is not None and cache_key in stage1_gate_cache:
+            return stage1_gate_cache[cache_key]
+        gate = vr2.preflight_stage1(
+            candidate, novel_text, menu, eff_cap, eff_budget,
+            known_characters=_canonical_chars or None,
+            only_needed=True,
+        )
+        if cache_key is not None:
+            stage1_gate_cache[cache_key] = gate
+        return gate
 
     def _baseline_verify():
         if not isinstance(baseline_stage1, dict):
@@ -4283,6 +4328,10 @@ def _run_voice_route_two_stage_plan(
             return _finish_fail(_code, _detail, stage1_problems)
 
         stage1_input = locked_data
+        gate = _stage1_gate_preflight(stage1_input)
+        gate_coverage = dict(gate.get("coverage") or {})
+        if gate_coverage:
+            baseline_coverage = gate_coverage
         locked_snapshot = _locked_snapshot(locked)
         if prepared is not None:
             _cap_active, _cap_cfg = _episode_capacity_active(budget_max)
@@ -4737,7 +4786,17 @@ def _run_two_stage_legacy_plan(
         bucket.add(key)
         return False, evidence
 
+    legacy_stage1_eval_cache: dict = {}
+    legacy_stage1_gate_cache: dict = {}
+
+    def _legacy_stage1_cache_key(candidate):
+        return _voice_stage1_cache_key(candidate, eff_cap, eff_budget, _canonical_chars)
+
     def _legacy_evaluate(candidate):
+        cache_key = _legacy_stage1_cache_key(candidate)
+        if cache_key is not None and cache_key in legacy_stage1_eval_cache:
+            cached = legacy_stage1_eval_cache[cache_key]
+            return cached[0], cached[1], list(cached[2]), dict(cached[3])
         diag = vr2.diagnose_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
             known_characters=_canonical_chars or None,
@@ -4766,7 +4825,24 @@ def _run_two_stage_legacy_plan(
             problems, candidate if isinstance(candidate, dict) else None,
             menu=menu, novel=novel_text, cap=eff_cap,
         )
+        if cache_key is not None:
+            legacy_stage1_eval_cache[cache_key] = (
+                cand_prepared, locked_cand, list(problems), dict(coverage),
+            )
         return cand_prepared, locked_cand, problems, coverage
+
+    def _legacy_stage1_gate_preflight(candidate):
+        cache_key = _legacy_stage1_cache_key(candidate)
+        if cache_key is not None and cache_key in legacy_stage1_gate_cache:
+            return legacy_stage1_gate_cache[cache_key]
+        gate = vr2.preflight_stage1(
+            candidate, novel_text, menu, eff_cap, eff_budget,
+            known_characters=_canonical_chars or None,
+            only_needed=True,
+        )
+        if cache_key is not None:
+            legacy_stage1_gate_cache[cache_key] = gate
+        return gate
 
     def _legacy_baseline_verify():
         if not isinstance(baseline_stage1, dict):
@@ -5664,6 +5740,12 @@ def _run_two_stage_legacy_plan(
             _problem_digest(stage1_problems) or "未知原因",
         )
         return _finish_fail(_code, _detail, stage1_problems)
+
+    if voice_route and isinstance(_data, dict):
+        gate = _legacy_stage1_gate_preflight(_data)
+        gate_coverage = dict(gate.get("coverage") or {})
+        if gate_coverage:
+            baseline_coverage = gate_coverage
 
     locked_snapshot = _locked_snapshot(locked)
     if voice_route and prepared is not None:

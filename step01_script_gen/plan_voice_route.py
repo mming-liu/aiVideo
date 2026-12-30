@@ -13,7 +13,7 @@ from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_te
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
-    _spans_merge_in_run,
+    _spans_merge_in_run, _voice_runs,
     collect_voice_compile_issues, compile_voice_units,
     evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
     quoted_inner_spans, source_union, validate_cross_shot_spans,
@@ -763,6 +763,7 @@ class _StructuredIssueMessage(str):
         source_excerpt: str = "",
         dimension: str = "",
         field: str = "",
+        order_relation: str = "",
     ):
         obj = super().__new__(cls, value)
         obj.requirement_id = str(requirement_id or "")
@@ -775,6 +776,7 @@ class _StructuredIssueMessage(str):
         obj.source_excerpt = str(source_excerpt or "")
         obj.dimension = str(dimension or "")
         obj.field = str(field or "")
+        obj.order_relation = str(order_relation or "")
         return obj
 
 
@@ -1411,6 +1413,9 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
         elif code == "stage1_voice_event_order_conflict":
             ids = list(resolved_ids)
             evidence = {"requirement_ids": ids}
+            order_rel = str(getattr(reason, "order_relation", "") or "")
+            if order_rel:
+                evidence["order_relation"] = order_rel
             if ids:
                 target_refs = {"requirement_ids": ids}
             legal = {
@@ -1995,6 +2000,7 @@ def check_voice_event_order(events, units):
                 _StructuredIssueMessage(
                     f"声音 {vid}（义务 {reqs}，原文 [{start}:{end}]）归属未知事件 {ev_id!r}；请归入 events 中的合法事件",
                     requirement_ids=tuple(req_ids),
+                    order_relation=f"{ev_id}[{start}:{end}]",
                 ),
             ))
             continue
@@ -2009,6 +2015,7 @@ def check_voice_event_order(events, units):
                     f"晚于原文更靠前的 {m_vid}（事件 {m_ev} 位置 {m_pos}，义务 {m_reqs}，原文 [{m_start}:{m_end}]）；"
                     f"请调整事实归属或事件顺序使声音顺序与事件播放顺序一致",
                     requirement_ids=tuple(dict.fromkeys((*req_ids, *m_req_tuple))),
+                    order_relation=f"{ev_id}[{start}:{end}]<{m_ev}[{m_start}:{m_end}]",
                 ),
             ))
         elif pos > max_pos:
@@ -3834,3 +3841,725 @@ def verify(plan, view, novel, menu):
         _check(set(local) == {episode_anchor_uid(parent_uids)}, "voice_binding_changed", "fact_uids")
     else:
         _check(not local, "voice_binding_changed", "fact_uids")
+
+
+COMPONENT_STATUS_FEASIBLE = "feasible"
+COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY = "incomplete_candidates_only"
+COMPONENT_STATUS_PROVEN_INFEASIBLE = "proven_infeasible"
+COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED = "search_budget_exhausted"
+
+
+def _effective_voice_picks_for_solver(data: dict) -> dict[str, str]:
+    """Return requirement_id -> source_id across v2.1 inline and legacy voice_picks."""
+    out: dict[str, str] = {}
+    for pick in _seq((data or {}).get("voice_picks")):
+        if isinstance(pick, dict):
+            rid = str(pick.get("requirement_id") or "")
+            ref = str(pick.get("source_id") or "")
+            if rid and ref and rid not in out:
+                out[rid] = ref
+    for fact in _seq((data or {}).get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        for req in _seq(fact.get("requirements")):
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            ref = str(req.get("source_id") or "")
+            if rid and ref and rid not in out:
+                out[rid] = ref
+    return out
+
+
+def _menu_group_base(ref: str) -> str:
+    return str(ref or "").split(".", 1)[0]
+
+
+def _span_overlaps(a: Span, b: Span) -> bool:
+    return a.start < b.end and b.start < a.end
+
+
+def build_selection_components(data: dict, menu: dict, novel: str, cap: float) -> list[dict]:
+    """Build connected interaction components over occupying non-visual obligations.
+
+    Two obligations are connected when they share a ``@`` parent menu group,
+    have overlapping fact source spans or selected spans, merge via comma
+    adjacency under ``_spans_merge_in_run``, share a selected ref or feasible
+    joint candidate ref, or collide with different ``(event_id, delivery, speaker)``
+    identities on overlapping/merging spans.
+    """
+    if not (isinstance(data, dict) and isinstance(menu, dict) and isinstance(novel, str)):
+        return []
+    raw_picks = _effective_voice_picks_for_solver(data)
+    norm_data = data
+    if not data.get("voice_picks") and raw_picks:
+        norm_data = {
+            **data,
+            "voice_picks": [
+                {"requirement_id": rid, "source_id": ref}
+                for rid, ref in raw_picks.items()
+            ],
+        }
+    occupants = _selection_occupants(norm_data, menu)
+    if not occupants:
+        return []
+
+    fact_by_req: dict[str, dict] = {}
+    req_by_id: dict[str, dict] = {}
+    fact_spans_by_req: dict[str, list[Span]] = {}
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        f_spans = [
+            Span(*menu[ref]) for ref in _seq(fact.get("source_ids"))
+            if isinstance(ref, str) and ref in menu
+        ]
+        for req in _seq(fact.get("requirements")):
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            if rid:
+                fact_by_req[rid] = fact
+                req_by_id[rid] = req
+                fact_spans_by_req[rid] = f_spans
+
+    cand_refs_by_req: dict[str, set[str]] = {}
+    for occ in occupants:
+        rid = occ["requirement_id"]
+        fact = fact_by_req.get(rid) or {}
+        req = req_by_id.get(rid) or {}
+        anchor_ref = str(req.get("anchor_id") or "") or occ["source_id"]
+        anchor_span = Span(*menu[anchor_ref]) if anchor_ref in menu else occ["span"]
+        jc = _joint_selection_candidates(
+            norm_data, menu, novel, cap,
+            requirement_id=rid,
+            fact_id=str(fact.get("id") or ""),
+            fact_sources=fact_spans_by_req.get(rid, ()),
+            event_id=occ["event_id"],
+            delivery=occ["delivery"],
+            speaker=occ["speaker"],
+            anchor_span=anchor_span,
+            anchor_ref=anchor_ref,
+            extra_refs=(occ["source_id"],),
+        ) or {}
+        refs = {occ["source_id"]}
+        for entry in jc.get("direct") or ():
+            if isinstance(entry, dict) and entry.get("source_id"):
+                refs.add(str(entry["source_id"]))
+        cand_refs_by_req[rid] = refs
+
+    by_rid = {occ["requirement_id"]: occ for occ in occupants}
+    rids = list(by_rid.keys())
+    parent = {rid: rid for rid in rids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: str, y: str) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    edge_reasons: dict[tuple[str, str], set[str]] = {}
+    for i, rid_a in enumerate(rids):
+        occ_a = by_rid[rid_a]
+        spans_a = fact_spans_by_req.get(rid_a) or ()
+        base_a = _menu_group_base(occ_a["source_id"])
+        for rid_b in rids[i + 1:]:
+            occ_b = by_rid[rid_b]
+            reasons: set[str] = set()
+            if base_a and base_a == _menu_group_base(occ_b["source_id"]):
+                reasons.add("same_group")
+            if occ_a["source_id"] == occ_b["source_id"] or (
+                cand_refs_by_req.get(rid_a, set()) & cand_refs_by_req.get(rid_b, set())
+            ):
+                reasons.add("shared_occupancy")
+            if _span_overlaps(occ_a["span"], occ_b["span"]) or any(
+                _span_overlaps(sa, sb)
+                for sa in spans_a for sb in (fact_spans_by_req.get(rid_b) or ())
+            ):
+                reasons.add("source_overlap")
+            left_span, right_span = sorted((occ_a["span"], occ_b["span"]))
+            merges, merge_kind = _spans_merge_in_run(novel, left_span, right_span)
+            if merges:
+                reasons.add("comma_adjacent" if merge_kind == "comma_adjacent" else "source_overlap")
+                if (occ_a["event_id"], occ_a["delivery"], occ_a["speaker"]) != (
+                    occ_b["event_id"], occ_b["delivery"], occ_b["speaker"],
+                ):
+                    reasons.add("incompatible_merge")
+            if reasons:
+                _union(rid_a, rid_b)
+                edge_reasons[(rid_a, rid_b)] = reasons
+
+    grouped: dict[str, list[str]] = {}
+    for rid in rids:
+        grouped.setdefault(_find(rid), []).append(rid)
+
+    components: list[dict] = []
+    for members in grouped.values():
+        members_sorted = sorted(
+            members,
+            key=lambda r: (by_rid[r]["span"].start, by_rid[r]["span"].end, r),
+        )
+        member_set = set(members_sorted)
+        comp_edges = []
+        for (a, b), reasons in sorted(edge_reasons.items()):
+            if a in member_set and b in member_set:
+                comp_edges.append({"pair": [a, b], "reasons": sorted(reasons)})
+        components.append({
+            "requirement_ids": members_sorted,
+            "fact_ids": sorted({str((fact_by_req.get(r) or {}).get("id") or "") for r in members_sorted if fact_by_req.get(r)}),
+            "event_ids": sorted({by_rid[r]["event_id"] for r in members_sorted if by_rid[r]["event_id"]}),
+            "group_bases": sorted({_menu_group_base(by_rid[r]["source_id"]) for r in members_sorted}),
+            "current_refs": {r: by_rid[r]["source_id"] for r in members_sorted},
+            "edges": comp_edges,
+            "_min_start": min(by_rid[r]["span"].start for r in members_sorted),
+        })
+    components.sort(key=lambda c: (c["_min_start"], c["requirement_ids"]))
+    for idx, comp in enumerate(components, 1):
+        comp.pop("_min_start", None)
+        comp["component_id"] = f"C{idx}"
+    return components
+
+
+def _component_candidate_pool(
+    rid: str, occ: dict, fact: dict, req: dict,
+    data: dict, menu: dict, novel: str, cap: float, quotes: list[Span],
+    component_group_bases: set[str],
+    candidate_refs_override: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Deterministic per-obligation candidate refs sorted shortest-cost first."""
+    if candidate_refs_override and rid in candidate_refs_override:
+        raw_pool = [r for r in candidate_refs_override[rid] if isinstance(r, str) and r in menu]
+    else:
+        fact_spans = [
+            Span(*menu[ref]) for ref in _seq(fact.get("source_ids"))
+            if isinstance(ref, str) and ref in menu
+        ]
+        anchor_ref = str(req.get("anchor_id") or "") or occ["source_id"]
+        anchor_span = Span(*menu[anchor_ref]) if anchor_ref in menu else occ["span"]
+        jc = _joint_selection_candidates(
+            data, menu, novel, cap,
+            requirement_id=rid,
+            fact_id=str(fact.get("id") or ""),
+            fact_sources=fact_spans,
+            event_id=occ["event_id"],
+            delivery=occ["delivery"],
+            speaker=occ["speaker"],
+            anchor_span=anchor_span,
+            anchor_ref=anchor_ref,
+            extra_refs=(occ["source_id"],),
+        ) or {}
+        raw_pool = []
+        for bucket in ("direct", "requires_source_addition", "occupied_incompatible"):
+            for entry in jc.get(bucket) or ():
+                ref = entry.get("source_id") if isinstance(entry, dict) else ""
+                if ref and ref in menu and ref not in raw_pool:
+                    raw_pool.append(ref)
+        quoted_target = occ["delivery"] in (DELIVERY_SPOKEN, DELIVERY_INNER)
+        for ref, (start, end) in menu.items():
+            if ref in raw_pool:
+                continue
+            if _menu_group_base(ref) not in component_group_bases:
+                continue
+            span = Span(start, end)
+            if quoted_target and not any(q.contains(span) for q in quotes):
+                continue
+            ok, _ = _voice_feasibility(novel, span, occ["delivery"], cap, quotes=quotes)
+            if ok:
+                raw_pool.append(ref)
+    feasible: list[tuple[float, int, int, str]] = []
+    seen: set[str] = set()
+    for ref in raw_pool:
+        if ref in seen or ref not in menu:
+            continue
+        seen.add(ref)
+        start, end = menu[ref]
+        span = Span(start, end)
+        ok, _ = _voice_feasibility(novel, span, occ["delivery"], cap, quotes=quotes)
+        if not ok:
+            continue
+        est = float(_estimate_duration(novel[start:end]))
+        feasible.append((est, start, end, ref))
+    feasible.sort()
+    return [ref for _est, _s, _e, ref in feasible]
+
+
+def solve_selection_component(
+    component: dict,
+    data: dict,
+    menu: dict,
+    novel: str,
+    cap: float,
+    *,
+    required_segments: list[str] | tuple[str, ...] = (),
+    candidate_refs_by_req: dict[str, list[str]] | None = None,
+    max_states: int = 5000,
+    max_solutions: int = 20,
+    ordered_unique_refs: bool = False,
+) -> dict:
+    """Solve joint menu selection for one interaction component via real compiler authority.
+
+    Uses ``_voice_runs``, ``_voice_feasibility`` (including Plan B cross-shot), and
+    ``check_voice_event_order`` as the sole mechanical authority.  Separates
+    ``mechanical_count`` from ``complete_count``, distinguishes
+    ``search_budget_exhausted`` from ``proven_infeasible``, and never recommends
+    semantically incomplete mechanical combinations.
+    """
+    raw_picks = _effective_voice_picks_for_solver(data)
+    norm_data = data
+    if not data.get("voice_picks") and raw_picks:
+        norm_data = {
+            **data,
+            "voice_picks": [
+                {"requirement_id": rid, "source_id": ref}
+                for rid, ref in raw_picks.items()
+            ],
+        }
+    occupants = {occ["requirement_id"]: occ for occ in _selection_occupants(norm_data, menu)}
+    fact_by_req: dict[str, dict] = {}
+    req_by_id: dict[str, dict] = {}
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        for req in _seq(fact.get("requirements")):
+            if isinstance(req, dict) and str(req.get("id") or ""):
+                rid = str(req["id"])
+                fact_by_req[rid] = fact
+                req_by_id[rid] = req
+
+    rids = [r for r in component.get("requirement_ids") or () if r in occupants]
+    group_bases = set(component.get("group_bases") or ())
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    pools: dict[str, list[str]] = {}
+    for rid in rids:
+        pools[rid] = _component_candidate_pool(
+            rid, occupants[rid], fact_by_req.get(rid) or {}, req_by_id.get(rid) or {},
+            norm_data, menu, novel, cap, quotes, group_bases,
+            candidate_refs_override=candidate_refs_by_req,
+        )
+
+    events = list(_seq(data.get("events")))
+    req_segments = [norm_carrier_text(seg) for seg in (required_segments or ()) if norm_carrier_text(seg)]
+    limit = max(1, int(max_states))
+    states_visited = 0
+    exhausted_budget = False
+    mechanical_count = 0
+    complete_count = 0
+    mechanical_samples: list[dict] = []
+    complete_solutions: list[dict] = []
+
+    if not rids or any(not pools[rid] for rid in rids):
+        return {
+            "component_id": component.get("component_id", ""),
+            "requirement_ids": rids,
+            "status": COMPONENT_STATUS_PROVEN_INFEASIBLE,
+            "mechanical_count": 0,
+            "complete_count": 0,
+            "states_visited": 0,
+            "exhausted_budget": False,
+            "candidate_pools": pools,
+            "complete_solutions": [],
+            "recommended_solutions": [],
+            "mechanical_samples": [],
+        }
+
+    assignment: dict[str, str] = {}
+
+    def _eval_partial(depth: int) -> tuple[bool, list | None]:
+        selected = []
+        for idx in range(depth):
+            rid = rids[idx]
+            ref = assignment[rid]
+            occ = occupants[rid]
+            selected.append((
+                Span(*menu[ref]),
+                (occ["event_id"], occ["delivery"], occ["speaker"]),
+                (rid,),
+            ))
+        try:
+            runs = _voice_runs(novel, selected)
+        except VoiceCompileError:
+            return False, None
+        for run_span, (_ev, delivery, _spk), _ids in runs:
+            ok, _ = _voice_feasibility(novel, run_span, delivery, cap, quotes=quotes)
+            if not ok:
+                return False, None
+        return True, runs
+
+    def _dfs(idx: int) -> None:
+        nonlocal states_visited, exhausted_budget, mechanical_count, complete_count
+        if exhausted_budget:
+            return
+        if idx == len(rids):
+            ok, runs = _eval_partial(len(rids))
+            if not ok or runs is None:
+                return
+            if events:
+                pseudo_units = [
+                    {
+                        "sequence": seq,
+                        "event_id": identity[0],
+                        "requirement_ids": list(ids),
+                        "span": {"start": span.start, "end": span.end},
+                    }
+                    for seq, (span, identity, ids) in enumerate(runs, 1)
+                ]
+                if check_voice_event_order(events, pseudo_units):
+                    return
+            mechanical_count += 1
+            compiled_texts = [novel[span.start:span.end] for span, _id, _ids in runs]
+            joined_norm = norm_carrier_text("".join(compiled_texts))
+            covers_segments = all(seg in joined_norm for seg in req_segments)
+            if len(mechanical_samples) < max_solutions:
+                mechanical_samples.append({
+                    "assignment": dict(assignment),
+                    "runs": [
+                        {
+                            "span": [span.start, span.end],
+                            "requirement_ids": list(ids),
+                            "duration_sec": round(float(_estimate_duration(novel[span.start:span.end])), 2),
+                        }
+                        for span, _id, ids in runs
+                    ],
+                    "covers_required_segments": covers_segments,
+                })
+            if covers_segments:
+                complete_count += 1
+                if len(complete_solutions) < max_solutions:
+                    complete_solutions.append({
+                        "assignment": dict(assignment),
+                        "runs": [
+                            {
+                                "span": [span.start, span.end],
+                                "requirement_ids": list(ids),
+                                "duration_sec": round(float(_estimate_duration(novel[span.start:span.end])), 2),
+                            }
+                            for span, _id, ids in runs
+                        ],
+                    })
+            return
+
+        rid = rids[idx]
+        prev_start = menu[assignment[rids[idx - 1]]][0] if (ordered_unique_refs and idx > 0) else -1
+        for ref in pools[rid]:
+            if ordered_unique_refs and menu[ref][0] < prev_start:
+                continue
+            states_visited += 1
+            if states_visited > limit:
+                exhausted_budget = True
+                return
+            assignment[rid] = ref
+            ok, _runs = _eval_partial(idx + 1)
+            if ok:
+                _dfs(idx + 1)
+            assignment.pop(rid, None)
+            if exhausted_budget:
+                return
+
+    _dfs(0)
+
+    if complete_count > 0:
+        status = COMPONENT_STATUS_FEASIBLE
+    elif exhausted_budget:
+        status = COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED
+    elif mechanical_count > 0:
+        status = COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY
+    else:
+        status = COMPONENT_STATUS_PROVEN_INFEASIBLE
+
+    return {
+        "component_id": component.get("component_id", ""),
+        "requirement_ids": rids,
+        "status": status,
+        "mechanical_count": mechanical_count,
+        "complete_count": complete_count,
+        "states_visited": states_visited,
+        "exhausted_budget": exhausted_budget,
+        "candidate_pools": pools,
+        "complete_solutions": complete_solutions,
+        "recommended_solutions": list(complete_solutions) if complete_count > 0 else [],
+        "mechanical_samples": mechanical_samples,
+    }
+
+
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？；,!?;：:\r\n]+")
+
+
+def _derive_component_required_segments(
+    component: dict,
+    data: dict,
+    menu: dict,
+    novel: str,
+) -> list[str]:
+    """Deterministically derive uncovered verbatim clauses inside owning fact sources.
+
+    Purely structural (zero semantic regex, zero wordlists): for each obligation
+    in ``component``, collects clauses >= 4 normalized chars from its owning fact's
+    ``source_ids`` (restricted to the enclosing quote for spoken/inner obligations
+    so speaker lead-ins never trigger false omissions) that are not already covered
+    by the component's current selected spans.
+    """
+    if not (isinstance(component, dict) and isinstance(data, dict)
+            and isinstance(menu, dict) and isinstance(novel, str) and novel):
+        return []
+    rids = set(component.get("requirement_ids") or ())
+    if not rids:
+        return []
+    current_refs = component.get("current_refs") or {}
+    covered_spans: list[Span] = [
+        Span(*menu[ref]) for rid, ref in current_refs.items()
+        if rid in rids and isinstance(ref, str) and ref in menu
+    ]
+    if not covered_spans:
+        return []
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    derived: list[str] = []
+    seen_norm: set[str] = set()
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        comp_reqs = [
+            req for req in _seq(fact.get("requirements"))
+            if isinstance(req, dict) and str(req.get("id") or "") in rids
+        ]
+        if not comp_reqs:
+            continue
+        all_quoted = all(
+            str(req.get("delivery") or "") in (DELIVERY_SPOKEN, DELIVERY_INNER)
+            for req in comp_reqs
+        )
+        source_spans: list[Span] = []
+        for ref in _seq(fact.get("source_ids")):
+            if isinstance(ref, str) and ref in menu:
+                source_spans.append(Span(*menu[ref]))
+        if all_quoted:
+            q_spans: list[Span] = []
+            for s in source_spans:
+                for q in quotes:
+                    lo, hi = max(s.start, q.start), min(s.end, q.end)
+                    if lo < hi:
+                        q_spans.append(Span(lo, hi))
+            source_spans = q_spans
+        for s in source_spans:
+            if not (0 <= s.start < s.end <= len(novel)):
+                continue
+            pos = s.start
+            for m in _CLAUSE_SPLIT_RE.finditer(novel, s.start, s.end):
+                c_start, c_end = pos, m.start()
+                pos = m.end()
+                if c_start >= c_end:
+                    continue
+                seg = novel[c_start:c_end].strip()
+                norm_seg = norm_carrier_text(seg)
+                if len(norm_seg) < 4 or norm_seg in seen_norm:
+                    continue
+                c_span = Span(c_start, c_end)
+                # Keep clauses that are uncovered (gap inside owning fact.sources)
+                if not any(cov.start <= c_span.start and c_span.end <= cov.end for cov in covered_spans):
+                    seen_norm.add(norm_seg)
+                    derived.append(seg)
+            if pos < s.end:
+                seg = novel[pos:s.end].strip()
+                norm_seg = norm_carrier_text(seg)
+                if len(norm_seg) >= 4 and norm_seg not in seen_norm:
+                    c_span = Span(pos, s.end)
+                    if not any(cov.start <= c_span.start and c_span.end <= cov.end for cov in covered_spans):
+                        seen_norm.add(norm_seg)
+                        derived.append(seg)
+    return derived
+
+
+def _collect_preflight_problem_refs(diag: dict) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Collect requirement/fact/event/menu refs touched by diagnostics."""
+    req_ids: set[str] = set()
+    fact_ids: set[str] = set()
+    event_ids: set[str] = set()
+    menu_refs: set[str] = set()
+    voice_ids: set[str] = set()
+    buckets = {
+        "requirement_ids": req_ids, "requirement_id": req_ids,
+        "req_id": req_ids, "req_ids": req_ids, "sibling_req_ids": req_ids,
+        "target_req_ids": req_ids,
+        "fact_ids": fact_ids, "fact_id": fact_ids, "owner_fact_ids": fact_ids,
+        "affected_fact_ids": fact_ids, "protected_fact_ids": fact_ids,
+        "event_ids": event_ids, "event_id": event_ids,
+        "protected_event_ids": event_ids,
+        "menu_refs": menu_refs, "source_ids": menu_refs, "source_id": menu_refs,
+        "anchor_id": menu_refs, "resplit_source_ids": menu_refs,
+        "voice_ids": voice_ids, "voice_id": voice_ids,
+    }
+
+    def _walk(obj) -> None:
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                bucket = buckets.get(str(key))
+                if bucket is not None:
+                    values = value if isinstance(value, (list, tuple, set)) else (value,)
+                    for item in values:
+                        if isinstance(item, str) and item:
+                            bucket.add(item)
+                if isinstance(value, (dict, list, tuple)):
+                    _walk(value)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item)
+
+    _walk((diag or {}).get("problems") or ())
+    coverage = (diag or {}).get("coverage") or {}
+    for rid in _seq(coverage.get("unchecked_req_ids")):
+        if isinstance(rid, str) and rid:
+            req_ids.add(rid)
+    prepared = (diag or {}).get("prepared")
+    if voice_ids and prepared is not None:
+        units = getattr(getattr(prepared, "lock", None), "units", ()) or ()
+        for unit in units:
+            if "V%s" % getattr(unit, "sequence", "") in voice_ids:
+                req_ids.update(
+                    str(rid) for rid in (getattr(unit, "requirement_ids", ()) or ())
+                )
+    return req_ids, fact_ids, event_ids, menu_refs
+
+
+def _component_has_diagnosed_refs(
+    comp: dict, req_ids: set[str], fact_ids: set[str],
+    event_ids: set[str], menu_groups: set[str],
+) -> bool:
+    if req_ids and set(comp.get("requirement_ids") or ()) & req_ids:
+        return True
+    if fact_ids and set(comp.get("fact_ids") or ()) & fact_ids:
+        return True
+    if event_ids and set(comp.get("event_ids") or ()) & event_ids:
+        return True
+    return bool(menu_groups and set(comp.get("group_bases") or ()) & menu_groups)
+
+
+def _solve_preflight_components(
+    data: dict,
+    novel: str,
+    menu: dict,
+    cap: float,
+    diag: dict,
+    *,
+    required_segments_by_component: dict[str, list[str]] | None = None,
+    only_needed: bool = False,
+    max_states: int = 5000,
+) -> tuple[list[dict], dict]:
+    """Solve Stage 1 interaction components with the real compiler authority.
+
+    When ``only_needed`` is true, only components touched by reported problems,
+    unchecked obligations or uncovered auto-derived clauses are solved; skipped
+    components are not counted in ``component_summary``.
+    """
+    components = build_selection_components(data, menu, novel, cap)
+    req_seg_map = required_segments_by_component or {}
+    req_ids: set[str] = set()
+    fact_ids: set[str] = set()
+    event_ids: set[str] = set()
+    menu_groups: set[str] = set()
+    if only_needed:
+        req_ids, fact_ids, event_ids, menu_refs = _collect_preflight_problem_refs(diag)
+        menu_groups = {
+            _menu_group_base(ref) for ref in menu_refs if isinstance(ref, str) and ref
+        }
+    counts = {
+        COMPONENT_STATUS_FEASIBLE: 0,
+        COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY: 0,
+        COMPONENT_STATUS_PROVEN_INFEASIBLE: 0,
+        COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED: 0,
+    }
+    solved: list[dict] = []
+    incomplete_ids: list[str] = []
+    infeasible_ids: list[str] = []
+    budget_exhausted_ids: list[str] = []
+    for comp in components:
+        seg_key = comp["component_id"]
+        req_segs = req_seg_map.get(seg_key)
+        if req_segs is None:
+            for gb in comp.get("group_bases") or ():
+                if gb in req_seg_map:
+                    req_segs = req_seg_map[gb]
+                    break
+        if req_segs is None:
+            req_segs = _derive_component_required_segments(comp, data, menu, novel)
+        if only_needed and not req_segs and not _component_has_diagnosed_refs(
+            comp, req_ids, fact_ids, event_ids, menu_groups,
+        ):
+            continue
+        result = solve_selection_component(
+            comp, data, menu, novel, cap,
+            required_segments=req_segs or (),
+            max_states=max_states,
+        )
+        st = result.get("status", "")
+        if st in counts:
+            counts[st] += 1
+        if st == COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY:
+            incomplete_ids.append(seg_key)
+        elif st == COMPONENT_STATUS_PROVEN_INFEASIBLE:
+            infeasible_ids.append(seg_key)
+        elif st == COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED:
+            budget_exhausted_ids.append(seg_key)
+        solved.append({**comp, "solver": result})
+    summary = {
+        "total": len(solved),
+        **counts,
+        "incomplete_component_ids": incomplete_ids,
+        "infeasible_component_ids": infeasible_ids,
+        "budget_exhausted_component_ids": budget_exhausted_ids,
+    }
+    return solved, summary
+
+
+def preflight_stage1(
+    data: dict,
+    novel: str,
+    menu: dict,
+    cap: float,
+    budget: float,
+    *,
+    known_characters=None,
+    allow_legacy_fatal: bool = False,
+    required_segments_by_component: dict[str, list[str]] | None = None,
+    max_states: int = 5000,
+    only_needed: bool = False,
+) -> dict:
+    """Unified deterministic Stage 1 preflight: diagnostics + component joint solver.
+
+    Reports all provable issues (roster, source conflict, timing, order, budget)
+    in a single pass, keeps missing-evidence obligations in ``unchecked_req_ids``,
+    auto-derives uncovered source-clause segments when callers omit
+    ``required_segments_by_component``, and solves each interaction component
+    without recommending semantically incomplete mechanical combinations.
+
+    With ``only_needed=True`` the component-solve phase is restricted to
+    components linked to reported problems, unchecked obligations or uncovered
+    auto-derived clauses; the gate path uses this to avoid solving every
+    component on each candidate evaluation while preserving summary semantics
+    for the components that can report incompleteness.
+    """
+    diag = diagnose_stage1(
+        data, novel, menu, cap, budget,
+        known_characters=known_characters,
+        allow_legacy_fatal=allow_legacy_fatal,
+    )
+    solved, summary = _solve_preflight_components(
+        data, novel, menu, cap, diag,
+        required_segments_by_component=required_segments_by_component,
+        only_needed=only_needed,
+        max_states=max_states,
+    )
+    coverage = dict(diag.get("coverage") or {})
+    coverage["component_summary"] = summary
+    return {
+        **diag,
+        "coverage": coverage,
+        "components": solved,
+        "component_summary": summary,
+    }
