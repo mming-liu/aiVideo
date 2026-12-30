@@ -10,6 +10,9 @@ from shared.plan_cache import plan_digest
 from shared.run_scope import ensure_script_identity
 from step01_script_gen.lightweight_plan import dialogue_speakers
 from step01_script_gen.plan_feasibility import bind_plan_identity, plan_voice_entries
+from step01_script_gen.plan_feasibility_parts.voice_represent import (
+    plan_voice_cross_shot_spans,
+)
 from step01_script_gen.quality_issues import _VALID_TIME_OF_DAY
 from step01_script_gen.timecode import write_timeline_from_durations
 
@@ -278,7 +281,46 @@ def voice_assignment_issues(source, voices):
         if legal and ([span for _, span in spans] != legal
                       or any(right != left + 1 for (left, _), (right, _) in zip(spans, spans[1:]))):
             report("SPEECH_SPLIT_MISMATCH", path, f"{ref} 必须将 {legal} 依次完整分配到相邻镜头")
+        lanes = {
+            str(shots[i].get("timeline") or "present")
+            for i, _ in spans
+            if 0 <= i < len(shots) and isinstance(shots[i], dict)
+        }
+        if len(lanes) > 1:
+            report("SPEECH_TIMELINE_MISMATCH", path,
+                   f"{ref} 跨镜发声必须位于同一故事时间线（实际: {', '.join(sorted(lanes))}）")
     return issues
+
+
+def _attach_frozen_voice_contract(source, plan, voices):
+    """Attach compiler-frozen legal split spans and enforce one story timeline."""
+    for ref, voice in voices.items():
+        spans = plan_voice_cross_shot_spans(
+            plan, voice_id=ref, text=voice.get("text"),
+        )
+        if spans:
+            voice["legal_split_spans"] = [[int(left), int(right)] for left, right in spans]
+    shots = source.get("shots") if isinstance(source, dict) else None
+    if isinstance(shots, list):
+        lanes_by_ref = defaultdict(set)
+        for shot in shots:
+            if not isinstance(shot, dict):
+                continue
+            lane = str(shot.get("timeline") or "present")
+            for window in shot.get("speech") or []:
+                if not isinstance(window, dict):
+                    continue
+                ref = window.get("voice_ref")
+                if isinstance(ref, str) and ref in voices:
+                    lanes_by_ref[ref].add(lane)
+        for ref, lanes in lanes_by_ref.items():
+            if len(lanes) > 1:
+                raise SpatialIrError(
+                    "SPEECH_TIMELINE_MISMATCH",
+                    f"speech.{ref}",
+                    f"声音 {ref} 跨镜发声必须位于同一故事时间线（实际: {', '.join(sorted(lanes))}）",
+                )
+    return voices
 
 
 def _locked_voices(source, plan):
@@ -312,7 +354,7 @@ def _locked_voices(source, plan):
             entries = plan_voice_entries(plan)
         except ValueError as exc:
             raise SpatialIrError("INVALID_SPEECH_PLAN", "plan", str(exc)) from exc
-        return {
+        voices = {
             e["id"]: {
                 **e,
                 "speaker_name": e.get("speaker", "") if e["kind"] == "dialogue" else e.get("voice_role", ""),
@@ -320,6 +362,7 @@ def _locked_voices(source, plan):
             }
             for e in entries
         }
+        return _attach_frozen_voice_contract(source, plan, voices)
     # The legacy plan resolves unadapted dialogue speakers by exact text, not
     # voice_ref. Do not silently rebind identical text to the last speaker.
     speech_by_text = defaultdict(set)
@@ -335,9 +378,10 @@ def _locked_voices(source, plan):
         entries = plan_voice_entries(plan)
     except ValueError as exc:
         raise SpatialIrError("INVALID_SPEECH_PLAN", "plan", str(exc)) from exc
-    return {e["id"]: {**e, "speaker_name": speakers.get(e["text"], e.get("speaker", ""))
-                     if e["kind"] == "dialogue" else e.get("voice_role", ""),
-                     "delivery": deliveries.get(e["id"])} for e in entries}
+    voices = {e["id"]: {**e, "speaker_name": speakers.get(e["text"], e.get("speaker", ""))
+                       if e["kind"] == "dialogue" else e.get("voice_role", ""),
+                       "delivery": deliveries.get(e["id"])} for e in entries}
+    return _attach_frozen_voice_contract(source, plan, voices)
 
 
 def collect_visibility_issues(source, plan):

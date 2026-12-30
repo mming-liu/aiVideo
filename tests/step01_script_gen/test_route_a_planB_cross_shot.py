@@ -18,6 +18,7 @@ from _text_gen.models import TextGenerationResult
 from shared import presentation_contract as pc
 from shared import speech_execution as speech
 from shared.plan_cache import plan_digest
+from step01_script_gen import episode_split as es
 from step01_script_gen import lightweight_plan as lw
 from step01_script_gen import lightweight_plan_two_stage as lpt
 from step01_script_gen import plan_feasibility as pf
@@ -1936,3 +1937,127 @@ def test_p2_2_authorized_helpers_accept_cap_and_bind_uses_active_cap(monkeypatch
     monkeypatch.setattr(route, "active_shot_cap", lambda: CAP)
     issues = route.bind_diagnostics(stage2, prepared, menu, ANON_NOVEL_24)["issues"]
     assert not issues, issues
+
+
+# ---------------------------------------------------------------------------
+# Batch 3 WP3: downstream recovery, timeline guard, episode split protection
+# ---------------------------------------------------------------------------
+
+def _batch3_anon_plan(monkeypatch):
+    novel = ANON_NOVEL_24
+    menu = _run_menu(novel)
+    ref = _menu_ref(novel, menu, ANON_QUOTE_24)
+    stage1 = _single_spoken_stage1(
+        ref, "值班员",
+        "值班员说明港口逐项核对货船登记、货物与人员并交由主管复核签字归档。",
+        "值班员说明仓库核验记录流程。",
+    )
+    plan, _result, _service = _run_two_stage_plan(monkeypatch, novel, stage1)
+    planned = _frozen_unit(plan, ANON_QUOTE_24)
+    spans = _assert_cross_shot_spans(
+        ANON_QUOTE_24, planned.get("cross_shot_spans"),
+    )
+    return novel, plan, spans
+
+
+def test_batch3_cross_shot_downstream_recovery_layout_and_speech_execution(monkeypatch):
+    novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    ir = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
+    compiled = compile_chapter(ir, plan)
+    report, problems = speech.gate_problems(compiled, plan=plan)
+    assert not problems and report["status"] == speech.STATUS_RESOLVED
+
+    execution = speech.resolve_speech_execution(compiled, plan=plan)
+    assert execution["status"] == speech.STATUS_RESOLVED
+    record = execution["voices"]["D1"]
+    assert record["text"] == ANON_QUOTE_24
+    assert _pairs(record["spans"]) == spans
+    pieces = []
+    for shot in compiled["shots"]:
+        windows = execution["shots"][shot["index"]]["windows"]
+        assert len(windows) == 1 and windows[0]["voice_ref"] == "D1"
+        pieces.append(windows[0]["text"])
+    assert "".join(pieces) == ANON_QUOTE_24
+
+    units = pf.voice_units(plan, compiled["shots"])
+    dialogue = [u for u in units if u["text"] == ANON_QUOTE_24]
+    assert len(dialogue) == 1
+    indexes = dialogue[0]["shot_indexes"]
+    assert indexes == [str(i) for i in range(1, len(spans) + 1)]
+    assert dialogue[0]["n_shots"] == len(spans)
+
+    windows_by_shot = {}
+    cursor = 0.0
+    for shot in compiled["shots"]:
+        duration = float(shot.get("duration_sec") or shot.get("duration"))
+        windows_by_shot[str(shot["index"])] = (cursor, cursor + duration)
+        cursor += duration
+    tracks, layout_problems = pf.layout_voice_entries(units, windows_by_shot)
+    assert not layout_problems, layout_problems
+    track = next(t for t in tracks if t["id"] == "D1")
+    assert track["text"] == ANON_QUOTE_24
+    assert track["shot_indexes"] == indexes
+    assert track["start"] == 0.0
+    assert track["end"] <= windows_by_shot[indexes[-1]][1] + 1e-6
+
+
+def test_batch3_episode_split_preserves_cross_shot_voice_and_rejects_hard_limit(monkeypatch):
+    novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    schedule = es.plan_episodes(
+        novel, plan, comfort_sec=8.0, hard_max_sec=30.0, min_sec=1.0, max_count=4,
+    )
+    assert schedule["episode_count"] == 1
+    episode = schedule["episodes"][0]
+    assert episode["beat_uids"] == ["b01"]
+    assert episode["est_sec"] <= 30.0
+    subplan = es.build_episode_subplan(plan, episode, novel, episode_count=1)
+    assert subplan["dialogue_lines"] == [ANON_QUOTE_24]
+    frozen = _frozen_unit(subplan, ANON_QUOTE_24)
+    assert _pairs(frozen.get("cross_shot_spans")) == spans
+    row = _voice_row(subplan, ANON_QUOTE_24)
+    assert _pairs(row["legal_split_spans"]) == spans
+
+    with pytest.raises(ValueError, match="cross_shot_voice_exceeds_hard_limit"):
+        es.plan_episodes(
+            novel, plan, comfort_sec=8.0, hard_max_sec=12.0, min_sec=1.0, max_count=4,
+        )
+
+
+def test_batch3_dialogue_gate_requires_exact_frozen_pieces_and_adjacent_shots(monkeypatch):
+    _novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    first, second = spans
+
+    def script_for(cut_left, cut_right, second_index=2):
+        return {"shots": [
+            {"index": 1, "narration_segment":
+                "值班员：“" + ANON_QUOTE_24[cut_left:cut_right] + "”"},
+            {"index": second_index, "narration_segment":
+                "值班员：“" + ANON_QUOTE_24[cut_right:] + "”"},
+        ]}
+
+    authorized = script_for(first[0], first[1])
+    ok, broken = pf.check_script_dialogue_integrity(authorized, plan)
+    assert ok and not broken, broken
+    shifted = script_for(first[0], first[1] - 1)
+    ok, broken = pf.check_script_dialogue_integrity(shifted, plan)
+    assert not ok and broken and broken[0]["reason"] == "cross_shot_split", broken
+    gapped = script_for(first[0], first[1], second_index=3)
+    ok, broken = pf.check_script_dialogue_integrity(gapped, plan)
+    assert not ok and any(item["reason"] == "cross_shot_gap" for item in broken), broken
+
+    unfrozen = copy.deepcopy(plan)
+    unfrozen.pop("voice_contract", None)
+    ok, broken = pf.check_script_dialogue_integrity(authorized, unfrozen)
+    assert not ok and broken and broken[0]["reason"] == "cross_shot_split", broken
+
+
+def test_batch3_voice_assignment_reports_cross_timeline_split(monkeypatch):
+    plan, quote, spans, voices = _direct_sentence_split_plan()
+    timelines = ["present", "past"] + ["present"] * (len(spans) - 2)
+    bad = _director_ir(plan, "值班员", spans, quote, timelines=timelines)
+    issues = voice_assignment_issues(bad, voices)
+    assert any(
+        issue["code"] == "SPEECH_TIMELINE_MISMATCH"
+        and issue["path"] == "speech.D1"
+        for issue in issues
+    ), issues

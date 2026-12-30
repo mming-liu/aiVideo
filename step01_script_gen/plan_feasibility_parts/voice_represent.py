@@ -573,7 +573,156 @@ def _line_forms(line: str) -> list:
             if nf and nf not in out:
                 out.append(nf)
     return out
-def _line_span_in_units(line: str, units_raw: list, start: int | None = None) -> tuple:
+def _frozen_lock_units(plan) -> list:
+    """Frozen voice-contract lock units from a Route A v2 plan (never guessed)."""
+    if not isinstance(plan, dict):
+        return []
+    contract = plan.get("voice_contract")
+    lock = contract.get("lock") if isinstance(contract, dict) else None
+    units = lock.get("units") if isinstance(lock, dict) else None
+    return [unit for unit in units if isinstance(unit, dict)] if isinstance(units, list) else []
+
+
+def _voice_unit_chain(plan, voice_id) -> list:
+    """Resolve a plan voice reference (D1/N1) to its locked unit UIDs."""
+    if not isinstance(plan, dict) or not isinstance(voice_id, str) or not voice_id:
+        return []
+    speech = plan.get("speech")
+    voices = speech.get("voices") if isinstance(speech, dict) else None
+    declared = voices.get(voice_id) if isinstance(voices, dict) else None
+    if not isinstance(declared, dict):
+        return []
+    uid = declared.get("unit_uid")
+    if not isinstance(uid, str) or not uid:
+        return []
+    locked = []
+    for row in plan.get("voice_units") or []:
+        if not isinstance(row, dict) or row.get("unit_uid") != uid:
+            continue
+        locked_uid = row.get("locked_unit_uid")
+        if isinstance(locked_uid, str) and locked_uid:
+            locked.append(locked_uid)
+    return list(dict.fromkeys([*locked, uid]))
+
+
+def plan_voice_cross_shot_spans(plan, *, voice_id=None, text=None, cap=None):
+    """Return validated frozen ``cross_shot_spans`` for one voice, else ``None``.
+
+    Only the compiler-frozen ``voice_contract.lock.units`` authorization is
+    accepted.  Identity is resolved through ``speech.voices`` →
+    ``voice_units.locked_unit_uid`` first (exact text is a strict fallback),
+    and every span must pass the compiler's own structural validator under the
+    current single-shot cap.  Invalid or missing authorization returns ``None``
+    so every consumer stays fail-closed and never guesses a comma cut.
+    """
+    units = _frozen_lock_units(plan)
+    if not units:
+        return None
+    target = None
+    if isinstance(voice_id, str) and voice_id:
+        chain = _voice_unit_chain(plan, voice_id)
+        for uid in chain:
+            matches = [unit for unit in units if unit.get("unit_uid") == uid]
+            if len(matches) == 1:
+                target = matches[0]
+                break
+    if target is None and isinstance(text, str):
+        matches = [unit for unit in units if unit.get("text") == text]
+        if len(matches) == 1:
+            target = matches[0]
+    if target is None:
+        return None
+    unit_text = target.get("text")
+    raw_spans = target.get("cross_shot_spans")
+    if not isinstance(unit_text, str) or not raw_spans:
+        return None
+    if isinstance(text, str) and text != unit_text:
+        return None
+    if cap is None:
+        cap = float(active_shot_cap())
+    try:
+        from step01_script_gen.plan_voice_compiler import validate_cross_shot_spans
+        return validate_cross_shot_spans(unit_text, raw_spans, cap=float(cap))
+    except (TypeError, ValueError):
+        return None
+
+
+_AUTHORIZED_QUOTE_PAIRS = {"“": "”", "‘": "’", "「": "」", "『": "』",
+                          '"': '"', "'": "'"}
+
+
+def _authorized_shot_piece_forms(raw) -> set:
+    """Raw shot narration text without speaker prefix / outer quote wrapper."""
+    _prefix, body = _split_speaker_prefix(str(raw or ""))
+    forms = {body}
+    stripped = body.strip()
+    forms.add(stripped)
+    if len(stripped) >= 2 and _AUTHORIZED_QUOTE_PAIRS.get(stripped[0]) == stripped[-1]:
+        forms.add(stripped[1:-1])
+        forms.add(stripped[1:-1].strip())
+    return forms
+
+
+def _validated_authorized_spans(line: str, authorized_spans):
+    if not authorized_spans:
+        return None
+    try:
+        spans = list(authorized_spans)
+    except TypeError:
+        return None
+    if not spans:
+        return None
+    out = []
+    cursor = 0
+    for item in spans:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None
+        start, end = item
+        if type(start) is not int or type(end) is not int:
+            return None
+        if start != cursor or not (0 <= start < end <= len(line)):
+            return None
+        out.append((start, end))
+        cursor = end
+    if cursor != len(line):
+        return None
+    return tuple(out)
+
+
+def _authorized_cross_shot_match(line: str, units_raw: list, starts: list,
+                                 authorized_spans):
+    """Match frozen authorized pieces to strictly ordered adjacent shot texts."""
+    spans = _validated_authorized_spans(line, authorized_spans)
+    if not spans:
+        return None
+    pieces = [line[start:end] for start, end in spans]
+    n = len(units_raw)
+    try:
+        from shared.content_safety import sanitize_narration
+    except Exception:  # noqa: BLE001 - missing sanitizer only narrows matching
+        sanitize_narration = None
+    for i in starts:
+        if not (0 <= i < n) or i + len(pieces) > n:
+            continue
+        matched = True
+        for offset, expected in enumerate(pieces):
+            actual_forms = _authorized_shot_piece_forms(units_raw[i + offset])
+            if expected in actual_forms:
+                continue
+            if sanitize_narration is not None:
+                expected_safe = sanitize_narration(expected)
+                if any(sanitize_narration(form) == expected_safe
+                       for form in actual_forms if form is not None):
+                    continue
+            matched = False
+            break
+        if matched:
+            return list(range(i, i + len(pieces)))
+    return None
+
+
+def _line_span_in_units(line: str, units_raw: list, start: int | None = None,
+                        *, authorized_spans=None) -> tuple:
     """台词/旁白在镜头旁白序列上的**落点** → `(hit, joinable, span)`.
 
     **单一实现**：整稿台词门（`start=None`，任一起点）、事件履约契约的按镜核验
@@ -653,12 +802,22 @@ def _line_span_in_units(line: str, units_raw: list, start: int | None = None) ->
                     break
             if hit:
                 break
+    if not hit and authorized_spans:
+        _authorized_span = _authorized_cross_shot_match(
+            line, units_raw, _starts, authorized_spans,
+        )
+        if _authorized_span is not None:
+            return True, True, _authorized_span
     return hit, joinable, span
-def _line_hit_in_units(line: str, units_raw: list, start: int | None = None) -> tuple:
+def _line_hit_in_units(line: str, units_raw: list, start: int | None = None,
+                       *, authorized_spans=None) -> tuple:
     """`_line_span_in_units` 的命中读数（薄包装：既有调用点不改口径）."""
-    _hit, _joinable, _span = _line_span_in_units(line, units_raw, start)
+    _hit, _joinable, _span = _line_span_in_units(
+        line, units_raw, start, authorized_spans=authorized_spans,
+    )
     return _hit, _joinable
-def _line_offset_in_units(line: str, units_raw: list, start: int) -> tuple:
+def _line_offset_in_units(line: str, units_raw: list, start: int,
+                          *, authorized_spans=None) -> tuple:
     """台词**落点读数** → `(hit, 该镜内的起点偏移)`；存在性与顺序**共用同一次匹配**.
 
     为什么必须共用（第 17 轮复核 P1-①）：存在性走 `_line_hit_in_units`（容忍标点、
@@ -669,7 +828,9 @@ def _line_offset_in_units(line: str, units_raw: list, start: int) -> tuple:
     偏移只用于**同一镜内**的相对先后比较（多形态取最小，各形态间的整体位移是同一常数，
     不改相对序）。
     """
-    _hit, _ = _line_hit_in_units(line, units_raw, start=start)
+    _hit, _ = _line_hit_in_units(
+        line, units_raw, start=start, authorized_spans=authorized_spans,
+    )
     if not _hit:
         return False, -1
     _i0 = int(start)
@@ -770,8 +931,9 @@ def check_script_dialogue_integrity(script: dict, plan: dict | None) -> tuple:
         九审 P2-4）= 带说话人前缀的旁白不含任何计划句（稿件另编了计划外对白）。
     """
     try:
-        lines = [e["text"] for e in plan_voice_entries(plan)
-                 if e["kind"] == VOICE_KIND_DIALOGUE]
+        dialogue_entries = [e for e in plan_voice_entries(plan)
+                            if e["kind"] == VOICE_KIND_DIALOGUE]
+        lines = [e["text"] for e in dialogue_entries]
     except Exception as exc:
         # 改编块不可消费时不得退回基底：完整性门直接 fail-closed。
         return False, [{"line": "", "reason": "adaptation_gate_error: %s" % exc}]
@@ -802,10 +964,16 @@ def check_script_dialogue_integrity(script: dict, plan: dict | None) -> tuple:
 
     broken: list = []
     all_line_forms: list = []
-    for line in lines:
+    for _entry in dialogue_entries:
+        line = _entry["text"]
+        authorized = plan_voice_cross_shot_spans(
+            plan, voice_id=_entry.get("id"), text=line,
+        )
         all_line_forms.extend(_line_forms(line))
         # 整稿门：**任一起点**均可；判据本体与事件门的按镜核验同源
-        hit, _joinable = _line_hit_in_units(line, units_raw)
+        hit, _joinable = _line_hit_in_units(
+            line, units_raw, authorized_spans=authorized,
+        )
         if not hit:
             broken.append({"line": str(line)[:60],
                            "reason": "cross_shot_split" if _joinable else "not_found"})
@@ -813,7 +981,9 @@ def check_script_dialogue_integrity(script: dict, plan: dict | None) -> tuple:
         # 2026-11-07（复核 P1）：跨镜拼回的台词必须落在**连续**镜头上。旧实现的
         # 单元序列只收「有旁白的镜头」，中间夹一个空镜时拼接仍成立 → 声音被空镜
         # 切断却照样过门（台词门与事件门都放行，voice_units 的 shot_indexes 为空）。
-        _hit2, _join2, _span2 = _line_span_in_units(line, units_raw)
+        _hit2, _join2, _span2 = _line_span_in_units(
+            line, units_raw, authorized_spans=authorized,
+        )
         if _hit2 and len(_span2) > 1:
             _nums = []
             for _u in _span2:

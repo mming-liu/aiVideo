@@ -931,7 +931,14 @@ def authoring_voice_index(plan):
             "symbol_count": len(text),
             "estimated_full_duration_ms": est_ms,
         }
-        if spans := find_legal_split(text, cap=cap, source_spans=True):
+        frozen_spans = voice.get("legal_split_spans")
+        if frozen_spans:
+            row["must_split_across_shots"] = True
+            row["min_shots"] = len(frozen_spans)
+            row["legal_split_spans"] = [
+                [int(left), int(right)] for left, right in frozen_spans
+            ]
+        elif spans := find_legal_split(text, cap=cap, source_spans=True):
             row["must_split_across_shots"] = True
             row["min_shots"] = len(spans)
             row["legal_split_spans"] = spans

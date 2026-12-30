@@ -468,18 +468,102 @@ def _assign_beats_to_events(
     return buckets
 
 
+def _protected_key_for(kind: str, uid: str, protected_keys):
+    if not protected_keys:
+        return None
+    key = (kind, uid)
+    if key in protected_keys:
+        return key
+    if "_s" in uid:
+        base = (kind, uid.rsplit("_s", 1)[0])
+        if base in protected_keys:
+            return base
+    return None
+
+
+def _protected_refs_in_beats(beats, protected_keys) -> set:
+    found = set()
+    for beat in beats or []:
+        if not isinstance(beat, dict):
+            continue
+        ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+        key = _protected_key_for(
+            str(ref.get("kind") or ""), str(ref.get("uid") or ""), protected_keys,
+        )
+        if key is not None:
+            found.add(key)
+    return found
+
+
+def _protected_cross_shot_voices(plan: dict, voice_map: dict) -> dict:
+    """Validate frozen cross-shot units and resolve protected view voice keys."""
+    if not isinstance(plan, dict):
+        return {}
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        _frozen_lock_units,
+        plan_voice_cross_shot_spans,
+    )
+
+    lock_units = _frozen_lock_units(plan)
+    if not lock_units:
+        return {}
+    from step01_script_gen.plan_voice_compiler import validate_cross_shot_spans
+
+    cap = float(active_shot_cap())
+    authorized_texts: set[str] = set()
+    for unit in lock_units:
+        if "cross_shot_spans" not in unit or unit.get("cross_shot_spans") is None:
+            continue
+        text = unit.get("text")
+        if not isinstance(text, str):
+            raise ValueError("cross_shot_voice_invalid: 冻结跨镜声音缺少文本")
+        try:
+            validate_cross_shot_spans(text, unit.get("cross_shot_spans"), cap=cap)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"cross_shot_voice_invalid: {exc}") from exc
+        authorized_texts.add(text)
+    if not authorized_texts:
+        return {}
+
+    speech = plan.get("speech")
+    voices = speech.get("voices") if isinstance(speech, dict) else None
+    uid_to_ref = {
+        str(meta.get("unit_uid")): ref
+        for ref, meta in (voices or {}).items()
+        if isinstance(meta, dict) and isinstance(meta.get("unit_uid"), str)
+        and meta.get("unit_uid")
+    }
+    protected: dict[tuple[str, str], tuple] = {}
+    for key, unit in voice_map.items():
+        if not isinstance(unit, dict):
+            continue
+        text = str(unit.get("text") or "")
+        if text not in authorized_texts:
+            continue
+        ref = uid_to_ref.get(str(key[1]))
+        spans = plan_voice_cross_shot_spans(plan, voice_id=ref, text=text) if ref else None
+        if spans is None:
+            spans = plan_voice_cross_shot_spans(plan, text=text)
+        if spans:
+            protected[key] = spans
+    return protected
+
+
 def _split_long_beat(
     beat: dict,
     voice_map: dict[tuple[str, str], dict],
     *,
     part_cap_sec: float,
     visual_beat_sec: float,
+    protected_keys=None,
 ) -> list[dict]:
     """Split a single over-limit beat cleanly at sentence-end boundaries (`find_legal_split`)."""
     ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
     kind = str(ref.get("kind") or pc.KIND_VISUAL)
     uid = str(ref.get("uid") or "")
     if kind not in (pc.KIND_DIALOGUE, pc.KIND_NARRATION) or (kind, uid) not in voice_map:
+        return [{"beat": copy.deepcopy(beat), "split_part": None}]
+    if _protected_key_for(kind, uid, protected_keys) is not None:
         return [{"beat": copy.deepcopy(beat), "split_part": None}]
 
     unit = voice_map[(kind, uid)]
@@ -579,6 +663,7 @@ def _decompose_giant_event(
     target_cap: float,
     hard_max: float,
     visual_beat_sec: float,
+    protected_keys=None,
 ) -> list[dict[str, Any]]:
     """Split a single >hard_max event only along internal beats or `find_legal_split` breaks."""
     pieces: list[dict] = []
@@ -589,6 +674,7 @@ def _decompose_giant_event(
                 b, voice_map,
                 part_cap_sec=max(float(MIN_SHOT_DURATION), target_cap - DEFAULT_EVENT_BOUNDARY_SEC),
                 visual_beat_sec=visual_beat_sec,
+                protected_keys=protected_keys,
             ))
         else:
             pieces.append({"beat": copy.deepcopy(b), "split_part": None})
@@ -820,6 +906,16 @@ def plan_episodes(
         raise ValueError("outline_plan 缺少 events 或 beats，无法按事件边界分集")
 
     voice_map = _voice_unit_map(view)
+    protected = _protected_cross_shot_voices(outline_plan, voice_map)
+    for key in protected:
+        unit = voice_map.get(key) or {}
+        unit_text = str(unit.get("text") or "")
+        whole_sec = float(_estimate_duration(unit_text)) if unit_text else 0.0
+        if whole_sec > h_sec + 1e-6:
+            raise ValueError(
+                f"cross_shot_voice_exceeds_hard_limit: 跨镜声音单元 {key[1]} 整条估时 "
+                f"{whole_sec:.2f}s 超过单集硬上限 {h_sec:g}s"
+            )
     require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
     buckets = _assign_beats_to_events(
         events,
@@ -841,9 +937,19 @@ def plan_episodes(
                 ei, ev_summary, ev_beats, voice_map,
                 target_cap=c_sec, hard_max=h_sec,
                 visual_beat_sec=visual_beat_sec,
+                protected_keys=protected,
             ))
         else:
             event_units.append(whole)
+
+    for unit in event_units:
+        if not _protected_refs_in_beats(unit.get("beats"), protected):
+            continue
+        if float(unit.get("est_sec") or 0.0) > h_sec + 1e-6:
+            raise ValueError(
+                f"cross_shot_voice_exceeds_hard_limit: 跨镜声音单元所在打包单位估时 "
+                f"{float(unit.get('est_sec') or 0.0):.2f}s 超过单集硬上限 {h_sec:g}s"
+            )
 
     total_est = round(sum(float(u["est_sec"]) for u in event_units), 2)
     total_voice = round(sum(float(u["voice_sec"]) for u in event_units), 2)
@@ -869,6 +975,28 @@ def plan_episodes(
         bins = _pack_with_dialogue(event_units, h_sec)
         over_cap = len(bins) > m_cnt
         split_reason = "dialogue_boundary_repack"
+
+    if protected:
+        seen_episodes: dict[tuple[str, str], list[int]] = {}
+        for ep_idx, group in enumerate(bins, 1):
+            ep_protected: set = set()
+            for unit in group:
+                ep_protected.update(_protected_refs_in_beats(unit.get("beats"), protected))
+            if ep_protected and _bin_stats(group)[0] > h_sec + 1e-6:
+                raise ValueError(
+                    f"cross_shot_voice_exceeds_hard_limit: 第 {ep_idx} 集含跨镜声音单元，"
+                    f"估时 {_bin_stats(group)[0]:.2f}s 超过单集硬上限 {h_sec:g}s"
+                )
+            for key in ep_protected:
+                seen_episodes.setdefault(key, []).append(ep_idx)
+        split_keys = {key: eps for key, eps in seen_episodes.items() if len(eps) > 1}
+        if split_keys:
+            detail = "; ".join(
+                f"{key[1]} -> episodes {eps}" for key, eps in sorted(split_keys.items())
+            )
+            raise ValueError(
+                f"cross_shot_voice_split_across_episodes: 授权跨镜声音单元被分集撕裂（{detail}）"
+            )
 
     episodes: list[dict[str, Any]] = []
     for ep_idx, b_units in enumerate(bins, 1):

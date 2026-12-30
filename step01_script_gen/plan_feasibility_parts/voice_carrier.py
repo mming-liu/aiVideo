@@ -297,7 +297,10 @@ def voice_units(plan, shots) -> list:
     """
     from .beat_carrier import BeatRecord  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
     from .contract_checks import coerce_ref_index  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
-    from .voice_represent import _line_span_in_units  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
+    from .voice_represent import (  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
+        _line_span_in_units,
+        plan_voice_cross_shot_spans,
+    )
     entries = plan_voice_entries(plan)
     if not entries:
         return []
@@ -347,6 +350,9 @@ def voice_units(plan, shots) -> list:
         _sids = _decl.get((e["kind"], e["index"])) or []
         _first = _sids[0] if _sids else None
         _span: list = []
+        _authorized = plan_voice_cross_shot_spans(
+            plan, voice_id=e.get("id"), text=e["text"],
+        )
         # 起点：声明承载它的**任一**镜头（坐标在这里从镜头坐标换成单元坐标）。
         # 2026-11-07（run13/run15 实测）：一个节拍可由多镜共同承载，旁白完全可能
         # 落在**后**一镜（前一镜在说别的）。旧实现只取「第一个有文本的声明镜头」当
@@ -357,7 +363,10 @@ def voice_units(plan, shots) -> list:
         _hit = False
         _units: list = []
         for _cand_start in _starts:
-            _hit, _join, _units = _line_span_in_units(e["text"], units_raw, _cand_start)
+            _hit, _join, _units = _line_span_in_units(
+                e["text"], units_raw, _cand_start,
+                authorized_spans=_authorized,
+            )
             if _hit:
                 break
         if _hit:
