@@ -60,9 +60,7 @@ def _is_natural_pause_boundary(text: str, boundary: int) -> bool:
         return False
     left = text[boundary - 1] in _PAUSE_CUT_CHARS
     right = text[boundary] in _PAUSE_CUT_CHARS
-    if left and right:
-        return False
-    return left or right
+    return left and not right
 
 
 def validate_cross_shot_spans(text: str, spans, *, cap: float,

@@ -10,7 +10,7 @@ import re
 from shared.plan_cache import plan_digest
 from shared.speech_execution import DELIVERY_INNER, DELIVERY_NARRATION, DELIVERY_SPOKEN
 from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_text
-from step01_script_gen.timecode import _estimate_duration
+from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
     collect_voice_compile_issues, compile_voice_units,
@@ -842,6 +842,8 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                         if not (in_group or in_sub):
                             continue
                         cand = Span(start, end)
+                        if quoted_selection and not any(quote.contains(cand) for quote in quotes):
+                            continue
                         cand_text = novel[start:end]
                         if not norm_carrier_text(cand_text):
                             continue
@@ -1753,6 +1755,9 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
             text = novel[start:end]
             if not norm_carrier_text(text):
                 continue
+            if (req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+                    and not any(quote.contains(span) for quote in quotes)):
+                continue
             cross_shot_spans = None
             legal_split_spans = None
             estimate = float(_estimate_duration(text))
@@ -2507,7 +2512,8 @@ def _check_spoken_proofs(payload, prepared, novel, findings):
         matched = any(
             v["voice_id"] == proof["voice_id"]
             and norm_carrier_text(proof["voice_excerpt"])
-            and proof["voice_excerpt"] in (anchor_text if anchor_text is not None else v["text"])
+            and proof["voice_excerpt"] in v["text"]
+            and (anchor_text is None or proof["voice_excerpt"] in anchor_text)
             for v in checks[rid]
         )
         if not matched:
@@ -2521,10 +2527,10 @@ def _check_spoken_proofs(payload, prepared, novel, findings):
 
 
 def _check_proofs(payload, prepared, novel, findings):
-    errors = _check_narration_proofs(payload, prepared, novel, findings)
-    if errors:
-        return errors
-    return _check_spoken_proofs(payload, prepared, novel, findings)
+    return [
+        *_check_narration_proofs(payload, prepared, novel, findings),
+        *_check_spoken_proofs(payload, prepared, novel, findings),
+    ]
 
 
 def semantic_review_packet(prepared, novel, *, revision_diffs=None):
@@ -2836,7 +2842,6 @@ def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
     shape_bad = bool(issues)
     _bind_cap = None
     try:
-        from step01_script_gen.plan_feasibility import active_shot_cap
         _bind_cap = active_shot_cap()
     except Exception:  # noqa: BLE001 - cap only feeds evidence text
         _bind_cap = None
@@ -2961,7 +2966,7 @@ def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
                     try:
                         validate_cross_shot_spans(
                             u.text, u.cross_shot_spans,
-                            cap=float(_bind_cap) if _bind_cap else 15.0,
+                            cap=float(_bind_cap) if _bind_cap else float(active_shot_cap()),
                         )
                     except VoiceCompileError as exc:
                         issues.append((

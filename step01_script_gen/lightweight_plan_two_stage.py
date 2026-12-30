@@ -1185,7 +1185,7 @@ def _merge_stage2_collect(
     for idx, entry in enumerate(narration_lines, 1):
         est = float(_estimate_duration(entry["text"]))
         total_sec += est
-        if est > eff_cap + 0.01:
+        if est > eff_cap + 0.01 and norm_carrier_text(entry["text"]) not in authorized_cross:
             problems.append(_problem(
                 "stage2_voice_over_cap",
                 f"narration_lines[{idx - 1}]",
@@ -1599,6 +1599,7 @@ def _compile_locked_stage2_collect(
     budget_max: float | None = None,
     voice_context: dict | None = None,
     skip_hook_check: bool = False,
+    shot_cap: float | None = None,
 ) -> tuple[dict | None, list[dict]]:
     """Collect all independently checkable Stage 2 compile problems.
 
@@ -1951,7 +1952,12 @@ def _compile_locked_stage2_collect(
         ) or [])
     except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
         acceptance = [_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}")]
-    acceptance = _filter_planb_acceptance_problems(acceptance, plan)
+    acceptance_cap = shot_cap
+    if acceptance_cap is None and isinstance(voice_context, dict):
+        _context_cap = voice_context.get("cap")
+        if isinstance(_context_cap, (int, float)) and not isinstance(_context_cap, bool):
+            acceptance_cap = float(_context_cap)
+    acceptance = _filter_planb_acceptance_problems(acceptance, plan, cap=acceptance_cap)
     if acceptance:
         existing_keys = {
             (p.get("code"), p.get("path"), p.get("required_fact_index"))
@@ -1975,6 +1981,7 @@ def compile_locked_stage2_plan(
     *,
     budget_max: float | None = None,
     voice_context: dict | None = None,
+    shot_cap: float | None = None,
 ) -> tuple[dict | None, list[dict]]:
     """Compile a merged Stage 2 answer into the full legacy plan contract.
 
@@ -1985,7 +1992,7 @@ def compile_locked_stage2_plan(
     """
     plan, problems = _compile_locked_stage2_collect(
         locked_stage1, merged_plan, novel_text,
-        budget_max=budget_max, voice_context=voice_context,
+        budget_max=budget_max, voice_context=voice_context, shot_cap=shot_cap,
     )
     if problems:
         return None, problems
@@ -2397,7 +2404,8 @@ _UPSTREAM_ADMISSION_CODES = frozenset({
 })
 
 
-def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None) -> list[dict]:
+def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None,
+                           cap: float | None = None) -> list[dict]:
     """Run the unified V2 production admission gate over a compiled route-A plan."""
     try:
         from step01_v2.production import admit_production_plan
@@ -2411,7 +2419,7 @@ def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None
     except Exception as exc:  # noqa: BLE001 - admission is a hard Stage 2 gate
         raw_problems = getattr(exc, "problems", None)
         if (isinstance(raw_problems, list) and raw_problems
-                and not _filter_planb_acceptance_problems(raw_problems, plan)):
+                and not _filter_planb_acceptance_problems(raw_problems, plan, cap=cap)):
             return []
         prob = _problem(
             "stage2_v2_admission_failed", "",
@@ -2633,10 +2641,13 @@ def _semantic_protocol_reminder(problems) -> str:
     )
 
 
-def _planb_authorized_units_texts(units) -> set[str]:
+def _planb_authorized_units_texts(units, cap: float | None = None) -> set[str]:
     if not (planb_cross_shot_enabled() and isinstance(units, list)):
         return set()
-    cap = float(active_shot_cap())
+    if cap is None:
+        cap = float(active_shot_cap())
+    else:
+        cap = float(cap)
     authorized: set[str] = set()
     for unit in units:
         if not isinstance(unit, dict):
@@ -2654,26 +2665,32 @@ def _planb_authorized_units_texts(units) -> set[str]:
     return authorized
 
 
-def _planb_authorized_voice_texts(plan: dict) -> set[str]:
+def _planb_authorized_voice_texts(plan: dict, cap: float | None = None) -> set[str]:
     """Exact normalized texts of frozen cross-shot voices validated by the compiler."""
     if not (planb_cross_shot_enabled() and isinstance(plan, dict)):
         return set()
     contract = plan.get("voice_contract")
     lock = contract.get("lock") if isinstance(contract, dict) else None
     units = lock.get("units") if isinstance(lock, dict) else None
-    return _planb_authorized_units_texts(units)
+    return _planb_authorized_units_texts(units, cap=cap)
 
 
-def _filter_planb_acceptance_problems(problems: list, plan: dict) -> list:
+def _filter_planb_acceptance_problems(problems: list, plan: dict,
+                                       cap: float | None = None) -> list:
     """Allow only the representability record of compiler-verified cross-shot voices."""
     if not planb_cross_shot_enabled():
         return list(problems or [])
-    authorized = _planb_authorized_voice_texts(plan)
+    authorized = _planb_authorized_voice_texts(plan, cap=cap)
     if not authorized:
         return list(problems or [])
-    from step01_script_gen.plan_feasibility import plan_dialogue_lines
+    from step01_script_gen.plan_feasibility import (
+        plan_dialogue_lines, plan_narration_entries,
+    )
 
     dialogue = plan_dialogue_lines(plan)
+    narration = [
+        str(entry.get("text") or "") for entry in plan_narration_entries(plan)
+    ]
     filtered: list = []
     for item in problems or []:
         if isinstance(item, dict) and item.get("code") == "budget_unrepresentable":
@@ -2691,6 +2708,17 @@ def _filter_planb_acceptance_problems(problems: list, plan: dict) -> list:
                         pos = int(match.group(1))
                         if 0 <= pos < len(dialogue):
                             text = dialogue[pos]
+            elif kind in ("narration", "N"):
+                if type(idx) is int and 1 <= idx <= len(narration):
+                    text = narration[idx - 1]
+                else:
+                    match = re.search(
+                        r"narration_lines\[(\d+)\]", str(item.get("path") or ""),
+                    )
+                    if match:
+                        pos = int(match.group(1))
+                        if 0 <= pos < len(narration):
+                            text = narration[pos]
             if text and norm_carrier_text(text) in authorized:
                 continue
         filtered.append(item)
@@ -2812,7 +2840,9 @@ def _diagnose_stage2_attempt(
             locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
             skip_source_beat_indices=skip_source_beats,
             authorized_cross_shot_texts=(
-                _planb_authorized_units_texts((prepared.snapshot or {}).get("units"))
+                _planb_authorized_units_texts(
+                    (prepared.snapshot or {}).get("units"), cap=eff_cap,
+                )
                 if prepared is not None else set()
             ),
         )
@@ -2837,6 +2867,7 @@ def _diagnose_stage2_attempt(
                 locked, merged, novel_text, budget_max=eff_budget,
                 voice_context=voice_context,
                 skip_hook_check=bool(voice_route and bind_hook_invalid),
+                shot_cap=eff_cap,
             )
         except Exception as exc:  # noqa: BLE001 - fail-closed diagnostic boundary
             compiled = None
@@ -2854,7 +2885,7 @@ def _diagnose_stage2_attempt(
         all_problems.extend(compile_problems)
 
     if compiled is not None:
-        admission_problems = _v2_admission_problems(compiled, novel_text, eff_budget)
+        admission_problems = _v2_admission_problems(compiled, novel_text, eff_budget, cap=eff_cap)
         all_problems.extend(admission_problems)
         if _episode_capacity_active(eff_budget)[0]:
             try:

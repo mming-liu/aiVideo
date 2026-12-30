@@ -65,6 +65,17 @@ ANON_NOVEL_PREMISE = "清晨，值班员在仓库门口说明：“" + ANON_QUOT
 
 ANON_SHORT_QUOTE = "值夜人员先把仓库外门的封条编号登记在册，再把钥匙交回值班室保管。"
 
+ANON_NARRATION_PREFIX = "值夜员低声说明："
+ANON_UNSPLITTABLE_QUOTE = (
+    "港口值班员在清晨逐项核对每艘到港货船的登记编号和封条编号以及箱内货物的种类数量和外包装是否完好"
+    "随后登记搬运人员的姓名与进出仓库的具体日期时间最后把填好的核验记录交给仓库主管复核签字并归档保存"
+)
+ANON_PREFIX_QUOTE_NOVEL = ANON_NARRATION_PREFIX + "“" + ANON_UNSPLITTABLE_QUOTE + "”"
+ANON_MIXED_SPOKEN_QUOTE = "先核对到港货船的登记编号。"
+ANON_MIXED_NOVEL = (
+    "值班员说：“" + ANON_MIXED_SPOKEN_QUOTE + "”他随后在心里盘算：“" + ANON_QUOTE_24 + "”"
+)
+
 
 def _pairs(value):
     assert isinstance(value, (list, tuple)), value
@@ -1522,7 +1533,7 @@ def test_neg5_degenerate_cross_shot_spans_rejected(monkeypatch):
             return False
         return bool(result) if result is not None else True
 
-    valid = ((0, 55), (55, len(text)))
+    valid = ((0, 56), (56, len(text)))
     assert accepted(valid)
     degenerate = [
         (),
@@ -1621,3 +1632,307 @@ def test_neg5_legacy_voice_spans_degenerate_inputs_still_rejected():
     }
     with pytest.raises(ValueError):
         pf.voice_units(plan, shots)
+
+
+# ---------------------------------------------------------------------------
+# Batch 2 round 1 Gemini review fixes (P1-1/P1-2/P1-3/P2-1/P2-2)
+# ---------------------------------------------------------------------------
+
+def test_p1_1_natural_pause_boundary_rejects_split_before_punctuation():
+    text = "今天天气很好，我们去散步。"
+    after = compiler.validate_cross_shot_spans(
+        text, [(0, 7), (7, len(text))], cap=CAP,
+    )
+    assert _pairs(after) == ((0, 7), (7, len(text)))
+    with pytest.raises(VoiceCompileError) as caught:
+        compiler.validate_cross_shot_spans(
+            text, [(0, 6), (6, len(text))], cap=CAP,
+        )
+    assert caught.value.code == "cross_shot_impure_cut"
+
+
+def test_p1_2_spoken_catalog_and_structured_problems_ignore_non_quote_prefix(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    novel = ANON_PREFIX_QUOTE_NOVEL
+    prefix_end = len(ANON_NARRATION_PREFIX)
+    quote_start = prefix_end + 1
+    quote_end = quote_start + len(ANON_UNSPLITTABLE_QUOTE)
+    assert novel[quote_start:quote_end] == ANON_UNSPLITTABLE_QUOTE
+    assert float(_estimate_duration(ANON_UNSPLITTABLE_QUOTE)) > CAP
+    menu = {
+        "@1": (0, len(novel)),
+        "@1.1": (0, prefix_end),
+        "@1.2": (quote_start, quote_end),
+    }
+    stage1 = _single_spoken_stage1(
+        "@1.2", "值夜员",
+        "值夜员说明港口核验流程。", "值夜员说明港口核验流程。",
+    )
+    stage1["facts"][0]["source_ids"] = ["@1"]
+    diag = route.diagnose_stage1(stage1, novel, menu, CAP, BUDGET)
+    assert diag["prepared"] is None
+    codes = {code for code, _path, _reason in diag["issues"]}
+    assert "voice_unrepresentable" in codes, diag["issues"]
+
+    catalog = diag["selection_catalog"]
+    assert catalog is not None
+    assert catalog["rows"] == []
+    assert [entry["requirement_id"] for entry in catalog["no_solution"]] == ["R1"]
+    assert catalog["no_solution"][0]["code"] == "no_feasible_selection"
+
+    problem = next(p for p in diag["problems"] if p["code"] == "voice_unrepresentable")
+    assert problem["evidence"].get("no_solution") is True
+    assert problem["evidence"].get("no_solution_code") == "voice_unrepresentable"
+    assert problem["evidence"].get("gap_requirement_ids") == ["R1"]
+    assert lpt._planb_no_solution_problems(diag["problems"]) is True
+
+
+def test_p1_3_inner_monologue_cross_shot_stage1_to_stage2_end_to_end(monkeypatch):
+    _enable_planb(monkeypatch)
+    novel = ANON_MIXED_NOVEL
+    menu = _run_menu(novel)
+    spoken_ref = _menu_ref(novel, menu, ANON_MIXED_SPOKEN_QUOTE)
+    inner_ref = _menu_ref(novel, menu, ANON_QUOTE_24)
+    assert float(_estimate_duration(ANON_QUOTE_24)) > CAP
+    stage1 = {
+        "characters": ["值班员"],
+        "events": [{"id": "E1", "summary": "值班员开口说明并暗自盘算。", "kind": "推进"}],
+        "fatal_victims": [],
+        "facts": [{
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "值班员说明并默默核对港口流程。",
+            "source_ids": [spoken_ref, inner_ref],
+            "requirements": [
+                {
+                    "id": "R1",
+                    "statement": "值班员要求先核对到港货船的登记编号。",
+                    "anchor_id": spoken_ref,
+                    "delivery": "spoken",
+                    "speaker": "值班员",
+                    "source_id": spoken_ref,
+                },
+                {
+                    "id": "R2",
+                    "statement": "值班员内心逐一核对货船、货物、人员和记录。",
+                    "anchor_id": inner_ref,
+                    "delivery": "inner_monologue",
+                    "speaker": "值班员",
+                    "source_id": inner_ref,
+                },
+            ],
+        }],
+    }
+    stage2 = {
+        "unsupported_fact_ids": [],
+        "shot_beats": [
+            {
+                "event_id": "E1",
+                "text": "值班员在仓库门口开口。",
+                "purpose": "承载对白",
+                "source_id": spoken_ref,
+                "voice_id": "V1",
+                "visual_ids": [],
+                "fatal_victims": [],
+            },
+            {
+                "event_id": "E1",
+                "text": "值班员在仓库门口思索。",
+                "purpose": "承载内心独白",
+                "source_id": inner_ref,
+                "voice_id": "V2",
+                "visual_ids": [],
+                "fatal_victims": [],
+            },
+        ],
+        "end_hook": "",
+        "hook_voice_ids": [],
+    }
+    service = _TwoStageSvc(stage1, stage2)
+    result = lw.generate_lightweight_outline_result(
+        novel, service=service, budget_max=BUDGET,
+    )
+    assert result.get("executable") is True, result.get("failure")
+    assert len(service.requests) == 2
+    plan = result.get("plan")
+    assert isinstance(plan, dict)
+    planned = _frozen_unit(plan, ANON_QUOTE_24)
+    assert planned.get("delivery") == "inner_monologue"
+    spans = _assert_cross_shot_spans(ANON_QUOTE_24, planned.get("cross_shot_spans"))
+    assert _pairs(planned["cross_shot_spans"]) == spans
+    assert plan.get("dialogue_lines") == [ANON_MIXED_SPOKEN_QUOTE]
+    narration = plan.get("narration_lines") or []
+    assert [idx for idx, entry in enumerate(narration, 1)
+            if entry.get("text") == ANON_QUOTE_24] == [1]
+
+    assert lpt._filter_planb_acceptance_problems(
+        [{
+            "code": "budget_unrepresentable",
+            "kind": "narration",
+            "index": 1,
+            "path": "narration_lines[0]",
+        }],
+        plan,
+        cap=CAP,
+    ) == []
+    normal_plan = copy.deepcopy(plan)
+    normal_plan["narration_lines"] = [
+        *normal_plan.get("narration_lines", []),
+        {
+            "text": ANON_PREFIX_QUOTE_NOVEL,
+            "source": ANON_PREFIX_QUOTE_NOVEL,
+            "fact_refs": [],
+        },
+    ]
+    kept = lpt._filter_planb_acceptance_problems(
+        [{
+            "code": "budget_unrepresentable",
+            "kind": "narration",
+            "index": 2,
+            "path": "narration_lines[1]",
+        }],
+        normal_plan,
+        cap=CAP,
+    )
+    assert [problem["code"] for problem in kept] == ["budget_unrepresentable"]
+    kept_by_path = lpt._filter_planb_acceptance_problems(
+        [{
+            "code": "budget_unrepresentable",
+            "kind": "N",
+            "path": "narration_lines[1]",
+        }],
+        normal_plan,
+        cap=CAP,
+    )
+    assert [problem["code"] for problem in kept_by_path] == ["budget_unrepresentable"]
+
+
+def test_p2_1_spoken_proof_requires_excerpt_in_voice_text_and_anchor(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    novel = "值夜员在交接时说明：“" + ANON_SHORT_QUOTE + "”"
+    start = novel.index(ANON_SHORT_QUOTE)
+    end = start + len(ANON_SHORT_QUOTE)
+    anchor_start = start - 3
+    assert 0 <= anchor_start < start
+    anchor_prefix = novel[anchor_start:start]
+    assert anchor_prefix.strip()
+    prepared, unit = _manual_spoken_prepared(
+        novel, start, end, "值夜员",
+        [("R1", Span(anchor_start, end), "值夜员说明登记封条并把钥匙交回值班室。")],
+    )
+    packet = route.semantic_review_packet(prepared, novel)
+    entry = _check_entry(_spoken_checks(packet), "R1", text=unit.text, speaker="值夜员")
+    assert anchor_prefix not in unit.text
+    rejected = route.evaluate_semantic_review_payload(
+        {
+            "findings": [],
+            "spoken_proofs": [_spoken_proof(entry, "R1", excerpt=anchor_prefix)],
+        },
+        prepared, novel_text=novel,
+    )
+    assert rejected["protocol_errors"] and not rejected["is_legal_empty"]
+
+    inside_excerpt = "先把仓库外门的封条编号登记在册"
+    assert inside_excerpt in unit.text
+    assert inside_excerpt in novel[anchor_start:end]
+    passed = route.evaluate_semantic_review_payload(
+        {
+            "findings": [],
+            "spoken_proofs": [_spoken_proof(entry, "R1", excerpt=inside_excerpt)],
+        },
+        prepared, novel_text=novel,
+    )
+    assert not passed["protocol_errors"] and passed["is_legal_empty"]
+
+
+def test_p2_1_check_proofs_reports_narration_and_spoken_errors_together(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    narration_text = "旁白正文"
+    spoken_text = "值夜员台词内容。"
+    novel = "开头，" + narration_text + "，随后值夜员说明：“" + spoken_text + "”"
+    narration_start = novel.index(narration_text)
+    narration_span = Span(narration_start, narration_start + len(narration_text))
+    spoken_start = novel.index(spoken_text)
+    spoken_span = Span(spoken_start, spoken_start + len(spoken_text))
+    fact = FactLock(
+        "F1", "E1", "匿名混合事实", (Span(0, len(novel)),),
+        (
+            Requirement("RN", narration_span, "narration", ""),
+            Requirement("RS", spoken_span, "spoken", "值夜员"),
+        ),
+    )
+    units = (
+        VoiceUnit(
+            unit_uid="v_n", sequence=1, event_id="E1", span=narration_span,
+            text=narration_text, delivery="narration", speaker="",
+            duration_sec=float(_estimate_duration(narration_text)),
+            requirement_ids=("RN",), fact_uids=("F1",),
+        ),
+        VoiceUnit(
+            unit_uid="v_s", sequence=2, event_id="E1", span=spoken_span,
+            text=spoken_text, delivery="spoken", speaker="值夜员",
+            duration_sec=float(_estimate_duration(spoken_text)),
+            requirement_ids=("RS",), fact_uids=("F1",),
+        ),
+    )
+    lock = VoiceLock(
+        sha256(novel.encode("utf-8")).hexdigest(), (fact,), units,
+        sum(unit.duration_sec for unit in units),
+    )
+    projected = {
+        "characters": ["值夜员"],
+        "events": [{"id": "E1", "summary": "匿名事件", "kind": "推进"}],
+        "fatal_victims": [],
+        "facts": [
+            {
+                "id": "RN", "event_id": "E1", "claim": "旁白说明完整流程",
+                "carrier_mode": "voice", "evidence_spans": [narration_text],
+            },
+            {
+                "id": "RS", "event_id": "E1", "claim": "值夜员说出台词",
+                "carrier_mode": "voice", "evidence_spans": [spoken_text],
+            },
+        ],
+    }
+    prepared = route.Prepared(lock, projected, {})
+    outcome = route.evaluate_semantic_review_payload(
+        {"findings": [], "narration_proofs": [], "spoken_proofs": []},
+        prepared, novel_text=novel,
+    )
+    paths = {error[1] for error in outcome["protocol_errors"]}
+    assert {"narration_proofs", "spoken_proofs"} <= paths, outcome["protocol_errors"]
+
+
+def test_p2_2_authorized_helpers_accept_cap_and_bind_uses_active_cap(monkeypatch):
+    monkeypatch.setenv(PLANB_ENV, "1")
+    menu = _run_menu(ANON_NOVEL_24)
+    ref = _menu_ref(ANON_NOVEL_24, menu, ANON_QUOTE_24)
+    spans = compiler.plan_continuous_quote_spans(
+        ANON_NOVEL_24, Span(*menu[ref]), cap=CAP,
+    )
+    assert spans
+    unit = {
+        "text": ANON_QUOTE_24,
+        "delivery": "inner_monologue",
+        "cross_shot_spans": [[left, right] for left, right in spans],
+    }
+    expected = pf.norm_carrier_text(ANON_QUOTE_24)
+    assert lpt._planb_authorized_units_texts([unit], cap=CAP) == {expected}
+    assert lpt._planb_authorized_units_texts([unit], cap=1.0) == set()
+    plan = {"voice_contract": {"lock": {"units": [unit]}}}
+    assert lpt._planb_authorized_voice_texts(plan, cap=CAP) == {expected}
+    assert lpt._planb_authorized_voice_texts(plan, cap=1.0) == set()
+
+    stage1 = _single_spoken_stage1(
+        ref, "值班员",
+        "值班员说明港口逐项核对货船登记、货物与人员并交由主管复核签字归档。",
+        "值班员说明仓库核验记录流程。",
+    )
+    prepared = route.prepare(stage1, ANON_NOVEL_24, menu, CAP, BUDGET)
+    stage2 = _single_voice_stage2(stage1)
+    monkeypatch.setattr(route, "active_shot_cap", lambda: 1.0)
+    issues = route.bind_diagnostics(stage2, prepared, menu, ANON_NOVEL_24)["issues"]
+    assert any(code == "voice_cross_shot_invalid" for code, _path, _reason in issues), issues
+    monkeypatch.setattr(route, "active_shot_cap", lambda: CAP)
+    issues = route.bind_diagnostics(stage2, prepared, menu, ANON_NOVEL_24)["issues"]
+    assert not issues, issues
