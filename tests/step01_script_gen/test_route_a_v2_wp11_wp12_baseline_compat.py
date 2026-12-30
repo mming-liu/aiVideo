@@ -428,6 +428,12 @@ def test_wp11_bucket_c_minimal_counterfactuals_pass_production_entry(monkeypatch
         assert all(word in voice["text"] for word in words)
         proofs.append(dict(requirement_id=rid, voice_id=voice["voice_id"], voice_excerpt=voice["text"],
                            explanation="实播明确交代" + "与".join(words)))
+    for rid, entries in checks.items():
+        if rid in ("R6", "R15"):
+            continue
+        voice = entries[0]
+        proofs.append(dict(requirement_id=rid, voice_id=voice["voice_id"], voice_excerpt=voice["text"],
+                           explanation="实播逐字覆盖本义务"))
     s2_r4 = _build_valid_stage2(prepared4, menu)
     result4, svc4 = _run_production(
         monkeypatch, novel, [s1_r4, dict(findings=[], narration_proofs=proofs), s2_r4], semantic_review=True,

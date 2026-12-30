@@ -2793,6 +2793,12 @@ def _narration_checks(prepared, novel):
     if not novel:
         return {}
     statements = {r["id"]: r["claim"] for r in prepared.projected["facts"]}
+    req_context = {
+        q.uid: (f.sources, q.anchor)
+        for f in prepared.lock.facts
+        for q in f.requirements
+    }
+    boundary = r"[。！？!?；;\r\n]"
     checks = {}
     for unit in prepared.lock.units:
         if unit.delivery != DELIVERY_NARRATION:
@@ -2802,27 +2808,47 @@ def _narration_checks(prepared, novel):
         suffix = novel[end:].lstrip()
         left = prefix.endswith(("，", ","))
         right = suffix.startswith(("，", ","))
-        if not left and not right:
-            continue
-        boundary = r"[。！？!?；;\r\n]"
+        comma_before = re.split(boundary, prefix)[-1] if left else ""
+        comma_after = re.split(boundary, suffix, maxsplit=1)[0] if right else ""
         for rid in unit.requirement_ids:
             statement = statements[rid]
             if norm_carrier_text(statement) in norm_carrier_text(unit.text):
                 continue
+            sources, anchor = req_context.get(rid, ((), None))
+            src_before = ""
+            src_after = ""
+            enclosing = [s for s in sources if s.contains(unit.span) and (s.start < start or end < s.end)]
+            if anchor is not None and anchor.contains(unit.span) and (anchor.start < start or end < anchor.end):
+                enclosing.append(anchor)
+            for s in enclosing:
+                cand_before = novel[s.start:start].strip()
+                cand_after = novel[end:s.end].strip()
+                if len(cand_before) > len(src_before):
+                    src_before = cand_before
+                if len(cand_after) > len(src_after):
+                    src_after = cand_after
+            omitted_before = src_before if len(src_before) > len(comma_before) else comma_before
+            omitted_after = src_after if len(src_after) > len(comma_after) else comma_after
+            if not omitted_before and not omitted_after:
+                continue
             checks.setdefault(rid, []).append(dict(
                 voice_id=f"V{unit.sequence}", text=unit.text,
-                omitted_before=re.split(boundary, prefix)[-1] if left else "",
-                omitted_after=re.split(boundary, suffix, maxsplit=1)[0] if right else "",
+                omitted_before=omitted_before,
+                omitted_after=omitted_after,
             ))
     return checks
 
 
 def _spoken_context_span(unit_span, anchor_span, quotes):
+    if anchor_span is not None:
+        for quote in quotes:
+            if quote.contains(unit_span) and quote.contains(anchor_span):
+                return quote
+        for quote in quotes:
+            if quote.contains(anchor_span):
+                return quote
     for quote in quotes:
-        if quote.contains(unit_span) and quote.contains(anchor_span):
-            return quote
-    for quote in quotes:
-        if quote.contains(anchor_span):
+        if quote.contains(unit_span):
             return quote
     return unit_span
 
@@ -2836,20 +2862,35 @@ def _spoken_checks(prepared, novel):
     quotes = [quote for quote, _ in quoted_ranges(novel)]
     checks = {}
     for unit in prepared.lock.units:
-        if unit.delivery != DELIVERY_SPOKEN:
+        if unit.delivery not in (DELIVERY_SPOKEN, DELIVERY_INNER):
             continue
         for rid in unit.requirement_ids:
             anchor = anchors.get(rid)
-            context = unit.span
-            if anchor is not None:
-                context = _spoken_context_span(unit.span, anchor, quotes)
-                if not (context.contains(anchor) and context.contains(unit.span)):
-                    context = unit.span if unit.span.contains(anchor) else anchor
-            if anchor is not None and context.contains(anchor):
-                omitted_before = novel[context.start:anchor.start]
-                omitted_after = novel[anchor.end:context.end]
+            context = _spoken_context_span(unit.span, anchor, quotes)
+            if anchor is not None and not (context.contains(anchor) and context.contains(unit.span)):
+                if unit.span.contains(anchor):
+                    context = unit.span
+                elif anchor.contains(unit.span):
+                    context = anchor
+                else:
+                    context = Span(
+                        min(unit.span.start, anchor.start),
+                        max(unit.span.end, anchor.end),
+                    )
+            if anchor is not None and max(unit.span.start, anchor.start) < min(unit.span.end, anchor.end):
+                covered = Span(
+                    max(unit.span.start, anchor.start),
+                    min(unit.span.end, anchor.end),
+                )
+            else:
+                covered = unit.span
+            if context.contains(covered):
+                omitted_before = novel[context.start:covered.start]
+                omitted_after = novel[covered.end:context.end]
             else:
                 omitted_before = omitted_after = ""
+            if unit.delivery == DELIVERY_INNER and not (omitted_before.strip() or omitted_after.strip()):
+                continue
             checks.setdefault(rid, []).append(dict(
                 voice_id=f"V{unit.sequence}", text=unit.text, speaker=unit.speaker,
                 omitted_before=omitted_before, omitted_after=omitted_after,

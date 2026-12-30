@@ -736,7 +736,19 @@ def test_batchB_rework_p0_b4_l2_voice_unrepresentable_legal_split_statement_acce
     assert prepared is not None
     stage2 = _build_stage2_with_visuals_and_fatal(prepared, menu)
     _prod_env(monkeypatch, semantic_review=True)
-    res, svc = _run_prod(novel, [baseline, split_patch, {"findings": []}, stage2])
+    sem_pkt = route.semantic_review_packet(prepared, novel)
+    sem_ok = {"findings": []}
+    if sem_pkt.get("narration_checks"):
+        sem_ok["narration_proofs"] = [
+            {
+                "requirement_id": rid,
+                "voice_id": entries[0]["voice_id"],
+                "voice_excerpt": entries[0]["text"],
+                "explanation": "实播逐字覆盖本义务",
+            }
+            for rid, entries in sem_pkt["narration_checks"].items()
+        ]
+    res, svc = _run_prod(novel, [baseline, split_patch, sem_ok, stage2])
     assert res["executable"] is True, res.get("failure")
     assert res["plan"] is not None
     assert len(svc.requests) == 4
