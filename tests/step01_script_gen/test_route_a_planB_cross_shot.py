@@ -1966,6 +1966,10 @@ def test_batch3_cross_shot_downstream_recovery_layout_and_speech_execution(monke
     compiled = compile_chapter(ir, plan)
     report, problems = speech.gate_problems(compiled, plan=plan)
     assert not problems and report["status"] == speech.STATUS_RESOLVED
+    contract_ok, contract_violations, declared = pf.check_event_contract(
+        compiled, plan, require_declaration=True,
+    )
+    assert contract_ok and not contract_violations and declared is True, contract_violations
 
     execution = speech.resolve_speech_execution(compiled, plan=plan)
     assert execution["status"] == speech.STATUS_RESOLVED
@@ -2061,3 +2065,138 @@ def test_batch3_voice_assignment_reports_cross_timeline_split(monkeypatch):
         and issue["path"] == "speech.D1"
         for issue in issues
     ), issues
+
+
+def test_batch3_event_contract_accepts_authorized_cross_shot_and_rejects_controls(monkeypatch):
+    _novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    ir = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
+    compiled = compile_chapter(ir, plan)
+
+    ok, violations, declared = pf.check_event_contract(
+        compiled, plan, require_declaration=True,
+    )
+    assert ok and not violations and declared is True, violations
+
+    # Unauthorized: without the frozen voice contract the same split must fail.
+    unfrozen = copy.deepcopy(plan)
+    unfrozen.pop("voice_contract", None)
+    ok, violations, declared = pf.check_event_contract(
+        compiled, unfrozen, require_declaration=True,
+    )
+    assert not ok and declared is True
+    assert any(v["code"] == "plan_refs_line_not_in_shot" for v in violations), violations
+
+    # Shifted cut: frozen pieces no longer match the narrated split exactly.
+    cut = spans[0][1] - 1
+    shifted = copy.deepcopy(compiled)
+    shifted["shots"][0]["narration_segment"] = "值班员：“" + ANON_QUOTE_24[:cut] + "”"
+    shifted["shots"][1]["narration_segment"] = "值班员：“" + ANON_QUOTE_24[cut:] + "”"
+    ok, violations, _declared = pf.check_event_contract(
+        shifted, plan, require_declaration=True,
+    )
+    assert not ok and any(v["code"] == "plan_refs_line_not_in_shot" for v in violations)
+
+    # Skipped shot index: authorized pieces on index [1, 3] must not pass.
+    gapped = copy.deepcopy(compiled)
+    gapped["shots"][1]["index"] = 3
+    ok, violations, _declared = pf.check_event_contract(
+        gapped, plan, require_declaration=True,
+    )
+    assert not ok and any(v["code"] == "plan_refs_line_not_in_shot" for v in violations)
+
+    # Reversed pieces across shots violate the frozen piece order.
+    swapped = copy.deepcopy(compiled)
+    swapped["shots"][0]["narration_segment"], swapped["shots"][1]["narration_segment"] = (
+        swapped["shots"][1]["narration_segment"], swapped["shots"][0]["narration_segment"],
+    )
+    ok, violations, _declared = pf.check_event_contract(
+        swapped, plan, require_declaration=True,
+    )
+    assert not ok and any(v["code"] == "plan_refs_line_not_in_shot" for v in violations)
+
+    # Same-shot reversed D2 -> D1 declaration is still caught after authorization.
+    first_piece = ANON_QUOTE_24[:spans[0][1]]
+    reverse_plan = copy.deepcopy(plan)
+    reverse_plan["dialogue_lines"].append(first_piece)
+    reverse_script = copy.deepcopy(compiled)
+    reverse_script["plan_id"] = pf.plan_identity(reverse_plan)
+    reverse_script["shots"][0]["plan_refs"] = {"beats": [1], "lines": [2, 1]}
+    ok, violations, declared = pf.check_event_contract(
+        reverse_script, reverse_plan, require_declaration=True,
+    )
+    assert not ok and declared is True
+    assert any(v["code"] == "lines_order_violation" for v in violations), violations
+
+
+def test_batch3_voice_units_rejects_shot_index_gap_like_dialogue_gate(monkeypatch):
+    _novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    ir = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
+    compiled = compile_chapter(ir, plan)
+
+    legal = pf.voice_units(plan, compiled["shots"])
+    legal_dialogue = next(u for u in legal if u["text"] == ANON_QUOTE_24)
+    assert legal_dialogue["shot_indexes"] == ["1", "2"]
+
+    gapped_shots = copy.deepcopy(compiled["shots"])
+    gapped_shots[1]["index"] = 3
+    ok, broken = pf.check_script_dialogue_integrity({"shots": gapped_shots}, plan)
+    assert not ok and any(item["reason"] == "cross_shot_gap" for item in broken), broken
+    gapped_units = pf.voice_units(plan, gapped_shots)
+    gapped_dialogue = next(u for u in gapped_units if u["text"] == ANON_QUOTE_24)
+    assert gapped_dialogue["shot_indexes"] == []
+    assert gapped_dialogue["n_shots"] == 0 and gapped_dialogue["start_shot"] is None
+
+    blank_middle = copy.deepcopy(compiled["shots"][1])
+    blank_middle["index"] = 2
+    blank_middle["narration_segment"] = ""
+    blank_middle.pop("speech", None)
+    interleaved_shots = [compiled["shots"][0], blank_middle, gapped_shots[1]]
+    interleaved_units = pf.voice_units(plan, interleaved_shots)
+    interleaved = next(u for u in interleaved_units if u["text"] == ANON_QUOTE_24)
+    assert interleaved["shot_indexes"] == []
+    assert interleaved["n_shots"] == 0
+
+
+@pytest.mark.parametrize("planb_value", [None, "0"])
+def test_batch3_planb_default_off_zero_drift_all_consumers(monkeypatch, planb_value):
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        plan_voice_cross_shot_spans,
+    )
+    from step01_v2 import chapter as chapter_mod
+
+    novel, plan, spans = _batch3_anon_plan(monkeypatch)
+    ir = _director_ir(plan, "值班员", spans, ANON_QUOTE_24)
+    compiled = compile_chapter(copy.deepcopy(ir), plan)
+
+    if planb_value is None:
+        monkeypatch.delenv(PLANB_ENV, raising=False)
+    else:
+        monkeypatch.setenv(PLANB_ENV, planb_value)
+
+    assert plan_voice_cross_shot_spans(
+        plan, voice_id="D1", text=ANON_QUOTE_24,
+    ) is None
+    ok, broken = pf.check_script_dialogue_integrity(compiled, plan)
+    assert not ok and broken and broken[0]["reason"] == "cross_shot_split", broken
+
+    units = pf.voice_units(plan, compiled["shots"])
+    dialogue = next(u for u in units if u["text"] == ANON_QUOTE_24)
+    assert dialogue["shot_indexes"] == [] and dialogue["n_shots"] == 0
+
+    rows = authoring.authoring_voice_index(plan)
+    row = next(r for r in rows if r["text"] == ANON_QUOTE_24)
+    assert not row.get("legal_split_spans")
+    assert not row.get("must_split_across_shots")
+
+    voices = chapter_mod._locked_voices(
+        {"plan_sha256": plan_digest(plan)}, plan,
+    )
+    assert not voices["D1"].get("legal_split_spans")
+
+    # compile_chapter and episode packing remain on the pre-Plan-B behavior.
+    compiled_off = compile_chapter(copy.deepcopy(ir), plan)
+    assert len(compiled_off["shots"]) == len(spans)
+    schedule = es.plan_episodes(
+        novel, plan, comfort_sec=8.0, hard_max_sec=12.0, min_sec=1.0, max_count=4,
+    )
+    assert schedule["episode_count"] == 1

@@ -609,12 +609,17 @@ def plan_voice_cross_shot_spans(plan, *, voice_id=None, text=None, cap=None):
     """Return validated frozen ``cross_shot_spans`` for one voice, else ``None``.
 
     Only the compiler-frozen ``voice_contract.lock.units`` authorization is
-    accepted.  Identity is resolved through ``speech.voices`` →
+    accepted while the Plan B compatibility switch is enabled; with the switch
+    off every consumer ignores frozen cross-shot authorization (default-off
+    zero drift).  Identity is resolved through ``speech.voices`` →
     ``voice_units.locked_unit_uid`` first (exact text is a strict fallback),
     and every span must pass the compiler's own structural validator under the
     current single-shot cap.  Invalid or missing authorization returns ``None``
     so every consumer stays fail-closed and never guesses a comma cut.
     """
+    from step01_script_gen.plan_voice_compiler import planb_cross_shot_enabled
+    if not planb_cross_shot_enabled():
+        return None
     units = _frozen_lock_units(plan)
     if not units:
         return None
@@ -721,8 +726,19 @@ def _authorized_cross_shot_match(line: str, units_raw: list, starts: list,
     return None
 
 
+def _shot_indexes_consecutive(shot_indexes) -> bool:
+    """Whether shot indexes are ASCII integers that strictly advance by one."""
+    nums = []
+    for raw in shot_indexes or ():
+        text = str(raw).strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return False
+        nums.append(int(text))
+    return all(right == left + 1 for left, right in zip(nums, nums[1:]))
+
+
 def _line_span_in_units(line: str, units_raw: list, start: int | None = None,
-                        *, authorized_spans=None) -> tuple:
+                        *, authorized_spans=None, unit_shots=None) -> tuple:
     """台词/旁白在镜头旁白序列上的**落点** → `(hit, joinable, span)`.
 
     **单一实现**：整稿台词门（`start=None`，任一起点）、事件履约契约的按镜核验
@@ -807,17 +823,26 @@ def _line_span_in_units(line: str, units_raw: list, start: int | None = None,
             line, units_raw, _starts, authorized_spans,
         )
         if _authorized_span is not None:
-            return True, True, _authorized_span
+            _adjacent = True
+            if unit_shots is not None:
+                _span_shots = [
+                    unit_shots[_u] if 0 <= _u < len(unit_shots) else ""
+                    for _u in _authorized_span
+                ]
+                _adjacent = _shot_indexes_consecutive(_span_shots)
+            if _adjacent:
+                return True, True, _authorized_span
     return hit, joinable, span
 def _line_hit_in_units(line: str, units_raw: list, start: int | None = None,
-                       *, authorized_spans=None) -> tuple:
+                       *, authorized_spans=None, unit_shots=None) -> tuple:
     """`_line_span_in_units` 的命中读数（薄包装：既有调用点不改口径）."""
     _hit, _joinable, _span = _line_span_in_units(
         line, units_raw, start, authorized_spans=authorized_spans,
+        unit_shots=unit_shots,
     )
     return _hit, _joinable
 def _line_offset_in_units(line: str, units_raw: list, start: int,
-                          *, authorized_spans=None) -> tuple:
+                          *, authorized_spans=None, unit_shots=None) -> tuple:
     """台词**落点读数** → `(hit, 该镜内的起点偏移)`；存在性与顺序**共用同一次匹配**.
 
     为什么必须共用（第 17 轮复核 P1-①）：存在性走 `_line_hit_in_units`（容忍标点、
@@ -830,6 +855,7 @@ def _line_offset_in_units(line: str, units_raw: list, start: int,
     """
     _hit, _ = _line_hit_in_units(
         line, units_raw, start=start, authorized_spans=authorized_spans,
+        unit_shots=unit_shots,
     )
     if not _hit:
         return False, -1
@@ -844,6 +870,15 @@ def _line_offset_in_units(line: str, units_raw: list, start: int,
             _p = _u.find(_lf)
             if _p >= 0 and (_best < 0 or _p < _best):
                 _best = _p
+    if _best < 0 and authorized_spans:
+        _spans = _validated_authorized_spans(line, authorized_spans)
+        if _spans:
+            _first_piece = line[_spans[0][0]:_spans[0][1]]
+            for _lf in _line_forms(_first_piece):
+                for _u in _forms:
+                    _p = _u.find(_lf)
+                    if _p >= 0 and (_best < 0 or _p < _best):
+                        _best = _p
     return True, _best
 def shadowed_dialogue_map(plan: dict) -> dict:
     """同句子串遮蔽：`{k: j}` = 台词 Dk 被 Dj 遮蔽（判据归并，**不改计划文本**）.
@@ -985,12 +1020,11 @@ def check_script_dialogue_integrity(script: dict, plan: dict | None) -> tuple:
             line, units_raw, authorized_spans=authorized,
         )
         if _hit2 and len(_span2) > 1:
-            _nums = []
-            for _u in _span2:
-                _s = str(unit_shots[_u]) if 0 <= _u < len(unit_shots) else ""
-                _nums.append(int(_s) if _s.isdigit() else None)
-            if any(_n is None for _n in _nums) or any(
-                    _nums[_i + 1] != _nums[_i] + 1 for _i in range(len(_nums) - 1)):
+            _span_shots = [
+                unit_shots[_u] if 0 <= _u < len(unit_shots) else ""
+                for _u in _span2
+            ]
+            if not _shot_indexes_consecutive(_span_shots):
                 broken.append({"line": str(line)[:60], "reason": "cross_shot_gap"})
     # v6.138（九审 P2-4）：**排他性**——计划句逐字保住还不够，稿件不得**另编**计划外
     # 对白（"5/5 命中 + 1 句自选"此前照样过门，含 BEST-GUARD 历史快照；自选台词 =

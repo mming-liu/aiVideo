@@ -299,6 +299,7 @@ def voice_units(plan, shots) -> list:
     from .contract_checks import coerce_ref_index  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
     from .voice_represent import (  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
         _line_span_in_units,
+        _shot_indexes_consecutive,
         plan_voice_cross_shot_spans,
     )
     entries = plan_voice_entries(plan)
@@ -366,6 +367,7 @@ def voice_units(plan, shots) -> list:
             _hit, _join, _units = _line_span_in_units(
                 e["text"], units_raw, _cand_start,
                 authorized_spans=_authorized,
+                unit_shots=_unit_shot,
             )
             if _hit:
                 break
@@ -374,8 +376,12 @@ def voice_units(plan, shots) -> list:
                      if 0 <= _u < len(_unit_shot)]
             # **连续片段按镜头坐标连续**：中间夹一个没有文本的镜头 = 声音被切断
             # （空镜中断承载）。只在单元序列里连续是不够的——那正是反例 2 的假绿。
-            if _cand and all(_shot_pos[_cand[_i + 1]] == _shot_pos[_cand[_i]] + 1
-                             for _i in range(len(_cand) - 1)):
+            # 同时按 `shot.index` 数值严格相邻校验（与 check_script_dialogue_integrity
+            # 同源）：镜头列表里没有空镜对象但镜号 [1,3] 跳号也不得算合法跨镜承载。
+            if (_cand
+                    and all(_shot_pos[_cand[_i + 1]] == _shot_pos[_cand[_i]] + 1
+                            for _i in range(len(_cand) - 1))
+                    and _shot_indexes_consecutive(_cand)):
                 _span = _cand
         _override = _voice_span_override(plan, e, _shots, _sids)
         if _override is not None:

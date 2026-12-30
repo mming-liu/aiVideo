@@ -503,7 +503,10 @@ def _protected_cross_shot_voices(plan: dict, voice_map: dict) -> dict:
         _frozen_lock_units,
         plan_voice_cross_shot_spans,
     )
+    from step01_script_gen.plan_voice_compiler import planb_cross_shot_enabled
 
+    if not planb_cross_shot_enabled():
+        return {}
     lock_units = _frozen_lock_units(plan)
     if not lock_units:
         return {}

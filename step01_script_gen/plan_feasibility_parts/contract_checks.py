@@ -28,6 +28,7 @@ from .voice_represent import (
     _line_hit_in_units,
     _line_offset_in_units,
     _source_norm,
+    plan_voice_cross_shot_spans,
     shadowed_dialogue_map
 )
 from .beat_carrier import (
@@ -1025,16 +1026,29 @@ def check_event_contract(script: dict, plan: dict | None, *,
     # 所以镜内顺序按**台词在旁白文本里的位置**判，不看声明顺序。
     _line_text = [str(e["text"]) for e in _voice_entries
                   if e["kind"] == VOICE_KIND_DIALOGUE]
+    _authorized_cache: dict = {}
+
+    def _line_authorized(_d):
+        """Frozen cross-shot authorization for D_d (switch-gated, fail-closed)."""
+        if _d not in _authorized_cache:
+            _candidate = _line_text[_d - 1] if 1 <= _d <= len(_line_text) else ""
+            _authorized_cache[_d] = plan_voice_cross_shot_spans(
+                plan, voice_id="D%d" % _d, text=_candidate,
+            )
+        return _authorized_cache[_d]
+
     _seg_by_sid = {str(s.get("index")): str(s.get("narration_segment") or "") for s in shots}
     # 旁白序列与镜位映射：**存在性判据（②）与顺序判据（①③）共用这一份**——
     # 各建一份就会出现"一个门用宽容匹配、另一个用生字符串"的口径分叉（第 17 轮复核）。
     _units_raw: list = []
+    _unit_shots: list = []
     _unit_pos: dict = {}          # 镜头序号 → 在 `_units_raw` 里的位置（无旁白则不登记）
     for _sh in shots:
         _n = str(_sh.get("narration_segment") or "").strip()
         if _n:
             _unit_pos[str(_sh.get("index"))] = len(_units_raw)
             _units_raw.append(_n)
+            _unit_shots.append(str(_sh.get("index")))
     # 镜位（`shots` 里的序）：承载区间是否连续**按镜位判**，不能按"声明展开后的下标"——
     # `[1,2] → [1,2]` 在下标上会看成 B1 断在 0 与 2 之间，其实它被**连续两镜**承载。
     _shot_ord = {str(s.get("index")): i for i, s in enumerate(shots)}
@@ -1059,7 +1073,11 @@ def check_event_contract(script: dict, plan: dict | None, *,
             for _v in _vs:
                 _txt = _line_text[_v - 1] if 1 <= _v <= len(_line_text) else ""
                 _hit, _off = (False, -1) if (_pos is None or not _txt) else \
-                    _line_offset_in_units(_txt, _units_raw, _pos)
+                    _line_offset_in_units(
+                        _txt, _units_raw, _pos,
+                        authorized_spans=_line_authorized(_v),
+                        unit_shots=_unit_shots,
+                    )
                 (_at if _hit else _miss).append((_off, _v))
             out.extend((_sid, _v) for _off, _v in sorted(_at, key=lambda x: x[0]))
             out.extend((_sid, _v) for _off, _v in _miss)     # 定位不到的按声明序排在后面
@@ -1228,7 +1246,11 @@ def check_event_contract(script: dict, plan: dict | None, *,
                 "detail": "镜头 %s 声明承载 D%d，但该镜没有旁白（台词不在本镜）"
                           % (_sid, _d)})
             continue
-        _hit, _ = _line_hit_in_units(_plan_lines[_d - 1], _units_raw, start=_pos)
+        _hit, _ = _line_hit_in_units(
+            _plan_lines[_d - 1], _units_raw, start=_pos,
+            authorized_spans=_line_authorized(_d),
+            unit_shots=_unit_shots,
+        )
         if not _hit:
             violations.append({
                 "code": "plan_refs_line_not_in_shot", "shot": _sid,
