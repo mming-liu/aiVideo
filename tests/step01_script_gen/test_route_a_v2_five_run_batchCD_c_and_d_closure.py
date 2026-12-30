@@ -790,8 +790,8 @@ def test_batchCD_p2_1_shared_unknown_fact_source_refs_signatures_distinct_two_ro
     blocking = pvr.blocking_problems(enriched)
     keys = sorted(pvr.canonical_ref_key(problem) for problem in blocking)
     assert keys == [
-        "fact_ids=F2|menu_refs=@999",
-        "fact_ids=F3|menu_refs=@999",
+        "fact_ids=F2|path=@999",
+        "fact_ids=F3|path=@999",
     ], keys
     assert len(pvr.problem_signature_set(blocking)) == 2
     scope = pvr.localize_baseline_scope(bad, blocking)

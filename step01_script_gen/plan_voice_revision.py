@@ -15,6 +15,8 @@ from step01_script_gen.plan_voice_compiler import (
     Span,
     VISUAL,
     menu_group_compatibility,
+    plan_continuous_quote_spans,
+    planb_cross_shot_enabled,
 )
 from step01_script_gen.timecode import _estimate_duration
 
@@ -72,7 +74,10 @@ def category_for_code(code: str) -> str:
         return "episode_capacity"
     if "event_order" in code or code in {"stage2_beat_event_order_conflict"}:
         return "order_feasibility"
-    if code in {"voice_unrepresentable", "BUDGET_INFEASIBLE", "stage1_evidence_unrepresentable"}:
+    if code in {
+        "voice_unrepresentable", "BUDGET_INFEASIBLE", "stage1_evidence_unrepresentable",
+        "voice_cross_quote_conflict",
+    }:
         return "timing_compatibility"
     if code in _SEMANTIC_CODES or code in {"stage1_semantic_insufficient", "stage1_semantic_protocol_error"}:
         return "semantic_fidelity"
@@ -95,6 +100,7 @@ def owner_for_code(code: str, *, default: str = "stage1") -> str:
         return "stage2"
     if code.startswith("stage1_") or code in {
         "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_contract_unsupported",
+        "voice_cross_quote_conflict", "voice_source_conflict",
         "invalid_speaker", "invalid_requirement", "invalid_pick", "invalid_fact",
         "voice_contract_fields", "voice_contract_array", "voice_contract_value",
         "missing_sources", "missing_requirements", "anchor_outside_fact",
@@ -156,8 +162,8 @@ def _empty_target_refs() -> dict:
 
 _REQUIREMENT_GRANULARITY_CODES = frozenset({
     "voice_owner_mismatch", "voice_missing_anchor", "voice_quote_missing",
-    "voice_requirement_missing", "voice_outside_fact", "anchor_outside_fact",
-    "voice_unrepresentable", "voice_source_conflict",
+    "voice_cross_quote_conflict", "voice_requirement_missing", "voice_outside_fact",
+    "anchor_outside_fact", "voice_unrepresentable", "voice_source_conflict",
     "speaker_attribution_error", "invalid_requirement_ref",
 })
 _FACT_GRANULARITY_CODES = frozenset({
@@ -399,6 +405,9 @@ MINIMAL_OPS_BY_CODE = {
     "voice_owner_mismatch": ["remove_extra_voice_pick", "patch_requirements"],
     "voice_missing_anchor": ["patch_requirements", "update_fact_sources"],
     "voice_quote_missing": ["patch_requirements", "update_fact_sources"],
+    "voice_cross_quote_conflict": [
+        "patch_requirements", "update_fact_sources", "resplit_affected_requirements",
+    ],
     "voice_requirement_missing": ["patch_requirements", "update_fact_sources"],
     "voice_outside_fact": ["update_fact_sources", "patch_requirements"],
     "anchor_outside_fact": ["update_fact_sources", "patch_requirements"],
@@ -436,6 +445,9 @@ _LOCKED_REQUIREMENT_FIELDS = {
     "voice_owner_mismatch": frozenset({"source_id", "anchor_id"}),
     "voice_missing_anchor": frozenset({"source_id", "anchor_id", "statement"}),
     "voice_quote_missing": frozenset({"source_id", "anchor_id", "delivery", "speaker", "statement"}),
+    "voice_cross_quote_conflict": frozenset({
+        "source_id", "anchor_id", "delivery", "speaker", "statement",
+    }),
     "voice_requirement_missing": frozenset({"source_id", "anchor_id"}),
     "voice_outside_fact": frozenset({"source_id", "anchor_id"}),
     "anchor_outside_fact": frozenset({"source_id", "anchor_id"}),
@@ -1524,6 +1536,9 @@ def _scale_for(data: dict | None, refs: dict, *, menu: dict | None = None,
 
 
 def _default_allowed_ops(owner: str, category: str, code: str = "") -> list[str]:
+    if _is_local_rejection_notice({"code": code}) or code == "stage1_response_not_json":
+        # Rejection notices carry feedback only and never widen authorization.
+        return []
     if owner == "stage2":
         if category == "episode_capacity":
             return [
@@ -1818,17 +1833,37 @@ def canonical_ref_key(problem: dict) -> str:
         parts.append(
             "fact_ids=" + ",".join(str(v) for v in sorted(refs["fact_ids"], key=str))
         )
-    for key in ("requirement_ids", "menu_refs", "voice_ids", "beat_indices"):
+    # ``menu_refs`` are volatile candidate/evidence ids (for example a newly
+    # surfaced quote candidate or a corrected anchor) and never define defect
+    # identity.  Keep only stable target refs and a stable error-position key.
+    for key in ("requirement_ids", "voice_ids", "beat_indices"):
         values = refs.get(key) or []
         if values:
             parts.append(key + "=" + ",".join(str(v) for v in sorted(values, key=str)))
+    evidence = (problem or {}).get("evidence") if isinstance(problem, dict) else None
+    if (
+        isinstance(evidence, dict)
+        and evidence.get("pick_status") == "duplicate_conflict"
+        and str((problem or {}).get("code") or "") in (
+            "voice_quote_missing", "voice_missing_anchor",
+            "voice_owner_mismatch", "voice_outside_fact",
+        )
+    ):
+        # Defect exposed by a duplicate-conflict set is a distinct presentation
+        # from the same code after the conflict is cleaned up.
+        parts.append("pick_status=duplicate_conflict")
     if not parts:
         for key in ("fact_ids", "event_ids"):
             values = refs.get(key) or []
             if values:
                 parts.append(key + "=" + ",".join(str(v) for v in sorted(values, key=str)))
+    code = str((problem or {}).get("code") or "")
+    path = str((problem or {}).get("path") or "")
+    if (code == "stage1_source_ref_invalid" and not refs.get("requirement_ids")
+            and path.startswith("@") and path not in parts):
+        parts.append("path=" + path)
     if not parts:
-        parts.append("path=" + str((problem or {}).get("path") or ""))
+        parts.append("path=" + path)
     return "|".join(parts)
 
 
@@ -1838,6 +1873,421 @@ def problem_signature(problem: dict) -> tuple[str, str]:
 
 def problem_signature_set(problems) -> set[tuple[str, str]]:
     return {problem_signature(p) for p in problems or () if isinstance(p, dict)}
+
+
+_LOCAL_PATCH_KEYS = frozenset({
+    "replace_facts", "add_facts", "replace_voice_picks", "patch_requirements",
+    "update_fact_sources", "update_characters", "update_fatal_victims",
+    "remove_voice_pick_ids", "requirement_transitions", "reorder_event_ids",
+})
+
+_CODE_REQUIRED_FIELDS = {
+    "voice_quote_missing": ("source_id", "anchor_id"),
+    "voice_cross_quote_conflict": ("source_id",),
+    "voice_missing_anchor": ("source_id", "anchor_id"),
+    "voice_outside_fact": ("source_id", "anchor_id"),
+    "anchor_outside_fact": ("anchor_id", "source_ids"),
+    "voice_unrepresentable": ("source_id", "anchor_id"),
+    "voice_source_conflict": ("source_id",),
+    "voice_owner_mismatch": ("delivery", "source_id", "anchor_id"),
+    "stage1_source_ref_invalid": ("source_id", "source_ids"),
+    "invalid_speaker": ("speaker",),
+    "speaker_attribution_error": ("speaker",),
+    "delivery_mode_mismatch": ("delivery", "speaker"),
+    "anchor_omits_key_conclusion": ("statement", "source_id", "anchor_id"),
+    "requirement_omits_key_obligation": ("statement",),
+    "negation_polarity_error": ("statement",),
+    "stage1_voice_event_order_conflict": ("event_id", "events"),
+}
+
+
+def _attempt_overlay(baseline_stage1: dict, attempted) -> dict | None:
+    """Lightweight candidate view for rejection feedback (never mutates inputs)."""
+    if not isinstance(baseline_stage1, dict) or not isinstance(attempted, dict):
+        return None
+    if not any(key in attempted for key in _LOCAL_PATCH_KEYS):
+        return copy.deepcopy(attempted) if is_valid_stage1_structure(attempted) else None
+    view = copy.deepcopy(baseline_stage1)
+    original_facts = view.get("facts") if isinstance(view.get("facts"), list) else []
+    facts = [copy.deepcopy(f) for f in original_facts if isinstance(f, dict)]
+    facts_by_id = {str(f.get("id") or ""): f for f in facts}
+    for fact in (
+        list(_seq(attempted.get("replace_facts")) if isinstance(attempted.get("replace_facts"), list) else [])
+        + list(_seq(attempted.get("add_facts")) if isinstance(attempted.get("add_facts"), list) else [])
+    ):
+        if not isinstance(fact, dict) or not str(fact.get("id") or ""):
+            continue
+        fid = str(fact["id"])
+        replacement = copy.deepcopy(fact)
+        if fid in facts_by_id:
+            index = next(i for i, f in enumerate(facts) if str(f.get("id") or "") == fid)
+            facts[index] = replacement
+        else:
+            facts.append(replacement)
+        facts_by_id[fid] = replacement
+    view["facts"] = facts
+    for item in _seq(attempted.get("patch_requirements")):
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("fact_id") or "")
+        rid = str(item.get("requirement_id") or "")
+        fact = facts_by_id.get(fid)
+        if not isinstance(fact, dict):
+            continue
+        for req in _seq(fact.get("requirements")):
+            if isinstance(req, dict) and str(req.get("id") or "") == rid:
+                for key in (
+                    "statement", "delivery", "speaker", "source_id", "anchor_id",
+                ):
+                    if key in item:
+                        req[key] = item[key]
+    for item in _seq(attempted.get("update_fact_sources")):
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("fact_id") or "")
+        fact = facts_by_id.get(fid)
+        if not isinstance(fact, dict):
+            continue
+        sources = list(fact.get("source_ids")) if isinstance(fact.get("source_ids"), list) else []
+        removed = {str(x) for x in _seq(item.get("remove_source_ids"))}
+        if removed:
+            sources = [ref for ref in sources if ref not in removed]
+        for ref in _seq(item.get("add_source_ids")):
+            if ref not in sources:
+                sources.append(ref)
+        fact["source_ids"] = sources
+    picks = [
+        copy.deepcopy(p) for p in _seq(view.get("voice_picks"))
+        if isinstance(p, dict)
+    ]
+    if any(key in view for key in ("voice_picks",)) or "voice_picks" in baseline_stage1:
+        removed_picks = {str(x) for x in _seq(attempted.get("remove_voice_pick_ids"))}
+        if removed_picks:
+            picks = [p for p in picks if str(p.get("requirement_id") or "") not in removed_picks]
+        for pick in _seq(attempted.get("replace_voice_picks")):
+            if not isinstance(pick, dict):
+                continue
+            rid = str(pick.get("requirement_id") or "")
+            ref = str(pick.get("source_id") or "")
+            replaced = False
+            for existing in picks:
+                if str(existing.get("requirement_id") or "") == rid:
+                    existing["source_id"] = ref
+                    replaced = True
+                    break
+            if not replaced:
+                picks.append({"requirement_id": rid, "source_id": ref})
+        view["voice_picks"] = picks
+    for name in _seq(attempted.get("update_characters")):
+        characters = view.get("characters") if isinstance(view.get("characters"), list) else []
+        if isinstance(name, str) and name.strip() and name not in characters:
+            characters.append(name)
+            view["characters"] = characters
+    view.pop("replace_facts", None)
+    view.pop("add_facts", None)
+    view.pop("replace_voice_picks", None)
+    view.pop("patch_requirements", None)
+    view.pop("update_fact_sources", None)
+    view.pop("update_characters", None)
+    view.pop("update_fatal_victims", None)
+    view.pop("remove_voice_pick_ids", None)
+    view.pop("requirement_transitions", None)
+    view.pop("reorder_event_ids", None)
+    return view
+
+
+def _req_effective_values(req: dict, pick_index: dict | None, contract_version: str) -> dict:
+    rid = str(req.get("id") or "")
+    entry = (pick_index or {}).get(rid) or {}
+    if contract_version == "v2.1":
+        src = str(req.get("source_id") or "")
+    else:
+        src = str(entry.get("unique_source") or "")
+    anchor_raw = req.get("anchor_id")
+    return {
+        "statement": str(req.get("statement") or ""),
+        "delivery": str(req.get("delivery") or ""),
+        "speaker": str(req.get("speaker") or ""),
+        "source_id": src,
+        "anchor_id": str(anchor_raw if isinstance(anchor_raw, str) else ""),
+    }
+
+
+def build_rejection_feedback(
+    baseline_stage1: dict,
+    attempted,
+    local_baseline_problems,
+    *,
+    rejection_code: str = "",
+    rejection_path: str = "",
+    rejection_reason: str = "",
+    remaining_problems=None,
+    target_req_ids=(),
+    target_fact_ids=(),
+    attribution: dict | None = None,
+) -> dict:
+    """Structured rejection feedback retaining target obligation and executable actions."""
+    base_stage1 = baseline_stage1 if isinstance(baseline_stage1, dict) else {}
+    contract_version = stage1_contract_version(base_stage1)
+    base_pick_index = _index_voice_picks(base_stage1)
+    view = _attempt_overlay(base_stage1, attempted)
+    view_pick_index = _index_voice_picks(view) if isinstance(view, dict) else None
+    fact_by_req, reqs_by_fact, _ = _fact_req_maps(base_stage1)
+    base_reqs: dict[str, tuple[str, dict]] = {}
+    for fact in _seq(base_stage1.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        fid = str(fact.get("id") or "")
+        for req in _seq(fact.get("requirements")):
+            if isinstance(req, dict) and str(req.get("id") or ""):
+                base_reqs[str(req["id"])] = (fid, req)
+    view_reqs: dict[str, tuple[str, dict]] = {}
+    if isinstance(view, dict):
+        for fact in _seq(view.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            fid = str(fact.get("id") or "")
+            for req in _seq(fact.get("requirements")):
+                if isinstance(req, dict) and str(req.get("id") or ""):
+                    view_reqs[str(req["id"])] = (fid, req)
+    last_changes: list[dict] = []
+    for rid, (fid, base_req) in base_reqs.items():
+        if rid not in view_reqs:
+            continue
+        cand_fact_id, cand_req = view_reqs[rid]
+        if cand_fact_id != fid:
+            continue
+        before = _req_effective_values(base_req, base_pick_index, contract_version)
+        after = _req_effective_values(cand_req, view_pick_index, contract_version)
+        changed = [key for key in before if after.get(key) != before.get(key)]
+        if changed:
+            last_changes.append({
+                "fact_id": fid, "requirement_id": rid,
+                "changed_fields": changed,
+                "from": {key: before[key] for key in changed},
+                "to": {key: after.get(key) for key in changed},
+            })
+    for rid, (fid, req) in view_reqs.items():
+        if rid not in base_reqs:
+            last_changes.append({
+                "fact_id": fid, "requirement_id": rid,
+                "changed_fields": ["added"],
+                "from": {}, "to": _req_effective_values(req, view_pick_index, contract_version),
+            })
+    if isinstance(view, dict):
+        base_facts = {
+            str(f.get("id") or ""): f for f in _seq(base_stage1.get("facts"))
+            if isinstance(f, dict)
+        }
+        for fact in _seq(view.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            fid = str(fact.get("id") or "")
+            base_fact = base_facts.get(fid)
+            if base_fact is None:
+                continue
+            before_sources = _seq(base_fact.get("source_ids")) if isinstance(base_fact.get("source_ids"), list) else base_fact.get("source_ids")
+            after_sources = _seq(fact.get("source_ids")) if isinstance(fact.get("source_ids"), list) else fact.get("source_ids")
+            if before_sources != after_sources:
+                last_changes.append({
+                    "fact_id": fid, "requirement_id": "",
+                    "changed_fields": ["source_ids"],
+                    "from": {"source_ids": before_sources},
+                    "to": {"source_ids": after_sources},
+                })
+            if str(base_fact.get("event_id") or "") != str(fact.get("event_id") or ""):
+                last_changes.append({
+                    "fact_id": fid, "requirement_id": "",
+                    "changed_fields": ["event_id"],
+                    "from": {"event_id": str(base_fact.get("event_id") or "")},
+                    "to": {"event_id": str(fact.get("event_id") or "")},
+                })
+    remaining = [
+        p for p in (remaining_problems if remaining_problems is not None else local_baseline_problems)
+        if isinstance(p, dict) and not _is_local_rejection_notice(p)
+    ]
+    unresolved: list[dict] = []
+    still_wrong: dict[str, dict] = {}
+    codes_by_req: dict[str, list[str]] = {}
+    for problem in remaining:
+        code = str(problem.get("code") or "")
+        refs = extract_stable_refs(problem, baseline_stage1)
+        rids = [str(r) for r in refs.get("requirement_ids") or ()]
+        fids = [str(f) for f in refs.get("fact_ids") or ()]
+        unresolved.append({
+            "code": code, "path": str(problem.get("path") or ""),
+            "requirement_ids": rids, "fact_ids": fids,
+            "reason": str(problem.get("reason") or problem.get("detail") or "")[:300],
+        })
+        for rid in rids:
+            codes_by_req.setdefault(rid, [])
+            if code not in codes_by_req[rid]:
+                codes_by_req[rid].append(code)
+            entry = still_wrong.setdefault(rid, {"requirement_id": rid, "fields": [], "codes": []})
+            if code not in entry["codes"]:
+                entry["codes"].append(code)
+            for field in _CODE_REQUIRED_FIELDS.get(code, ()):
+                if field not in entry["fields"]:
+                    entry["fields"].append(field)
+    target_rids: list[str] = []
+    for rid in (
+        *[str(x) for x in (target_req_ids or ())],
+        *codes_by_req.keys(),
+        *[rid for rid, _ in base_reqs.items()
+          if any(ch["requirement_id"] == rid for ch in last_changes)],
+        *[rid for p in (local_baseline_problems or ()) if isinstance(p, dict)
+          for rid in extract_stable_refs(p, baseline_stage1).get("requirement_ids") or ()],
+    ):
+        if rid and rid in base_reqs and rid not in target_rids:
+            target_rids.append(rid)
+    target_fids: list[str] = []
+    for fid in (
+        *[str(x) for x in (target_fact_ids or ())],
+        *[fact_by_req.get(rid, "") for rid in target_rids],
+        *[fid for p in (local_baseline_problems or ()) if isinstance(p, dict)
+          for fid in extract_stable_refs(p, baseline_stage1).get("fact_ids") or ()],
+    ):
+        if fid and fid in reqs_by_fact and fid not in target_fids:
+            target_fids.append(fid)
+    failed_combos: list[dict] = []
+    for rid in target_rids:
+        if rid not in view_reqs or rid not in base_reqs:
+            continue
+        fid, cand_req = view_reqs[rid]
+        after = _req_effective_values(cand_req, view_pick_index, contract_version)
+        base_vals = _req_effective_values(base_reqs[rid][1], base_pick_index, contract_version)
+        related_codes = list(codes_by_req.get(rid, ()))
+        if not related_codes:
+            continue
+        if (after.get("source_id"), after.get("anchor_id")) == (
+            base_vals.get("source_id"), base_vals.get("anchor_id")
+        ) and not any(ch.get("requirement_id") == rid for ch in last_changes):
+            continue
+        failed_combos.append({
+            "requirement_id": rid,
+            "fact_id": fid,
+            "source_id": after.get("source_id", ""),
+            "anchor_id": after.get("anchor_id", ""),
+            "failure_codes": related_codes,
+        })
+    actions: list[str] = []
+
+    def _add_action(text: str) -> None:
+        if text and text not in actions:
+            actions.append(text)
+
+    action_problems = list(remaining)
+    for base_problem in local_baseline_problems or ():
+        if not isinstance(base_problem, dict) or _is_local_rejection_notice(base_problem):
+            continue
+        action_problems.append(base_problem)
+    for problem in action_problems:
+        code = str(problem.get("code") or "")
+        refs = extract_stable_refs(problem, baseline_stage1)
+        rids = [str(r) for r in refs.get("requirement_ids") or ()]
+        rid_label = "、".join(rids) or str(problem.get("path") or "") or "目标义务"
+        evidence = problem.get("evidence") if isinstance(problem.get("evidence"), dict) else {}
+        legal = problem.get("legal_actions") if isinstance(problem.get("legal_actions"), dict) else {}
+        allowed = [str(op) for op in (legal.get("allowed_ops") or ())]
+        joint = evidence.get("joint_candidates") if isinstance(evidence.get("joint_candidates"), dict) else {}
+        direct = [e.get("source_id") for e in joint.get("direct") or () if isinstance(e, dict)]
+        add_entries = [e for e in joint.get("requires_source_addition") or () if isinstance(e, dict)]
+        occupied = [e for e in joint.get("occupied_incompatible") or () if isinstance(e, dict)]
+        if direct:
+            _add_action(
+                f"{rid_label} 可在事实内直接改选：用 patch_requirements 将 source_id 与 anchor_id "
+                f"设为 {'、'.join(str(x) for x in direct[:4])}，并保持载体与说话人语义正确"
+            )
+        for entry in add_entries[:4]:
+            src = str(entry.get("source_id") or "")
+            fid = str(entry.get("fact_id") or "")
+            _add_action(
+                f"{src} 须先用 update_fact_sources 加入事实 {fid} 的 source_ids，"
+                f"再作为 {rid_label} 的 source_id（与选材同事务）；仅修改 anchor_id 不能消除 {code}"
+            )
+        for entry in occupied[:4]:
+            _add_action(
+                f"不要直接改选 {entry.get('source_id')}：已被义务 "
+                f"{','.join(str(x) for x in entry.get('occupied_by') or ())} "
+                f"以不兼容载体占用（{entry.get('conflict_code') or 'voice_source_conflict'}）"
+            )
+        if (add_entries or (joint.get("occupied_incompatible") and not direct)) and (
+            "resplit_affected_requirements" in allowed
+            or code in ("voice_quote_missing", "voice_cross_quote_conflict")
+        ):
+            _add_action(
+                f"若 {rid_label} 同时包含动作与问话等多个载体，用 resplit_affected_requirements 并在 "
+                f"requirement_transitions 声明 op=split：动作另列为 visual 并保留原 source_id，"
+                f"问话另列为 spoken 并将 source_id/anchor_id 指向追加来源后的引语编号，同时把 speaker 改为原文实际发声人"
+            )
+        if code == "stage1_voice_event_order_conflict":
+            _add_action(
+                f"事件顺序冲突（目标义务 {rid_label}）：用 reassign_fact_event 调整相关事实 event_id，"
+                f"或用 reorder_event_ids 重排事件，使声音顺序与事件播放顺序一致"
+            )
+        if code == "invalid_speaker":
+            _add_action(f"{rid_label}：用 update_characters 增补角色名，或用 patch_requirements 仅修正 speaker")
+        if not (direct or add_entries or occupied) and allowed:
+            _add_action(f"{rid_label}（{code}）可用动作：{'、'.join(allowed)}")
+    return {
+        "rejection_code": rejection_code,
+        "rejection_path": rejection_path,
+        "target_requirement_ids": target_rids,
+        "target_fact_ids": target_fids,
+        "last_patch_changes": last_changes,
+        "still_wrong_fields": list(still_wrong.values()),
+        "failed_combinations": failed_combos,
+        "unresolved_problems": unresolved,
+        "executable_actions": actions,
+        "attribution": copy.deepcopy(attribution) if isinstance(attribution, dict) else {},
+    }
+
+
+def render_rejection_feedback(feedback: dict, *, base_reason: str = "") -> str:
+    fb = feedback if isinstance(feedback, dict) else {}
+    code = str(fb.get("rejection_code") or "")
+    parts: list[str] = []
+    if base_reason:
+        parts.append(str(base_reason)[:400])
+    if code:
+        parts.insert(0, f"局部修订被拒（{code}）")
+    if fb.get("target_requirement_ids"):
+        parts.append("目标义务 " + "、".join(str(x) for x in fb["target_requirement_ids"]))
+    changes = []
+    for entry in fb.get("last_patch_changes") or ():
+        if not isinstance(entry, dict):
+            continue
+        fields = "、".join(str(x) for x in entry.get("changed_fields") or ())
+        target = entry.get("requirement_id") or entry.get("fact_id") or ""
+        changes.append(f"{target}:{fields}")
+    if changes:
+        parts.append("上轮补丁改动 " + "；".join(changes[:6]))
+    wrong = []
+    for entry in fb.get("still_wrong_fields") or ():
+        if isinstance(entry, dict):
+            wrong.append(
+                f"{entry.get('requirement_id')}:[{','.join(entry.get('fields') or ())}]"
+            )
+    if wrong:
+        parts.append("仍错字段 " + "；".join(wrong[:6]))
+    combos = []
+    for entry in fb.get("failed_combinations") or ():
+        if isinstance(entry, dict):
+            combos.append(
+                f"{entry.get('requirement_id')}(source_id={entry.get('source_id')},"
+                f"anchor_id={entry.get('anchor_id')})->{','.join(entry.get('failure_codes') or ())}"
+            )
+    if combos:
+        parts.append("失败组合 " + "；".join(combos[:4]))
+    unresolved = []
+    for entry in fb.get("unresolved_problems") or ():
+        if isinstance(entry, dict):
+            unresolved.append(str(entry.get("code") or ""))
+    if unresolved:
+        parts.append("仍未解决 " + "、".join(dict.fromkeys(unresolved)))
+    if fb.get("executable_actions"):
+        parts.append("可执行操作：" + "；".join(str(x) for x in fb["executable_actions"][:6]))
+    return "；".join(p for p in parts if p)
 
 
 def baseline_sha256(data: dict) -> str:
@@ -2406,7 +2856,7 @@ remove_voice_pick_ids：待移除的 visual 义务编号，其余填空数组 []
 requirement_transitions：仅发生拆分 split、合并 merge 或已获 rewrite_affected_facts 授权的替代 replace 时填写（op、from_ids、to_ids、reason）；用 patch_requirements 修订同义务 ID、无身份流转时填空数组 []。keep 要求 statement、delivery、speaker、source_id、anchor_id 五字段原样不变，已改动字段不填 keep。
 update_characters：增补缺失角色名，其余填空数组 []。
 update_fatal_victims：补充或修正死亡记录，其余填空数组 []。
-规则：选材与锚点用原文表编号，重叠或逗号相邻会合并计时，多项义务可共用合法≤单镜上限编号；保留主体、受事、时间、条件、否定、因果与言语意图，真实直接对白保留 spoken。选材在引语外且事实内无直接引语时，属第三人称叙述则用 patch_requirements 改为 delivery="narration"、speaker=""，属直接引语则先用 update_fact_sources 补齐来源再更新 source_id。
+规则：选材与锚点用原文表编号，重叠或逗号相邻会合并计时，多项义务可共用合法≤单镜上限编号或标记跨镜资格的完整闭合引语编号；保留主体、受事、时间、条件、否定、因果与言语意图，真实直接对白保留 spoken。选材在引语外且事实内无直接引语时，属第三人称叙述则用 patch_requirements 改为 delivery="narration"、speaker=""，属直接引语则先用 update_fact_sources 补齐来源再更新 source_id。局部原文菜单标秒数的编号可在单镜内选用，标「跨镜」的完整闭合引语可直接作为 source_id（方案 B 连续发声），标「仅来源」的编号仅用于 source_ids 或 visual。
 """
 
 
@@ -2497,7 +2947,17 @@ def local_menu_slice(novel: str, menu: dict, affected_keys: set[str], *, cap: fl
         text = novel[start:end]
         seconds = float(_estimate_duration(text))
         fit = seconds <= cap + 0.01
-        label = f"{seconds:.1f}s" if fit else "仅来源"
+        cross_shot = False
+        if not fit and planb_cross_shot_enabled():
+            cross_shot = bool(plan_continuous_quote_spans(
+                novel, Span(start, end), cap=cap, max_parts=4,
+            ))
+        if fit:
+            label = f"{seconds:.1f}s"
+        elif cross_shot:
+            label = f"{seconds:.1f}s跨镜"
+        else:
+            label = "仅来源"
         if base not in emitted_groups:
             emitted_groups.add(base)
         lines.append(f"{key} {label} {text}")
@@ -3400,6 +3860,17 @@ def apply_local_patch(
                     "local_revision_out_of_scope", f"add_facts[{fid}]",
                     f"新增义务 {rid} 与既有义务编号冲突",
                 )
+    replace_map = {fact["id"]: fact for fact in replace_facts}
+    order_auth_facts: set[str] = set()
+    if restricted and "reassign_fact_event" in (ops or set()):
+        if isinstance(fact_permissions, dict):
+            order_auth_facts = {
+                str(fid) for fid, perm in fact_permissions.items()
+                if isinstance(perm, dict) and perm.get("allow_reassign_event")
+                and str(fid) in affected_set
+            }
+        else:
+            order_auth_facts = set(affected)
     seen_ids: list[str] = []
     for fact in replace_facts:
         fid = fact["id"]
@@ -3432,10 +3903,115 @@ def apply_local_patch(
             cand_cmp = {k: v for k, v in fact.items() if k != "event_id"}
             base_cmp = {k: v for k, v in (base_fact or {}).items() if k != "event_id"}
             if base_fact is None or cand_cmp != base_cmp:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"replace_facts[{fid}]",
-                    "reassign_fact_event 仅允许调整受影响事实的 event_id，其余字段需保持原样",
+                if not (fid in order_auth_facts and base_fact is not None):
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"replace_facts[{fid}]",
+                        "reassign_fact_event 仅允许调整受影响事实的 event_id，其余字段需保持原样",
+                    )
+                # Order-conflict repair may also move an existing obligation
+                # unchanged between authorized facts and append the necessary
+                # source refs, while never rewriting obligation content.
+                if fact.get("claim") != base_fact.get("claim"):
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"replace_facts[{fid}]",
+                        "reassign_fact_event 未开放事实级重写，claim 需保持原样",
+                    )
+                base_sources = (
+                    list(base_fact.get("source_ids"))
+                    if isinstance(base_fact.get("source_ids"), list) else []
                 )
+                cand_sources = (
+                    list(fact.get("source_ids"))
+                    if isinstance(fact.get("source_ids"), list) else []
+                )
+                if not cand_sources or not set(base_sources) <= set(cand_sources):
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"replace_facts[{fid}].source_ids",
+                        "reassign_fact_event 仅允许为义务迁移追加来源，既有来源需保持",
+                    )
+                added_sources = [ref for ref in cand_sources if ref not in base_sources]
+                if menu is not None and any(ref not in menu for ref in added_sources):
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"replace_facts[{fid}].source_ids",
+                        f"reassign_fact_event 追加来源 {added_sources} 须为原文表合法编号",
+                    )
+                base_reqs_map = {
+                    str(q.get("id") or ""): q
+                    for q in _seq(base_fact.get("requirements")) if isinstance(q, dict)
+                }
+                cand_reqs_map = {
+                    str(q.get("id") or ""): q
+                    for q in _seq(fact.get("requirements")) if isinstance(q, dict)
+                }
+                for rid, base_req in base_reqs_map.items():
+                    if rid in cand_reqs_map and cand_reqs_map[rid] != base_req:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope",
+                            f"replace_facts[{fid}].requirements[{rid}]",
+                            f"reassign_fact_event 未授权改写既有义务 {rid} 的内容，仅允许事件归属调整与义务迁移",
+                        )
+                for rid in cand_reqs_map:
+                    if rid in base_reqs_map:
+                        continue
+                    owner = fact_by_req.get(rid)
+                    if not owner or owner == fid or owner not in order_auth_facts:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}].requirements",
+                            f"reassign_fact_event 禁止新增义务 {rid}，仅可迁移受影响事实间既有义务",
+                        )
+                    owner_cand = replace_map.get(owner)
+                    if owner_cand is None:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}].requirements",
+                            f"迁移义务 {rid} 须在同一补丁中从其所属事实 {owner} 移出",
+                        )
+                    if any(
+                        str(q.get("id") or "") == rid
+                        for q in _seq(owner_cand.get("requirements")) if isinstance(q, dict)
+                    ):
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}].requirements",
+                            f"迁移义务 {rid} 仍在原所属事实 {owner}，视为重复义务",
+                        )
+                    base_owner_req = next(
+                        (
+                            q for q in _seq((facts_by_id.get(owner) or {}).get("requirements"))
+                            if isinstance(q, dict) and str(q.get("id") or "") == rid
+                        ),
+                        None,
+                    )
+                    if base_owner_req is None or base_owner_req != cand_reqs_map[rid]:
+                        raise LocalRevisionError(
+                            "local_revision_out_of_scope", f"replace_facts[{fid}].requirements",
+                            f"迁移义务 {rid} 内容须与原所属事实 {owner} 中的定义完全一致",
+                        )
+                for rid in base_reqs_map:
+                    if rid in cand_reqs_map:
+                        continue
+                    destinations = [
+                        ofid for ofid in order_auth_facts
+                        if ofid != fid and ofid in replace_map
+                        and any(
+                            str(q.get("id") or "") == rid
+                            for q in _seq(replace_map[ofid].get("requirements"))
+                            if isinstance(q, dict)
+                        )
+                    ]
+                    if not destinations:
+                        raise LocalRevisionError(
+                            "local_revision_requirement_deleted", f"replace_facts[{fid}]",
+                            f"reassign_fact_event 未授权删除义务 {rid}，迁移须明确落到受影响事实",
+                        )
+                    for ofid in destinations:
+                        other_req = next(
+                            q for q in replace_map[ofid]["requirements"]
+                            if isinstance(q, dict) and str(q.get("id") or "") == rid
+                        )
+                        if other_req != base_reqs_map[rid]:
+                            raise LocalRevisionError(
+                                "local_revision_out_of_scope", f"replace_facts[{ofid}].requirements",
+                                f"迁移义务 {rid} 内容须保持完全一致",
+                            )
         if restricted and not fact_perm["full_rewrite"] and not fact_reassign_only:
             base_fact = facts_by_id.get(fid)
             if base_fact is not None:
@@ -3615,6 +4191,19 @@ def apply_local_patch(
         or patch.get("reorder_event_ids")
     )
     missing = [fid for fid in affected if fid not in seen_ids]
+    # Order-conflict-only facts remain unchanged in the baseline copy when a
+    # patch focuses on other affected facts; they stay authorized for this or
+    # a later round and never count as silently deleted facts.
+    order_only_facts = {
+        fid for fid, perm in (fact_permissions or {}).items()
+        if isinstance(perm, dict) and perm.get("ops")
+        and set(str(op) for op in perm.get("ops") or ()) <= {
+            "reorder_event_ids", "reassign_fact_event",
+        }
+        and not perm.get("full_rewrite") and not perm.get("allow_split")
+        and not perm.get("allow_add_sources")
+    }
+    missing = [fid for fid in missing if fid not in order_only_facts]
     if missing and (replace_facts or not has_minimal_payload):
         raise LocalRevisionError(
             "local_revision_fact_deleted", ",".join(missing),
@@ -4014,6 +4603,43 @@ def apply_local_patch(
         old_to_new_by_fact=old_to_new_by_fact,
     )
 
+    moved_out_by_fact: dict[str, list[str]] = {}
+    moved_in_by_fact: dict[str, list[str]] = {}
+    if order_auth_facts:
+        clone_req_owners: dict[str, list[str]] = {}
+        for fid, clone_fact in clone_facts_by_id.items():
+            for req in _seq(clone_fact.get("requirements")):
+                if isinstance(req, dict) and str(req.get("id") or ""):
+                    clone_req_owners.setdefault(str(req["id"]), []).append(fid)
+        for rid, owner in fact_by_req.items():
+            if owner not in affected_set or owner not in order_auth_facts:
+                continue
+            owners = clone_req_owners.get(rid) or []
+            if owner in owners:
+                continue
+            destinations = [fid for fid in owners if fid in order_auth_facts]
+            if len(destinations) != 1:
+                continue
+            dest = destinations[0]
+            base_req = next(
+                (
+                    q for q in _seq((facts_by_id.get(owner) or {}).get("requirements"))
+                    if isinstance(q, dict) and str(q.get("id") or "") == rid
+                ),
+                None,
+            )
+            clone_req = next(
+                (
+                    q for q in _seq((clone_facts_by_id.get(dest) or {}).get("requirements"))
+                    if isinstance(q, dict) and str(q.get("id") or "") == rid
+                ),
+                None,
+            )
+            if base_req is None or clone_req is None or base_req != clone_req:
+                continue
+            moved_out_by_fact.setdefault(owner, []).append(rid)
+            moved_in_by_fact.setdefault(dest, []).append(rid)
+
     for fid in affected:
         orig_rids = list(reqs_by_fact.get(fid) or ())
         clone_fact = clone_facts_by_id.get(fid)
@@ -4026,7 +4652,7 @@ def apply_local_patch(
         direct_kept = set(orig_rids) & clone_rids
         transferred = {
             rid for entry in lineage if entry["fact_id"] == fid for rid in entry["from_ids"]
-        }
+        } | set(moved_out_by_fact.get(fid) or ())
         unaccounted = [rid for rid in orig_rids if rid not in (direct_kept | transferred)]
         if unaccounted:
             raise LocalRevisionError(
@@ -4046,9 +4672,10 @@ def apply_local_patch(
                 )
         if restricted:
             allowed_new = set(allowed_new_by_fact.get(fid) or ())
+            moved_in = set(moved_in_by_fact.get(fid) or ())
             added = [
                 rid for rid in sorted(clone_rids)
-                if rid not in set(orig_rids) and rid not in allowed_new
+                if rid not in set(orig_rids) and rid not in allowed_new and rid not in moved_in
             ]
             if added:
                 raise LocalRevisionError(
@@ -5047,7 +5674,11 @@ def _mixed_quote_split(base, targets, problems, version, before, after):
         ev = problem.get("evidence") or {}
         if (not problem.get("structured_target_verified") or ev.get("requirement_id") != base["id"]
                 or ev.get("anchor_ref") != anchor or ev.get("selected_ref") != old
-                or ev.get("anchor_outside_quote") is not True):
+                or not (
+                    ev.get("anchor_outside_quote") is True
+                    or ev.get("effective_anchor_outside_quote") is True
+                    or ev.get("anchor_inherited") is True
+                )):
             continue
         if problem["code"] == "voice_quote_missing" and old == anchor and ev.get("quote_candidates_in_fact") == [pick]:
             return True
@@ -6192,6 +6823,7 @@ _DIAGNOSE_PHASE_BY_CODE = {
     "voice_outside_fact": "picks", "voice_quote_missing": "picks", "voice_missing_anchor": "picks",
     "voice_requirement_missing": "picks", "voice_event_conflict": "picks",
     "voice_source_conflict": "timing", "voice_unrepresentable": "timing",
+    "voice_cross_quote_conflict": "timing",
     "BUDGET_INFEASIBLE": "timing", "stage1_evidence_unrepresentable": "timing",
     "plan_no_dialogue_lines": "post_dialogue", "stage1_voice_event_order_conflict": "post_order",
     "death_evidence_missing": "post", "stage1_character_unknown": "post",

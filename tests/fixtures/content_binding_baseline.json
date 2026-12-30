@@ -39,6 +39,7 @@
     "step01_script_gen/fixtures/plan_revision_ch1_first_version_v1.json": 216,
     "step01_script_gen/fixtures/plan_revision_ch1_frozen_v1.json": 153,
     "step01_script_gen/fixtures/route_a_v2_wp11_16_five_runs_baseline.json": 864,
+    "step01_script_gen/fixtures/route_a_v2_planB_ch01_1be2f180.json": 173,
     "step01_script_gen/test_audit_narrative_context.py": 5,
     "step01_script_gen/test_best_guard.py": 7,
     "step01_script_gen/test_candidate_dialogue_integrity.py": 9,
@@ -88,6 +89,7 @@
     "step01_script_gen/fixtures/plan_revision_ch1_20261007_plan.json": "2026-10-07 修订计划现场快照",
     "step01_script_gen/fixtures/plan_revision_ch1_first_version_v1.json": "修订首版计划的现场快照，用于对比后续修订的差异面",
     "step01_script_gen/fixtures/plan_revision_ch1_frozen_v1.json": "修订冻结版计划的现场快照，采纳前的对照基准",
-    "step01_script_gen/fixtures/route_a_v2_wp11_16_five_runs_baseline.json": "2026-12-29 Route A v2 五轮真实隔离运行的历史抓取件（含原始响应、SHA-1 钉定与 Ch01 冻结正文），用于完全离线可移植回放回归，非默认故事依赖"
+    "step01_script_gen/fixtures/route_a_v2_wp11_16_five_runs_baseline.json": "2026-12-29 Route A v2 五轮真实隔离运行的历史抓取件（含原始响应、SHA-1 钉定与 Ch01 冻结正文），用于完全离线可移植回放回归，非默认故事依赖",
+    "step01_script_gen/fixtures/route_a_v2_planB_ch01_1be2f180.json": "2026-12-30 Step01 方案 B Ch01 试跑 1be2f180 的历史事故抓取件（首稿与两轮被拒局部补丁原始响应、SHA-1 与冻结正文），仅用于离线合同回归，非默认故事依赖"
   }
 }

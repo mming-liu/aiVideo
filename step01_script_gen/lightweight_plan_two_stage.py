@@ -31,8 +31,10 @@ from typing import Any
 
 from step01_script_gen import plan_voice_route as vr2
 from step01_script_gen.plan_voice_compiler import (
+    Span,
     VoiceCompileError,
     menu_group_compatibility,
+    plan_continuous_quote_spans,
     planb_cross_shot_enabled,
     validate_cross_shot_spans,
 )
@@ -330,6 +332,70 @@ def _enrich_problems(problems, data=None, *, menu=None, novel=None, cap=None) ->
     ]
 
 
+def _rejection_problem(
+    code: str,
+    path: str,
+    reason: str,
+    *,
+    baseline_stage1: dict,
+    local_baseline_problems,
+    local_scope: dict | None,
+    attempted,
+    remaining_problems=None,
+    decision: dict | None = None,
+    menu=None,
+    novel=None,
+    cap=None,
+    target_req_ids=None,
+    target_fact_ids=None,
+) -> dict:
+    """Build a structured local-rejection notice that never widens authorization."""
+    from step01_script_gen import plan_voice_revision as pvr
+    scope = local_scope if isinstance(local_scope, dict) else {}
+    attribution = decision.get("attribution") if isinstance(decision, dict) else None
+    feedback = pvr.build_rejection_feedback(
+        baseline_stage1, attempted, local_baseline_problems,
+        rejection_code=str(code or ""), rejection_path=str(path or ""),
+        rejection_reason=str(reason or ""), remaining_problems=remaining_problems,
+        target_req_ids=target_req_ids if target_req_ids is not None else scope.get("target_req_ids") or (),
+        target_fact_ids=target_fact_ids if target_fact_ids is not None else scope.get("affected_fact_ids") or (),
+        attribution=attribution,
+    )
+    reason_text = pvr.render_rejection_feedback(feedback, base_reason=str(reason or ""))
+    evidence = {
+        "rejection_feedback": feedback,
+        "target_requirement_ids": list(feedback.get("target_requirement_ids") or ()),
+        "last_patch_changes": list(feedback.get("last_patch_changes") or ()),
+        "still_wrong_fields": list(feedback.get("still_wrong_fields") or ()),
+        "failed_combinations": list(feedback.get("failed_combinations") or ()),
+        "unresolved_problems": list(feedback.get("unresolved_problems") or ()),
+        "executable_actions": list(feedback.get("executable_actions") or ()),
+    }
+    rec = {
+        "code": code,
+        "path": path,
+        "reason": reason_text,
+        "detail": reason_text,
+        "owner": "stage1",
+        "stable_refs": {
+            "fact_ids": list(scope.get("affected_fact_ids") or ()),
+            "requirement_ids": list(feedback.get("target_requirement_ids") or ()),
+        },
+        "target_refs": {
+            "requirement_ids": list(feedback.get("target_requirement_ids") or ()),
+            "fact_ids": list(feedback.get("target_fact_ids") or ()),
+        },
+        "structured_target_verified": True,
+        "evidence": evidence,
+        "protected_deps": {
+            "protected_fact_ids": list(scope.get("protected_fact_ids") or ()),
+            "protected_req_ids": list(scope.get("protected_req_ids") or ()),
+            "protected_event_ids": list(scope.get("protected_event_ids") or ()),
+        },
+    }
+    return pvr.enrich_problem(rec, baseline_stage1, menu=menu, novel=novel, cap=cap)
+
+
 def _strip(val: Any) -> str:
     return val.strip() if isinstance(val, str) else ""
 
@@ -452,6 +518,11 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
         fits = seconds <= cap + 0.01
         if alternative and not fits:
             return False
+        cross_shot = False
+        if not fits and not legacy and planb_cross_shot_enabled():
+            cross_shot = bool(plan_continuous_quote_spans(
+                novel, Span(start, end), cap=cap, max_parts=4,
+            ))
         if alternative:
             alternative_no += 1
         else:
@@ -463,7 +534,12 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
             key = f"@{start}:{end}"
         if key not in choices:
             choices[key] = (start, end)
-            label = f"{seconds:.1f}s" if fits else "仅来源"
+            if fits:
+                label = f"{seconds:.1f}s"
+            elif cross_shot:
+                label = f"{seconds:.1f}s跨镜"
+            else:
+                label = "仅来源"
             lines.append(f"{'  或 ' if alternative else ''}{key} {label} {text}")
             group_keys.append(key)
         return fits
@@ -2187,6 +2263,15 @@ def _replan_block(replan_feedback) -> str:
             + "\n".join(lines))
 
 
+def _selection_catalog_block(novel_text: str, menu, cap: float) -> str:
+    """Pre-model source capability catalog for the first Stage 1 draft request."""
+    catalog = vr2.source_capability_catalog(novel_text, menu, cap)
+    return (
+        "\n首稿选材能力目录（selection_catalog，程序预计算，不依赖模型输出）：\n"
+        + json.dumps({"selection_catalog": catalog}, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 def _build_stage1_prompt(
     novel_text: str,
     *,
@@ -3136,7 +3221,8 @@ def _run_voice_route_two_stage_plan(
     context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
                + _replan_block(replan_feedback))
     stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
-                   + context + "\n原文表\n" + table)
+                   + context + _selection_catalog_block(novel_text, menu, eff_cap)
+                   + "\n原文表\n" + table)
     sem_review_on = vr2.semantic_review_enabled(semantic_reviewer)
     review_is_callable = callable(semantic_reviewer) and semantic_reviewer is not False
     llm_review_on = sem_review_on and not review_is_callable
@@ -3360,17 +3446,17 @@ def _run_voice_route_two_stage_plan(
                     else:
                         _local_rejection_code = str(decision.get("code") or "local_revision_no_progress")
                         _local_decision_attr = dict(decision.get("attribution") or {})
-                        rej = _problem(
+                        rej = _rejection_problem(
                             _local_rejection_code,
                             decision.get("path") or "patch",
                             decision.get("reason") or "局部修订未通过采纳裁决",
-                            owner="stage1",
-                            stable_refs={"fact_ids": list(local_scope["affected_fact_ids"])},
-                            protected_deps={
-                                "protected_fact_ids": list(local_scope["protected_fact_ids"]),
-                                "protected_req_ids": list(local_scope["protected_req_ids"]),
-                                "protected_event_ids": list(local_scope["protected_event_ids"]),
-                            },
+                            baseline_stage1=baseline_stage1,
+                            local_baseline_problems=local_baseline_problems,
+                            local_scope=local_scope,
+                            attempted=clone,
+                            remaining_problems=clone_probs,
+                            decision=decision,
+                            menu=menu, novel=novel_text, cap=eff_cap,
                         )
                         stage1_problems = _enrich_problems(
                             local_baseline_problems + [rej], baseline_stage1,
@@ -3383,6 +3469,7 @@ def _run_voice_route_two_stage_plan(
                         _local_rejected = True
                 except pvr.LocalRevisionError as exc:
                     rejection = exc
+                    rejection_decision = None
                     if (exc.code == "local_revision_patch_invalid"
                             and isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data)):
                         try:
@@ -3449,6 +3536,7 @@ def _run_voice_route_two_stage_plan(
                                         baseline_problems = list(stage1_problems)
                             else:
                                 _local_decision_attr = dict(decision.get("attribution") or {})
+                                rejection_decision = decision
                                 rejection = pvr.LocalRevisionError(
                                     str(decision.get("code") or "local_revision_no_progress"),
                                     str(decision.get("path") or "patch"),
@@ -3456,14 +3544,17 @@ def _run_voice_route_two_stage_plan(
                                 )
                     if rejection is not None:
                         _local_rejection_code = rejection.code
-                        rej = _problem(
-                            rejection.code, rejection.path, rejection.reason, owner="stage1",
-                            stable_refs={"fact_ids": list(local_scope["affected_fact_ids"])},
-                            protected_deps={
-                                "protected_fact_ids": list(local_scope["protected_fact_ids"]),
-                                "protected_req_ids": list(local_scope["protected_req_ids"]),
-                                "protected_event_ids": list(local_scope["protected_event_ids"]),
-                            },
+                        rej = _rejection_problem(
+                            rejection.code, rejection.path, rejection.reason,
+                            baseline_stage1=baseline_stage1,
+                            local_baseline_problems=local_baseline_problems,
+                            local_scope=local_scope,
+                            attempted=_data,
+                            remaining_problems=(
+                                clone_probs if rejection_decision is not None else None
+                            ),
+                            decision=rejection_decision,
+                            menu=menu, novel=novel_text, cap=eff_cap,
                         )
                         stage1_problems = _enrich_problems(
                             local_baseline_problems + [rej], baseline_stage1,
@@ -3496,14 +3587,13 @@ def _run_voice_route_two_stage_plan(
                     except pvr.LocalRevisionError as exc:
                         _local_rejected = True
                         _local_rejection_code = exc.code
-                        rej = _problem(
-                            exc.code, exc.path, exc.reason, owner="stage1",
-                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                            protected_deps={
-                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                            },
+                        rej = _rejection_problem(
+                            exc.code, exc.path, exc.reason,
+                            baseline_stage1=baseline_stage1,
+                            local_baseline_problems=retry_blocking,
+                            local_scope=retry_scope,
+                            attempted=_data,
+                            menu=menu, novel=novel_text, cap=eff_cap,
                         )
                         stage1_problems = _enrich_problems(
                             retry_blocking + [rej], baseline_stage1,
@@ -3541,16 +3631,16 @@ def _run_voice_route_two_stage_plan(
                             )
                             _local_rejected = True
                             _local_rejection_code = "local_revision_semantic_reverify_required"
-                            rej = _problem(
+                            rej = _rejection_problem(
                                 _local_rejection_code, ch_path,
                                 "整稿重试改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
-                                owner="stage1",
-                                stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                                protected_deps={
-                                    "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                                    "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                                    "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                                },
+                                baseline_stage1=baseline_stage1,
+                                local_baseline_problems=retry_blocking,
+                                local_scope=retry_scope,
+                                attempted=_data,
+                                remaining_problems=_cand_pros,
+                                decision=decision,
+                                menu=menu, novel=novel_text, cap=eff_cap,
                             )
                             stage1_problems = _enrich_problems(
                                 retry_blocking + [rej], baseline_stage1,
@@ -3578,17 +3668,17 @@ def _run_voice_route_two_stage_plan(
                                 decision.get("code") or "local_revision_no_progress"
                             )
                             _local_decision_attr = dict(decision.get("attribution") or {})
-                            rej = _problem(
+                            rej = _rejection_problem(
                                 _local_rejection_code,
                                 decision.get("path") or "patch",
                                 decision.get("reason") or "整稿重试未通过内容保护采纳裁决",
-                                owner="stage1",
-                                stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                                protected_deps={
-                                    "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                                    "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                                    "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                                },
+                                baseline_stage1=baseline_stage1,
+                                local_baseline_problems=retry_blocking,
+                                local_scope=retry_scope,
+                                attempted=_data,
+                                remaining_problems=_cand_pros,
+                                decision=decision,
+                                menu=menu, novel=novel_text, cap=eff_cap,
                             )
                             stage1_problems = _enrich_problems(
                                 retry_blocking + [rej], baseline_stage1,
@@ -4481,7 +4571,8 @@ def _run_two_stage_legacy_plan(
         context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
                    + _replan_block(replan_feedback))
         stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
-                       + context + "\n原文表\n" + table)
+                       + context + _selection_catalog_block(novel_text, menu, eff_cap)
+                       + "\n原文表\n" + table)
     else:
         stage1_base = _build_stage1_prompt(
             novel_text, cap=eff_cap, target=target_sec, ceiling=eff_budget,
@@ -4763,17 +4854,17 @@ def _run_two_stage_legacy_plan(
                         decision.get("code") or "local_revision_no_progress"
                     )
                     _local_decision_attr = dict(decision.get("attribution") or {})
-                    rej = _problem(
+                    rej = _rejection_problem(
                         _local_rejection_code,
                         decision.get("path") or "patch",
                         decision.get("reason") or "局部修订未通过采纳裁决",
-                        owner="stage1",
-                        stable_refs={"fact_ids": list(local_scope["affected_fact_ids"])},
-                        protected_deps={
-                            "protected_fact_ids": list(local_scope["protected_fact_ids"]),
-                            "protected_req_ids": list(local_scope["protected_req_ids"]),
-                            "protected_event_ids": list(local_scope["protected_event_ids"]),
-                        },
+                        baseline_stage1=baseline_stage1,
+                        local_baseline_problems=local_baseline_problems,
+                        local_scope=local_scope,
+                        attempted=clone,
+                        remaining_problems=clone_probs,
+                        decision=decision,
+                        menu=menu, novel=novel_text, cap=eff_cap,
                     )
                     stage1_problems = _enrich_problems(
                         local_baseline_problems + [rej], baseline_stage1,
@@ -4786,6 +4877,7 @@ def _run_two_stage_legacy_plan(
                     _local_rejected = True
             except pvr.LocalRevisionError as exc:
                 rejection = exc
+                rejection_decision = None
                 if (exc.code == "local_revision_patch_invalid"
                         and isinstance(_data, dict) and pvr.is_valid_stage1_structure(_data)):
                     try:
@@ -4852,6 +4944,7 @@ def _run_two_stage_legacy_plan(
                                     baseline_coverage = clone_coverage
                         else:
                             _local_decision_attr = dict(decision.get("attribution") or {})
+                            rejection_decision = decision
                             rejection = pvr.LocalRevisionError(
                                 decision.get("code") or "local_revision_no_progress",
                                 decision.get("path") or "patch",
@@ -4859,14 +4952,17 @@ def _run_two_stage_legacy_plan(
                             )
                 if rejection is not None:
                     _local_rejection_code = rejection.code
-                    rej = _problem(
-                        rejection.code, rejection.path, rejection.reason, owner="stage1",
-                        stable_refs={"fact_ids": list(local_scope["affected_fact_ids"])},
-                        protected_deps={
-                            "protected_fact_ids": list(local_scope["protected_fact_ids"]),
-                            "protected_req_ids": list(local_scope["protected_req_ids"]),
-                            "protected_event_ids": list(local_scope["protected_event_ids"]),
-                        },
+                    rej = _rejection_problem(
+                        rejection.code, rejection.path, rejection.reason,
+                        baseline_stage1=baseline_stage1,
+                        local_baseline_problems=local_baseline_problems,
+                        local_scope=local_scope,
+                        attempted=_data,
+                        remaining_problems=(
+                            clone_probs if rejection_decision is not None else None
+                        ),
+                        decision=rejection_decision,
+                        menu=menu, novel=novel_text, cap=eff_cap,
                     )
                     stage1_problems = _enrich_problems(
                         local_baseline_problems + [rej], baseline_stage1,
@@ -4898,14 +4994,13 @@ def _run_two_stage_legacy_plan(
                 except pvr.LocalRevisionError as exc:
                     _local_rejected = True
                     _local_rejection_code = exc.code
-                    rej = _problem(
-                        exc.code, exc.path, exc.reason, owner="stage1",
-                        stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                        protected_deps={
-                            "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                            "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                            "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                        },
+                    rej = _rejection_problem(
+                        exc.code, exc.path, exc.reason,
+                        baseline_stage1=baseline_stage1,
+                        local_baseline_problems=retry_blocking,
+                        local_scope=retry_scope,
+                        attempted=_data,
+                        menu=menu, novel=novel_text, cap=eff_cap,
                     )
                     stage1_problems = _enrich_problems(
                         retry_blocking + [rej], baseline_stage1,
@@ -4945,16 +5040,16 @@ def _run_two_stage_legacy_plan(
                         )
                         _local_rejected = True
                         _local_rejection_code = "local_revision_semantic_reverify_required"
-                        rej = _problem(
+                        rej = _rejection_problem(
                             _local_rejection_code, ch_path,
                             "整稿重试改动了既有义务的锚点、选材、主张或死亡记录，需要独立语义复核，当前语义复核未启用或配额已耗尽",
-                            owner="stage1",
-                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                            protected_deps={
-                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                            },
+                            baseline_stage1=baseline_stage1,
+                            local_baseline_problems=retry_blocking,
+                            local_scope=retry_scope,
+                            attempted=_data,
+                            remaining_problems=_cand_pros,
+                            decision=decision,
+                            menu=menu, novel=novel_text, cap=eff_cap,
                         )
                         stage1_problems = _enrich_problems(
                             retry_blocking + [rej], baseline_stage1,
@@ -4980,17 +5075,17 @@ def _run_two_stage_legacy_plan(
                             decision.get("code") or "local_revision_no_progress"
                         )
                         _local_decision_attr = dict(decision.get("attribution") or {})
-                        rej = _problem(
+                        rej = _rejection_problem(
                             _local_rejection_code,
                             decision.get("path") or "patch",
                             decision.get("reason") or "整稿重试未通过内容保护采纳裁决",
-                            owner="stage1",
-                            stable_refs={"fact_ids": list(retry_scope["affected_fact_ids"])},
-                            protected_deps={
-                                "protected_fact_ids": list(retry_scope["protected_fact_ids"]),
-                                "protected_req_ids": list(retry_scope["protected_req_ids"]),
-                                "protected_event_ids": list(retry_scope["protected_event_ids"]),
-                            },
+                            baseline_stage1=baseline_stage1,
+                            local_baseline_problems=retry_blocking,
+                            local_scope=retry_scope,
+                            attempted=_data,
+                            remaining_problems=_cand_pros,
+                            decision=decision,
+                            menu=menu, novel=novel_text, cap=eff_cap,
                         )
                         stage1_problems = _enrich_problems(
                             retry_blocking + [rej], baseline_stage1,

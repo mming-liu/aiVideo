@@ -13,6 +13,7 @@ from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_te
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
+    _spans_merge_in_run,
     collect_voice_compile_issues, compile_voice_units,
     evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
     quoted_inner_spans, source_union, validate_cross_shot_spans,
@@ -86,7 +87,7 @@ source_id 为该义务选定的原文表编号，覆盖该义务并落在本事�
 旁白以实际选中并播出的原文为准。逐分句核对 statement 的起因、时间、结论和后果，尤其检查截选前后被切掉的分句。前因和结果均需实播。单段放不下时保留全部必达信息，拆为独立义务并选合法组合，分别绑定来源，保留前半句并用声音交代抽象结论。有间隔的组合仅可略去非必达内容，按原文顺序核对两段之间的省略。
 anchor_id 是可选的细证据锚点编号，填空串表示以 source_id 同时作锚点，填非空编号时该编号落在 source_id 内部。
 先逐项核清主体、受事、时间、条件、否定、因果及言语意图，再写 requirements。程序按 source_id 与 anchor_id 派生声音段并计时，visual 免生声音段。
-原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。source_id 只选标秒数（≤单镜上限）的编号，标「仅来源」的整段用于 source_ids 或 visual 的完整依据。
+原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。source_id 选标秒数（≤单镜上限）的编号，或标「跨镜」且满足方案 B 连续发声条件的完整闭合引语编号；标「仅来源」的整段用于 source_ids 或 visual 的完整依据。首稿提供 selection_catalog 时，按各项载体适用性、引语闭合范围、估时与跨镜资格选材。
 按原文连续顺序选材，全章声音总估时控制在预算内，优先精炼对白与关键旁白；程序按选材取文与计时。
 本计划需要原文对白。画面只能呈现可见动作与结果时用 visual。
 结构示例（占位值按本章替换，空数组按需填写）
@@ -322,6 +323,271 @@ def quoted_ranges(novel):
     return quoted_inner_spans(novel)
 
 
+def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quotes=None):
+    """Pure carrier/timing/cross-shot feasibility matching the compiler contract."""
+    if not (isinstance(novel, str) and 0 <= span.start < span.end <= len(novel)):
+        return False, None
+    text = novel[span.start:span.end]
+    if not norm_carrier_text(text):
+        return False, None
+    quote_spans = (
+        quotes if quotes is not None
+        else [quote for quote, _ in quoted_ranges(novel)]
+    )
+    quoted_delivery = delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+    if quoted_delivery and not any(q.contains(span) for q in quote_spans):
+        return False, None
+    if float(_estimate_duration(text)) <= cap + 0.01:
+        return True, None
+    if find_legal_split(text, cap=cap, max_parts=4, source_spans=True):
+        return True, None
+    if quoted_delivery and planb_cross_shot_enabled():
+        planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+        if planned:
+            return True, [[int(left), int(right)] for left, right in planned]
+    return False, None
+
+
+def source_capability_catalog(novel: str, menu, cap: float) -> dict:
+    """Model-independent per-menu source capabilities for first-draft selection.
+
+    Every row carries carrier applicability from the existing delivery enum,
+    closed-quote range, duration estimate and conditional cross-shot eligibility
+    (only when Plan B is enabled and the compiler continuous-quote plan validates).
+    """
+    quotes = [quote for quote, _ in quoted_ranges(novel)] if isinstance(novel, str) else []
+    cross_enabled = bool(planb_cross_shot_enabled())
+    rows: list[dict] = []
+    if isinstance(menu, dict) and isinstance(novel, str):
+        for key, bounds in menu.items():
+            if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+                continue
+            start, end = bounds
+            if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+                continue
+            span = Span(start, end)
+            text = novel[start:end]
+            quote = next((q for q in quotes if q.contains(span)), None)
+            quote_delivery_ok, cross_spans = _voice_feasibility(
+                novel, span, DELIVERY_SPOKEN, cap, quotes=quotes,
+            )
+            narration_ok = False
+            if quote is None:
+                narration_ok, _ = _voice_feasibility(
+                    novel, span, DELIVERY_NARRATION, cap, quotes=quotes,
+                )
+            carrier: list[str] = []
+            if quote is not None and quote_delivery_ok:
+                carrier.extend([DELIVERY_SPOKEN, DELIVERY_INNER])
+            if narration_ok:
+                carrier.append(DELIVERY_NARRATION)
+            carrier.append(VISUAL)
+            row = {
+                "source_id": key,
+                "carrier_applicability": carrier,
+                "quote_closure": [int(quote.start), int(quote.end)] if quote is not None else None,
+                "estimated_sec": round(float(_estimate_duration(text)), 2),
+                "cross_shot_eligible": bool(cross_spans),
+                "only_source": not bool(set(carrier) - {VISUAL}),
+            }
+            if cross_spans:
+                row["cross_shot_spans"] = cross_spans
+            rows.append(row)
+    return {
+        "cap_sec": float(cap),
+        "cross_shot_enabled": cross_enabled,
+        "rows": rows,
+    }
+
+
+def _selection_occupants(data, menu) -> list[dict]:
+    """Current effective voice selections grouped by occupying requirement."""
+    if not isinstance(data, dict) or not isinstance(menu, dict):
+        return []
+    req_info: dict[str, tuple[str, str, str]] = {}
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        event_id = str(fact.get("event_id") or "")
+        for req in _seq(fact.get("requirements")):
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            if rid:
+                req_info[rid] = (
+                    event_id, str(req.get("delivery") or ""), str(req.get("speaker") or ""),
+                )
+    occupants: list[dict] = []
+    for pick in _seq(data.get("voice_picks")):
+        if not isinstance(pick, dict):
+            continue
+        rid = str(pick.get("requirement_id") or "")
+        ref = str(pick.get("source_id") or "")
+        info = req_info.get(rid)
+        if not rid or not info or ref not in menu:
+            continue
+        event_id, delivery, speaker = info
+        if delivery == VISUAL:
+            continue
+        occupants.append({
+            "requirement_id": rid,
+            "source_id": ref,
+            "span": Span(*menu[ref]),
+            "event_id": event_id,
+            "delivery": delivery,
+            "speaker": speaker,
+        })
+    return occupants
+
+
+def _joint_selection_candidates(
+    data, menu, novel, cap, *,
+    requirement_id: str,
+    fact_id: str,
+    fact_sources,
+    event_id: str,
+    delivery: str,
+    speaker: str,
+    anchor_span: Span | None,
+    anchor_ref: str = "",
+    extra_refs=(),
+) -> dict | None:
+    """Classify candidate menu refs by joint carrier, obligation and range feasibility.
+
+    Returns direct in-fact candidates, candidates requiring a same-transaction
+    ``update_fact_sources`` addition, and incompatibly occupied candidates whose
+    occupying obligation ids are explicit.  Never suggests an occupied quote as
+    directly usable.
+    """
+    if not (isinstance(data, dict) and isinstance(menu, dict) and isinstance(novel, str)):
+        return None
+    quotes = [quote for quote, _ in quoted_ranges(novel)]
+    sources = tuple(fact_sources or ())
+    quoted_target = delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+    valid_anchor = (
+        anchor_span is not None and any(q.contains(anchor_span) for q in quotes)
+    )
+    occupants = _selection_occupants(data, menu)
+
+    def _span_of(ref: str) -> Span | None:
+        bounds = menu.get(ref)
+        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+            return None
+        start, end = bounds
+        if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+            return None
+        return Span(start, end)
+
+    pool: list[str] = []
+
+    def _add_pool(ref: str) -> None:
+        if isinstance(ref, str) and ref in menu and ref not in pool:
+            pool.append(ref)
+
+    for ref in extra_refs or ():
+        _add_pool(ref)
+    _add_pool(anchor_ref)
+    # In-fact candidates that satisfy carrier and timing rules (including
+    # legal-split or verified cross-shot complete quotes).
+    for ref, bounds in menu.items():
+        span = _span_of(ref)
+        if span is None or not any(src.contains(span) for src in sources):
+            continue
+        if quoted_target and not any(q.contains(span) for q in quotes):
+            continue
+        if valid_anchor and not span.contains(anchor_span):
+            continue
+        ok, _ = _voice_feasibility(novel, span, delivery, cap, quotes=quotes)
+        if ok:
+            _add_pool(ref)
+    # Out-of-fact candidates limited to the anchor's paragraph neighborhood
+    # (plus the declared anchor ref itself); deterministic and content-agnostic.
+    near: list[tuple[int, int, int, str]] = []
+    if anchor_span is not None:
+        para_start = novel.rfind("\n\n", 0, anchor_span.start)
+        para_start = 0 if para_start < 0 else para_start + 2
+        para_end = novel.find("\n\n", anchor_span.end)
+        para_end = len(novel) if para_end < 0 else para_end
+        for ref, bounds in menu.items():
+            if ref in pool:
+                continue
+            span = _span_of(ref)
+            if span is None or any(src.contains(span) for src in sources):
+                continue
+            if not (para_start <= span.start and span.end <= para_end):
+                continue
+            if quoted_target and not any(q.contains(span) for q in quotes):
+                continue
+            if valid_anchor and not span.contains(anchor_span):
+                continue
+            ok, _ = _voice_feasibility(novel, span, delivery, cap, quotes=quotes)
+            if not ok:
+                continue
+            if span.end <= anchor_span.start:
+                distance = anchor_span.start - span.end
+            elif anchor_span.end <= span.start:
+                distance = span.start - anchor_span.end
+            else:
+                distance = 0
+            near.append((distance, span.start, span.end, ref))
+        for _distance, _start, _end, ref in sorted(near)[:8]:
+            _add_pool(ref)
+    direct: list[dict] = []
+    requires_source: list[dict] = []
+    occupied: list[dict] = []
+    for ref in pool:
+        span = _span_of(ref)
+        if span is None:
+            continue
+        text = novel[span.start:span.end]
+        if not norm_carrier_text(text):
+            continue
+        usable, cross_spans = _voice_feasibility(novel, span, delivery, cap, quotes=quotes)
+        if not usable:
+            continue
+        in_fact = any(src.contains(span) for src in sources)
+        conflicts: list[str] = []
+        for occ in occupants:
+            if occ["requirement_id"] == requirement_id:
+                continue
+            a, b = sorted((occ["span"], span))
+            merges, _kind = _spans_merge_in_run(novel, a, b)
+            if not merges:
+                continue
+            if (occ["event_id"], occ["delivery"], occ["speaker"]) != (
+                event_id, delivery, speaker,
+            ):
+                if occ["requirement_id"] not in conflicts:
+                    conflicts.append(occ["requirement_id"])
+        entry = {
+            "source_id": ref,
+            "estimated_sec": round(float(_estimate_duration(text)), 2),
+            "fact_internal": in_fact,
+        }
+        if cross_spans:
+            entry["cross_shot_eligible"] = True
+            entry["cross_shot_spans"] = cross_spans
+        if conflicts:
+            entry["occupied_by"] = sorted(conflicts)
+            entry["conflict_code"] = "voice_source_conflict"
+            occupied.append(entry)
+        elif in_fact:
+            direct.append(entry)
+        else:
+            entry["fact_id"] = fact_id
+            entry["required_action"] = "update_fact_sources"
+            entry["add_source_ids"] = [ref]
+            entry["same_transaction"] = True
+            requires_source.append(entry)
+    return {
+        "target_requirement_id": requirement_id,
+        "fact_id": fact_id,
+        "direct": direct,
+        "requires_source_addition": requires_source,
+        "occupied_incompatible": occupied,
+    }
+
+
 def _span(ref, menu):
     _check(ref in menu, "stage1_source_ref_invalid", ref)
     return Span(*menu[ref])
@@ -536,6 +802,7 @@ def _quote_candidate_diagnosis(
     anchor_outside_quote = (
         req_anchor is not None and not anchor_inherited and not valid_anchor
     )
+    effective_anchor_outside_quote = req_anchor is not None and not valid_anchor
     if candidates:
         return {
             "candidates": candidates,
@@ -545,6 +812,7 @@ def _quote_candidate_diagnosis(
             "anchor_overlong": anchor_overlong,
             "anchor_sec": round(anchor_sec, 2) if anchor_sec is not None else None,
             "anchor_outside_quote": anchor_outside_quote,
+            "effective_anchor_outside_quote": effective_anchor_outside_quote,
             "anchor_sub_candidates": [],
             "in_fact_quote_candidates": [],
         }
@@ -576,6 +844,7 @@ def _quote_candidate_diagnosis(
         "anchor_overlong": anchor_overlong,
         "anchor_sec": round(anchor_sec, 2) if anchor_sec is not None else None,
         "anchor_outside_quote": anchor_outside_quote,
+        "effective_anchor_outside_quote": effective_anchor_outside_quote,
         "anchor_sub_candidates": anchor_sub_candidates,
         "in_fact_quote_candidates": list(any_in_fact_quotes),
     }
@@ -759,6 +1028,47 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 target_refs = {"requirement_ids": [uid]}
         elif code in ("voice_unrepresentable", "voice_source_conflict", "BUDGET_INFEASIBLE"):
             ids = list(resolved_ids)
+            if code == "voice_source_conflict" and raw_data and ids:
+                # Surface every obligation whose selected span merges with the
+                # reported pick under a different identity (voice_source_conflict).
+                def _req_identity(uid: str):
+                    fact_obj, req_obj = req_lookup.get(uid, (None, None))
+                    if req_obj is None:
+                        return None
+                    ref = picks_by_req.get(uid, "") or str(req_obj.get("source_id") or "")
+                    if ref not in (menu or {}):
+                        return None
+                    return (
+                        Span(*menu[ref]),
+                        (
+                            str((fact_obj or {}).get("event_id") or ""),
+                            str(req_obj.get("delivery") or ""),
+                            str(req_obj.get("speaker") or ""),
+                            ref,
+                        ),
+                    )
+
+                first = ids[0]
+                first_ident = _req_identity(first)
+                if first_ident is not None:
+                    first_span, first_key = first_ident
+                    identity_without_ref = first_key[:3]
+                    for pick in _seq(raw_data.get("voice_picks")):
+                        if not isinstance(pick, dict):
+                            continue
+                        other = str(pick.get("requirement_id") or "")
+                        if not other or other == first or other in ids:
+                            continue
+                        other_ident = _req_identity(other)
+                        if other_ident is None:
+                            continue
+                        other_span, other_key = other_ident
+                        if other_key[:3] == identity_without_ref:
+                            continue
+                        left, right = sorted((first_span, other_span))
+                        merges, _kind = _spans_merge_in_run(novel, left, right)
+                        if merges:
+                            ids.append(other)
             picked_refs = list(dict.fromkeys(
                 picks_by_req.get(uid, "") for uid in ids if picks_by_req.get(uid, "") in menu
             ))
@@ -889,8 +1199,8 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 legal["resplit_source_ids"] = legal["resplit_source_ids"][:8]
             target_refs = {"requirement_ids": ids, "menu_refs": picked_refs}
         elif code in (
-            "voice_missing_anchor", "voice_quote_missing", "voice_owner_mismatch",
-            "voice_outside_fact", "voice_requirement_missing",
+            "voice_missing_anchor", "voice_quote_missing", "voice_cross_quote_conflict",
+            "voice_owner_mismatch", "voice_outside_fact", "voice_requirement_missing",
         ):
             uid = resolved_ids[0] if resolved_ids else str(path or "")
             _fact_obj, _req_obj = req_lookup.get(uid, (None, None))
@@ -902,6 +1212,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 or anchors_by_req.get(uid, "")
             )
             anchor_ref = anchors_by_req.get(uid, "")
+            effective_anchor_ref = anchor_ref if anchor_ref in (menu or {}) else selected_ref
             raw_anchor_ref = raw_anchor_ids.get(uid, anchor_ref)
             anchor_inherited = bool(selected_ref) and raw_anchor_ref == "" and anchor_ref == selected_ref
             evidence = {
@@ -921,11 +1232,13 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
             req_delivery = str((_req_obj or {}).get("delivery") or "")
             is_quoted = req_delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
             req_anchor_span = (
-                Span(*menu[anchor_ref])
-                if isinstance(menu, dict) and anchor_ref in menu else None
+                Span(*menu[effective_anchor_ref])
+                if isinstance(menu, dict) and effective_anchor_ref in menu else None
             )
             qdiag = None
-            if code in ("voice_quote_missing", "voice_missing_anchor") and is_quoted:
+            if code in (
+                "voice_quote_missing", "voice_missing_anchor", "voice_cross_quote_conflict",
+            ) and is_quoted:
                 qdiag = _quote_candidate_diagnosis(
                     fact_sources_by_req.get(uid) or (), menu, novel, cap, quotes,
                     req_anchor=req_anchor_span,
@@ -934,12 +1247,38 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
             if qdiag and qdiag.get("valid_anchor"):
                 quote = next(q for q in quotes if q.contains(req_anchor_span))
                 evidence["anchor_quote_span"] = [quote.start, quote.end]
-            if code == "voice_quote_missing":
-                quote_cands = qdiag["candidates"] if qdiag is not None else _in_fact_quote_candidates(
+            raw_quote_cands = (
+                qdiag["candidates"] if qdiag is not None
+                else _in_fact_quote_candidates(
                     fact_sources_by_req.get(uid) or (), menu, novel, cap, quotes,
                     req_anchor=req_anchor_span,
                 )
-                evidence["quote_candidates_in_fact"] = quote_cands[:4]
+            )
+            joint = _joint_selection_candidates(
+                raw_data, menu, novel, cap,
+                requirement_id=uid, fact_id=str((_fact_obj or {}).get("id") or ""),
+                fact_sources=_fact_source_spans(fact_sources_by_req.get(uid) or (), menu, novel),
+                event_id=str((_fact_obj or {}).get("event_id") or ""),
+                delivery=req_delivery, speaker=str((_req_obj or {}).get("speaker") or ""),
+                anchor_span=req_anchor_span, anchor_ref=effective_anchor_ref,
+                extra_refs=raw_quote_cands,
+            )
+            if joint is not None:
+                evidence["joint_candidates"] = joint
+                evidence["effective_anchor_ref"] = effective_anchor_ref
+                direct_refs = [entry["source_id"] for entry in joint["direct"]]
+                if code == "voice_quote_missing":
+                    direct_in_fact = [
+                        ref for ref in raw_quote_cands if ref in set(direct_refs)
+                    ] + [ref for ref in direct_refs if ref not in raw_quote_cands]
+                    evidence["quote_candidates_in_fact"] = direct_in_fact[:4]
+                    if raw_quote_cands and not direct_refs:
+                        if joint["requires_source_addition"]:
+                            evidence["direct_candidate_block_reason"] = "requires_source_addition"
+                        elif joint["occupied_incompatible"]:
+                            evidence["direct_candidate_block_reason"] = "occupied_incompatible"
+            if code == "voice_quote_missing":
+                quote_cands = raw_quote_cands
                 if not quote_cands:
                     no_cand_reason = (
                         qdiag["no_candidate_reason"] if qdiag is not None else "no_quote_in_fact_sources"
@@ -955,14 +1294,17 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                         )
             anchor_overlong = False
             anchor_sec = None
-            if (code in ("voice_missing_anchor", "voice_quote_missing")
-                    and isinstance(menu, dict) and anchor_ref in menu and isinstance(novel, str)):
-                a_start, a_end = menu[anchor_ref]
+            if (code in ("voice_missing_anchor", "voice_quote_missing", "voice_cross_quote_conflict")
+                    and isinstance(menu, dict) and effective_anchor_ref in menu
+                    and isinstance(novel, str)):
+                a_start, a_end = menu[effective_anchor_ref]
                 anchor_sec = float(_estimate_duration(novel[a_start:a_end]))
                 if anchor_sec > cap + 0.01:
                     anchor_overlong = True
             if qdiag is not None and qdiag["anchor_outside_quote"]:
                 evidence["anchor_outside_quote"] = True
+            if qdiag is not None and qdiag["effective_anchor_outside_quote"]:
+                evidence["effective_anchor_outside_quote"] = True
             if anchor_overlong:
                 evidence["anchor_overlong"] = True
                 evidence["anchor_sec"] = round(anchor_sec, 2)
@@ -973,7 +1315,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                     )
             if qdiag is not None:
                 if qdiag["no_candidate_reason"] == "anchor_overlong":
-                    resplit_refs = [anchor_ref]
+                    resplit_refs = [effective_anchor_ref]
                     for ref in _seq((_fact_obj or {}).get("source_ids")):
                         if isinstance(ref, str) and ref and ref not in resplit_refs:
                             resplit_refs.append(ref)
@@ -989,7 +1331,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 elif (
                     qdiag["no_candidate_reason"] == "no_single_candidate_covering_anchor"
                     or (
-                        qdiag["anchor_outside_quote"]
+                        qdiag["effective_anchor_outside_quote"]
                         and bool(qdiag["candidates"] or qdiag["in_fact_quote_candidates"])
                     )
                 ):
@@ -1009,7 +1351,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                     and any(src.contains(req_anchor_span) for src in non_quote_spans)
                 )
                 if anchor_in_fact:
-                    resplit_refs = [anchor_ref]
+                    resplit_refs = [effective_anchor_ref]
                     for ref in _seq((_fact_obj or {}).get("source_ids")):
                         if isinstance(ref, str) and ref and ref not in resplit_refs:
                             resplit_refs.append(ref)
@@ -1046,6 +1388,16 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 elif pick_selected_ref:
                     evidence["selected_ref"] = pick_selected_ref
                 target_refs = {"requirement_ids": valid_ids}
+        elif code == "stage1_voice_event_order_conflict":
+            ids = list(resolved_ids)
+            evidence = {"requirement_ids": ids}
+            if ids:
+                target_refs = {"requirement_ids": ids}
+            legal = {
+                "allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE.get(
+                    code, ["reorder_event_ids", "reassign_fact_event"],
+                )),
+            }
         if evidence and raw_data and evidence.get("requirement_id") in pick_index:
             rid = evidence["requirement_id"]
             entry = pick_index[rid]
@@ -1172,15 +1524,42 @@ def _pick_issues(data, requirements, menu, novel, cap, facts, declared_req_ids=N
             )
             options = qdiag["candidates"]
             no_cand_reason = qdiag["no_candidate_reason"]
+            effective_anchor_ref = anchor if anchor in menu else ref
+            joint = _joint_selection_candidates(
+                data, menu, novel, cap,
+                requirement_id=uid, fact_id=str(fact.get("id") or ""),
+                fact_sources=sources or (), event_id=str(fact.get("event_id") or ""),
+                delivery=req.delivery, speaker=req.speaker,
+                anchor_span=req.anchor, anchor_ref=effective_anchor_ref,
+                extra_refs=options,
+            ) or {}
+            joint_direct = [entry["source_id"] for entry in joint.get("direct") or ()]
+            joint_requires = list(joint.get("requires_source_addition") or ())
+            joint_occupied = list(joint.get("occupied_incompatible") or ())
             if outside and anchor_inherited:
                 detail += " 选材在引语外（空锚点沿用同一非引语来源）"
             else:
                 detail += (" 选材在引语外" if outside else " 选材未覆盖锚点")
                 if not valid_anchor:
                     detail += " 锚点在引语外"
-            if options:
-                hints = "、".join(location(k) for k in options[:2])
+            if joint_direct:
+                hints = "、".join(location(k) for k in joint_direct[:2])
                 detail += f" 核对两者及说话人，动作另列。事实内引语候选 {hints}"
+            elif joint_occupied or joint_requires:
+                parts = [" 核对两者及说话人，动作另列。"]
+                if joint_occupied:
+                    occ_text = "、".join(
+                        f"{location(e['source_id'])}(占用义务 {','.join(e.get('occupied_by') or ())})"
+                        for e in joint_occupied[:3]
+                    )
+                    parts.append(f"已被不兼容占用（不可直接改选）：{occ_text}；")
+                if joint_requires:
+                    req_text = "、".join(
+                        f"{location(e['source_id'])}(事实 {e.get('fact_id')} 需先 update_fact_sources 追加来源，再与选材同事务)"
+                        for e in joint_requires[:3]
+                    )
+                    parts.append(f"需追加来源后可选：{req_text}")
+                detail += "".join(parts)
             elif no_cand_reason == "anchor_overlong":
                 sub_hints = "、".join(location(k) for k in qdiag["anchor_sub_candidates"][:4])
                 sub_part = f"；事实内可用单镜引语子摘录 {sub_hints}" if sub_hints else ""
@@ -1591,22 +1970,28 @@ def check_voice_event_order(events, units):
             issues.append((
                 "stage1_voice_event_order_conflict",
                 vid,
-                f"声音 {vid}（义务 {reqs}，原文 [{start}:{end}]）归属未知事件 {ev_id!r}；请归入 events 中的合法事件",
+                _StructuredIssueMessage(
+                    f"声音 {vid}（义务 {reqs}，原文 [{start}:{end}]）归属未知事件 {ev_id!r}；请归入 events 中的合法事件",
+                    requirement_ids=tuple(req_ids),
+                ),
             ))
             continue
         pos = event_pos[ev_id]
         if pos < max_pos and max_info is not None:
-            m_vid, m_ev, m_pos, m_reqs, m_start, m_end = max_info
+            m_vid, m_ev, m_pos, m_reqs, m_start, m_end, m_req_tuple = max_info
             issues.append((
                 "stage1_voice_event_order_conflict",
                 vid,
-                f"声音顺序与事件顺序冲突：{vid}（事件 {ev_id} 位置 {pos}，义务 {reqs}，原文 [{start}:{end}]）"
-                f"晚于原文更靠前的 {m_vid}（事件 {m_ev} 位置 {m_pos}，义务 {m_reqs}，原文 [{m_start}:{m_end}]）；"
-                f"请调整事实归属或事件顺序使声音顺序与事件播放顺序一致",
+                _StructuredIssueMessage(
+                    f"声音顺序与事件顺序冲突：{vid}（事件 {ev_id} 位置 {pos}，义务 {reqs}，原文 [{start}:{end}]）"
+                    f"晚于原文更靠前的 {m_vid}（事件 {m_ev} 位置 {m_pos}，义务 {m_reqs}，原文 [{m_start}:{m_end}]）；"
+                    f"请调整事实归属或事件顺序使声音顺序与事件播放顺序一致",
+                    requirement_ids=tuple(dict.fromkeys((*req_ids, *m_req_tuple))),
+                ),
             ))
         elif pos > max_pos:
             max_pos = pos
-            max_info = (vid, ev_id, pos, reqs, start, end)
+            max_info = (vid, ev_id, pos, reqs, start, end, tuple(req_ids))
     return issues
 
 
@@ -2145,8 +2530,11 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         and timing_error is None
         and non_visual_ids <= unit_req_ids
     )
-    if order_complete:
-        checked.add("post_order")
+    if "timing" in collected_checked and timing_error is None:
+        # Partial order check exposes every inversion independently decidable
+        # among the valid units even while another obligation lacks a unit;
+        # missing units remain unchecked and never count as order passed.
+        checked.add("post_order" if order_complete else "post_order_partial")
         issues.extend(check_voice_event_order(data["events"], units))
     problem_keys = {(code, path) for code, path, _ in issues}
     for entry in declaration_issues:
@@ -2247,6 +2635,14 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         issue = (exc.code, exc.path, str(exc))
         return _diagnose_result(
             None, [issue], data, menu, novel, cap, checked, unchecked,
+            timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
+        )
+    # Final full order verification on the atomic compiled units (fail closed).
+    checked.add("post_order")
+    final_order_issues = check_voice_event_order(data["events"], lock.units)
+    if final_order_issues:
+        return _diagnose_result(
+            None, final_order_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
         )
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}

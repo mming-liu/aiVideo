@@ -636,6 +636,10 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
             continue
         if not (_rec.get("limits") or {}):
             _rec["limits"] = _budget_limits(plan, _rep, _rec, novel_text=novel_text)
+    # Plan B cross-shot voices validated by the compiler are representable as
+    # multi-shot continuous speech; apply the single shared acceptance filter.
+    from step01_script_gen.lightweight_plan_two_stage import _filter_planb_acceptance_problems
+    _out = _filter_planb_acceptance_problems(_out, plan)
     # Phase 2（2026-12-07）：规划层独立 LLM 内容核验已退役，`plan_verification` /
     # `verification_rejected` 不再是验收输入——语义覆盖核查统一留给终审。
     return _with_protocol_fields(_out)
