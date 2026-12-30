@@ -3147,6 +3147,19 @@ def _voice_stage1_cache_key(candidate, cap: float, budget: float, known_characte
     )
 
 
+def _stage1_gate_cache_get(cache: dict, key):
+    """Return an isolated gate-preflight copy; callers may mutate it freely."""
+    if key is None or key not in cache:
+        return None
+    return copy.deepcopy(cache[key])
+
+
+def _stage1_gate_cache_put(cache: dict, key, gate: dict) -> None:
+    """Store an isolated gate-preflight copy inside the per-run cache."""
+    if key is not None:
+        cache[key] = copy.deepcopy(gate)
+
+
 def _run_voice_route_two_stage_plan(
     novel_text: str,
     model=None,
@@ -3305,6 +3318,7 @@ def _run_voice_route_two_stage_plan(
         return ";".join(sorted(set(parts)))
 
     stage1_eval_cache: dict = {}
+    stage1_diag_cache: dict = {}
     stage1_gate_cache: dict = {}
 
     def _stage1_cache_key(candidate):
@@ -3347,19 +3361,22 @@ def _run_voice_route_two_stage_plan(
             stage1_eval_cache[cache_key] = (
                 cand_prepared, locked_cand, list(problems), dict(coverage),
             )
+            stage1_diag_cache[cache_key] = diag
         return cand_prepared, locked_cand, problems, coverage
 
     def _stage1_gate_preflight(candidate):
         cache_key = _stage1_cache_key(candidate)
-        if cache_key is not None and cache_key in stage1_gate_cache:
-            return stage1_gate_cache[cache_key]
+        cached = _stage1_gate_cache_get(stage1_gate_cache, cache_key)
+        if cached is not None:
+            return cached
+        pre_diag = stage1_diag_cache.get(cache_key) if cache_key is not None else None
         gate = vr2.preflight_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
             known_characters=_canonical_chars or None,
             only_needed=True,
+            diagnostics=pre_diag,
         )
-        if cache_key is not None:
-            stage1_gate_cache[cache_key] = gate
+        _stage1_gate_cache_put(stage1_gate_cache, cache_key, gate)
         return gate
 
     def _baseline_verify():
@@ -4328,11 +4345,12 @@ def _run_voice_route_two_stage_plan(
             return _finish_fail(_code, _detail, stage1_problems)
 
         stage1_input = locked_data
-        gate = _stage1_gate_preflight(stage1_input)
-        gate_coverage = dict(gate.get("coverage") or {})
-        if gate_coverage:
-            baseline_coverage = gate_coverage
         locked_snapshot = _locked_snapshot(locked)
+        gate = _stage1_gate_preflight(stage1_input)
+        gate_summary = gate.get("component_summary")
+        if gate_summary:
+            res["revision"]["component_summary"] = gate_summary
+            locked_snapshot["component_summary"] = gate_summary
         if prepared is not None:
             _cap_active, _cap_cfg = _episode_capacity_active(budget_max)
             try:
@@ -4787,6 +4805,7 @@ def _run_two_stage_legacy_plan(
         return False, evidence
 
     legacy_stage1_eval_cache: dict = {}
+    legacy_stage1_diag_cache: dict = {}
     legacy_stage1_gate_cache: dict = {}
 
     def _legacy_stage1_cache_key(candidate):
@@ -4829,19 +4848,24 @@ def _run_two_stage_legacy_plan(
             legacy_stage1_eval_cache[cache_key] = (
                 cand_prepared, locked_cand, list(problems), dict(coverage),
             )
+            legacy_stage1_diag_cache[cache_key] = diag
         return cand_prepared, locked_cand, problems, coverage
 
     def _legacy_stage1_gate_preflight(candidate):
         cache_key = _legacy_stage1_cache_key(candidate)
-        if cache_key is not None and cache_key in legacy_stage1_gate_cache:
-            return legacy_stage1_gate_cache[cache_key]
+        cached = _stage1_gate_cache_get(legacy_stage1_gate_cache, cache_key)
+        if cached is not None:
+            return cached
+        pre_diag = (
+            legacy_stage1_diag_cache.get(cache_key) if cache_key is not None else None
+        )
         gate = vr2.preflight_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
             known_characters=_canonical_chars or None,
             only_needed=True,
+            diagnostics=pre_diag,
         )
-        if cache_key is not None:
-            legacy_stage1_gate_cache[cache_key] = gate
+        _stage1_gate_cache_put(legacy_stage1_gate_cache, cache_key, gate)
         return gate
 
     def _legacy_baseline_verify():
@@ -5741,13 +5765,14 @@ def _run_two_stage_legacy_plan(
         )
         return _finish_fail(_code, _detail, stage1_problems)
 
+    locked_snapshot = _locked_snapshot(locked)
     if voice_route and isinstance(_data, dict):
         gate = _legacy_stage1_gate_preflight(_data)
-        gate_coverage = dict(gate.get("coverage") or {})
-        if gate_coverage:
-            baseline_coverage = gate_coverage
+        gate_summary = gate.get("component_summary")
+        if gate_summary:
+            res["revision"]["component_summary"] = gate_summary
+            locked_snapshot["component_summary"] = gate_summary
 
-    locked_snapshot = _locked_snapshot(locked)
     if voice_route and prepared is not None:
         _cap_active, _cap_cfg = _episode_capacity_active(budget_max)
         try:

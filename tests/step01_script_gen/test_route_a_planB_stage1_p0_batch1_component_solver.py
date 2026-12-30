@@ -369,6 +369,8 @@ def test_b1_preflight_default_auto_derives_required_segments_and_reports_incompl
     assert solver["recommended_solutions"] == []
     summary = pf["coverage"]["component_summary"]
     assert summary["total"] == 1
+    assert summary["total_components"] == 1
+    assert summary["skipped_components"] == 0
     assert summary["incomplete_candidates_only"] == 1
     assert summary["incomplete_component_ids"] == [pf["components"][0]["component_id"]]
     assert pf["component_summary"] == summary
@@ -455,6 +457,10 @@ def test_b1_dual_schedulers_invoke_preflight_stage1_and_surface_component_summar
         assert res["executable"] is False
         assert len(calls) == 1
         assert "component_summary" in calls[0]["coverage"]
+        summary = res["revision"]["component_summary"]
+        assert summary == calls[0]["component_summary"]
+        assert summary["total_components"] >= 1
+        assert summary["skipped_components"] == summary["total_components"] - summary["total"]
 
         # 2. Per-candidate diagnostics stay lightweight: rejected candidates
         #    never reach the component-solve gate.
@@ -462,3 +468,114 @@ def test_b1_dual_schedulers_invoke_preflight_stage1_and_surface_component_summar
         res_bad = runner(bad_payload)
         assert res_bad["executable"] is False
         assert calls == []
+
+
+def test_b1_gate_preflight_cache_returns_isolated_copies():
+    """In-place mutation of a gate result must not leak into a later cache hit."""
+    cache = {}
+    key = ("digest", 15.0, 680.0, ("林远清",), True)
+    payload = {
+        "prepared": None,
+        "problems": [],
+        "coverage": {
+            "component_summary": {
+                "total": 1, "total_components": 1, "skipped_components": 0,
+                "incomplete_candidates_only": 0,
+            },
+        },
+        "components": [
+            {
+                "component_id": "C1",
+                "solver": {
+                    "status": "feasible",
+                    "recommended_solutions": [{"assignment": {"R1": "@1"}}],
+                },
+            },
+        ],
+        "component_summary": {
+            "total": 1, "total_components": 1, "skipped_components": 0,
+            "incomplete_candidates_only": 0,
+        },
+    }
+    lpt._stage1_gate_cache_put(cache, key, payload)
+    payload["component_summary"]["total"] = 77
+    first = lpt._stage1_gate_cache_get(cache, key)
+    assert first is not None
+    assert first["component_summary"]["total"] == 1
+    first["component_summary"]["total"] = 99
+    first["coverage"]["component_summary"]["total"] = 99
+    first["components"][0]["solver"]["recommended_solutions"][0]["assignment"]["R1"] = "@9"
+    second = lpt._stage1_gate_cache_get(cache, key)
+    assert second["component_summary"]["total"] == 1
+    assert second["coverage"]["component_summary"]["total"] == 1
+    assert (
+        second["components"][0]["solver"]["recommended_solutions"][0]["assignment"]["R1"]
+        == "@1"
+    )
+    assert lpt._stage1_gate_cache_get(cache, ("missing",)) is None
+
+
+def test_b1_only_needed_reports_totals_and_ignores_protected_refs():
+    """only_needed distinguishes partition size from solved count; protected ids
+    must not drag unrelated components into the solve."""
+    novel = "林远清清晨起身。老仆站在廊下点头。"
+    first_end = novel.index("。") + 1
+    menu = {"@1": (0, first_end), "@2": (first_end, len(novel))}
+    data = {
+        "characters": ["林远清", "老仆"],
+        "events": [
+            {"id": "E1", "kind": "main", "summary": "起身"},
+            {"id": "E2", "kind": "main", "summary": "点头"},
+        ],
+        "fatal_victims": [],
+        "facts": [
+            {
+                "id": "F1", "event_id": "E1", "claim": "林远清起身",
+                "source_ids": ["@1"],
+                "requirements": [{
+                    "id": "R1", "statement": "林远清清晨起身",
+                    "delivery": "narration", "speaker": "",
+                    "source_id": "@1", "anchor_id": "@1",
+                }],
+            },
+            {
+                "id": "F2", "event_id": "E2", "claim": "老仆点头",
+                "source_ids": ["@2"],
+                "requirements": [{
+                    "id": "R2", "statement": "老仆站在廊下点头",
+                    "delivery": "narration", "speaker": "",
+                    "source_id": "@2", "anchor_id": "@2",
+                }],
+            },
+        ],
+    }
+    comps = route.build_selection_components(data, menu, novel, CAP)
+    assert len(comps) == 2
+    diag = {
+        "prepared": None,
+        "problems": [{
+            "code": "voice_unrepresentable",
+            "target_refs": {"requirement_ids": ["R1"]},
+            "protected_fact_ids": ["F2"],
+            "protected_event_ids": ["E2"],
+            "evidence": {
+                "requirement_ids": ["R1"],
+                "protected_fact_ids": ["F2"],
+                "protected_event_ids": ["E2"],
+            },
+        }],
+        "coverage": {"unchecked_req_ids": []},
+    }
+    solved, summary = route._solve_preflight_components(
+        data, novel, menu, CAP, diag, only_needed=True,
+    )
+    assert summary["total_components"] == 2
+    assert summary["skipped_components"] == 1
+    assert summary["total"] == 1
+    assert sum(summary[k] for k in (
+        route.COMPONENT_STATUS_FEASIBLE,
+        route.COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY,
+        route.COMPONENT_STATUS_PROVEN_INFEASIBLE,
+        route.COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED,
+    )) == 1
+    assert {rid for c in solved for rid in c["requirement_ids"]} == {"R1"}

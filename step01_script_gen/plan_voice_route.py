@@ -4388,9 +4388,8 @@ def _collect_preflight_problem_refs(diag: dict) -> tuple[set[str], set[str], set
         "req_id": req_ids, "req_ids": req_ids, "sibling_req_ids": req_ids,
         "target_req_ids": req_ids,
         "fact_ids": fact_ids, "fact_id": fact_ids, "owner_fact_ids": fact_ids,
-        "affected_fact_ids": fact_ids, "protected_fact_ids": fact_ids,
+        "affected_fact_ids": fact_ids,
         "event_ids": event_ids, "event_id": event_ids,
-        "protected_event_ids": event_ids,
         "menu_refs": menu_refs, "source_ids": menu_refs, "source_id": menu_refs,
         "anchor_id": menu_refs, "resplit_source_ids": menu_refs,
         "voice_ids": voice_ids, "voice_id": voice_ids,
@@ -4509,6 +4508,8 @@ def _solve_preflight_components(
         solved.append({**comp, "solver": result})
     summary = {
         "total": len(solved),
+        "total_components": len(components),
+        "skipped_components": len(components) - len(solved),
         **counts,
         "incomplete_component_ids": incomplete_ids,
         "infeasible_component_ids": infeasible_ids,
@@ -4529,6 +4530,7 @@ def preflight_stage1(
     required_segments_by_component: dict[str, list[str]] | None = None,
     max_states: int = 5000,
     only_needed: bool = False,
+    diagnostics: dict | None = None,
 ) -> dict:
     """Unified deterministic Stage 1 preflight: diagnostics + component joint solver.
 
@@ -4543,8 +4545,11 @@ def preflight_stage1(
     auto-derived clauses; the gate path uses this to avoid solving every
     component on each candidate evaluation while preserving summary semantics
     for the components that can report incompleteness.
+
+    ``diagnostics`` may supply a previously computed ``diagnose_stage1`` result
+    for the same inputs (the gate reuses the per-candidate diagnosis).
     """
-    diag = diagnose_stage1(
+    diag = diagnostics if diagnostics is not None else diagnose_stage1(
         data, novel, menu, cap, budget,
         known_characters=known_characters,
         allow_legacy_fatal=allow_legacy_fatal,
