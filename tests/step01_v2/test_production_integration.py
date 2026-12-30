@@ -1145,6 +1145,18 @@ def test_flashback_extension_is_confined_to_shown_omissions_and_revalidated():
     packet = prod.build_flashback_boundary_repair_packet(ir, issue)
     assert packet is None  # No feasible end within the three-shot request limit.
     assert extend(5) is None  # inside chapter but not in request
+    final = ir["shots"].pop()
+    terminal = deepcopy(ir)
+    assert prod.build_flashback_boundary_repair_packet(ir, issue)["allowed_end_shot_indices"] == [5]
+    assert extend(5)["shots"][5]["timeline"] == "past"
+    assert extend(4) is None and ir == terminal
+    for lane in ("present", "another_lane"):
+        ir["shots"][5]["timeline"] = lane
+        assert extend(5) is None
+    ir["shots"][5] = shot(5, "hall")
+    assert extend(5) is None
+    ir["shots"][5] = terminal["shots"][5]
+    ir["shots"].append(final)
     assert extend(4) is None  # return still unlinked
     assert ir == snapshot
     for lane in ("present", "another_lane"):

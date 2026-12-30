@@ -2502,7 +2502,11 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
     candidate_shots: list[dict] = []
     allowed_ends = []
     return_shot_preview: dict | None = None
-    for idx in range(b_end, min(len(shots), b_end + 4)):
+    # Allow one extra omission only when it closes the episode.
+    stop = b_end + 4
+    if stop == len(shots) - 1:
+        stop += 1
+    for idx in range(b_end, min(len(shots), stop)):
         sh = shots[idx]
         if not isinstance(sh, dict):
             break

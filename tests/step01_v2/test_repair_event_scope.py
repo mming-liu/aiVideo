@@ -171,3 +171,52 @@ def test_stale_index_cannot_reassign_explicit_entity_target():
     key = ("frame_layouts","lf",0,"on_screen")
     assert target_entity(source, projected, key, "guest") is None
     assert target_entity(source, projected, key, "staff") == ("actor", "staff")
+
+
+def test_adjacent_enter_transfer():
+    from step01_v2 import repair as m
+
+    source, plan = _director2()
+    shots = source["shots"]
+    old = {"op": "enter", "actor_id": "guest", "basis": "访客到达",
+           "to": {"space_id": "station", "region_id": "door"}}
+    shots[0]["frames"]["last"]["events"].append({"op": "exit", "actor_id": "guest", "basis": "离开"})
+    shots[2]["frames"]["first"]["events"].append(old)
+    before = deepcopy(source)
+    path = "shots[1].frames.first.events"
+    first = shots[1]["frames"]["first"]["events"]
+    ops = [{"path": path, "value": first + [dict(old, basis="访客提前到达")]}]
+    packets = []
+    dr = DirectorRepair(source, plan, request_compile_patch=None,
+                        request_audit_patch=lambda p: packets.append(p) or {"operations": ops})
+    base = dr.compile_initial()
+    issue = {"code": "model_audit_SUBJECT_MISSING_FROM_LAYOUT", "entity_id": "guest",
+             "repair_targets": [{"shot_id": "2", "field_path": "frame_layouts.ff[0].presence"}]}
+    out = dr.repair_audit_candidate(base, [issue], round_no=1)
+    assert out, dr.last_rejection
+    expected = deepcopy(before)
+    expected["shots"][1]["frames"]["first"]["events"] = ops[0]["value"]
+    expected["shots"][2]["frames"]["first"]["events"].pop()
+    assert dr.source_for(out) == expected
+    assert source == before == dr.source_for(base)
+    assert dr.salvage_excluding_shots(base, {3}) is None
+    assert packets[0]["atomic_enter_transfers"][0]["event"] == old
+    assert "shots[2].frames.first.events" not in packets[0]["allowed_updates"]
+
+    pair = packets[0]["atomic_enter_transfers"][0]
+    for change in ("location", "actor", "exit", "move"):
+        trial = deepcopy(before)
+        frames = trial["shots"][1]["frames"]
+        new = deepcopy(ops[0]["value"][-1])
+        frames["first"]["events"].append(new)
+        if change == "location":
+            new["to"]["region_id"] = "table"
+        elif change == "actor":
+            new["actor_id"] = "staff"
+        else:
+            event = {"op": change, "actor_id": "guest", "basis": "访客离开门口"}
+            if change == "move":
+                event["to"] = {"space_id": "station", "region_id": "table"}
+            frames["samples"][0]["events"].append(event)
+        m._transfer_enter(before, trial, pair)
+        assert trial["shots"][2] == before["shots"][2]

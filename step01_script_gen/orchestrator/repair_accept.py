@@ -640,6 +640,145 @@ def _director_g1_visual_fact_closure(before, script, issue,
     }
 
 
+def _physical_kind(issue):
+    if (getattr(issue, "closure_condition", None) not in (None, "")
+            or getattr(issue, "related_shot_ids", None) or not getattr(issue, "repair_targets", None)):
+        return None
+    return {"model_audit_EXITED_CHARACTER_PRESENT": "exit",
+            "model_audit_SUBJECT_MISSING_FROM_LAYOUT": "enter"}.get(_identity_code(issue))
+
+
+def _bind_physical(snapshot, script, issue, audit):
+    from shared.quality_gate import compute_script_revision
+
+    if not _physical_kind(issue) or not isinstance(audit, dict):
+        return
+    rows = [r for r in audit.get("issues") or [] if isinstance(r, dict)
+            and all(str(r.get(k)) == str(getattr(issue, k)) for k in
+                    ("code", "shot_id", "frame_id", "entity_id", "field_path"))]
+    if (len(rows) == 1 and not rows[0].get("related_shot_ids")
+            and rows[0].get("closure_condition") in (None, "")
+            and rows[0].get("source_revision") in (None, "", audit.get("input_revision"))
+            and rows[0].get("repair_targets") == issue.repair_targets
+            and rows[0].get("repairable") is not False and not audit.get("truncated")
+            and audit.get("input_revision") == compute_script_revision(script)):
+        snapshot["step01_v2_source_sha256"] = script.get("step01_v2_source_sha256")
+        snapshot["script_revision"] = audit["input_revision"]
+
+
+def _physical_g1(entry, script, audit, repair, verified):
+    from shared.plan_cache import plan_digest
+    from shared.quality_gate import compute_script_revision
+
+    issue = entry["issue"]
+    op = _physical_kind(issue)
+    if not op or not callable(getattr(repair, "source_for", None)):
+        return None
+    rev = compute_script_revision(script)
+    if (not rev or rev == entry.get("source_revision") or not entry.get("source_revision")
+            or audit.get("input_revision") != rev or audit.get("audit_scope") != _mrt.STEP01_AUDIT_SCOPE
+            or audit.get("audit_delta") is not None or audit.get("truncated") or audit.get("error")
+            or audit.get("status") != "ok" or audit.get("audit_status") != "ok"
+            or not isinstance(audit.get("issues"), list)):
+        return None
+    try:
+        frame, name = _identity_frame_entity(issue)
+        sid = int(issue.shot_id)
+        if frame != "ff" or not name or sid < 2 or str(sid) not in verified:
+            return None
+        old = entry["baseline_script"]
+        if old.get("script_revision") != entry["source_revision"]:
+            return None
+        prior, ir = repair.source_for(old), repair.source_for(script)
+        if (plan_digest(prior) != old["step01_v2_source_sha256"]
+                or plan_digest(ir) != script["step01_v2_source_sha256"]
+                or prior["plan_sha256"] != ir["plan_sha256"] or prior["actors"] != ir["actors"]):
+            return None
+        actor, = [r["id"] for r in ir["actors"] if r["name"] == name]
+        orig, = old["shots"]
+        shots = script["shots"]
+        if orig["index"] != sid or not actor or len(shots) != len(ir["shots"]):
+            return None
+        paths = set()
+        for target in issue.repair_targets:
+            path = target["field_path"]
+            if str(target["shot_id"]) != str(sid):
+                return None
+            if path not in ("frame_layouts.ff", "frame_layouts.lf"):
+                match = re.fullmatch(r"frame_layouts\.(ff|lf)\[\d+\]\.(presence|on_screen)", path)
+                if not match or any(_director_g1_target_owner(s, path) != (match[1], name)
+                                    for s in (orig, shots[sid - 1])):
+                    return None
+            paths.add(path)
+        if issue.field_path not in paths or not issue.field_path.startswith("frame_layouts.ff"):
+            return None
+
+        def row(shot, key):
+            result, = [r for r in shot["frame_layouts"][key] if r["name"] == name]
+            return result
+
+        def state(r, visible):
+            if r["on_screen"] is not visible or r["presence"] != ("present" if visible else "absent"):
+                raise ValueError("Unexpected actor state")
+            if not visible:
+                if "support" in r:
+                    raise ValueError("Absent actor has support")
+                return {"state": "absent"}
+            support = r["support"]
+            if not support["id"] or not support["region_id"]:
+                raise ValueError("Missing actor location")
+            return {"space_id": support["id"], "region_id": support["region_id"]}
+
+        def location(value):
+            return "absent" if "state" in value else value["space_id"] + ":" + value["region_id"]
+
+        entering = op == "enter"
+        lane = ir["shots"][sid - 1].get("timeline", "present")
+        for key in ("ff", "lf"):
+            state(row(orig, key), not entering)
+        for i in range(sid - 1, 0, -1):
+            shot = shots[i]
+            raw = ir["shots"][i]
+            if (shot["index"] != i + 1 or str(i + 1) not in verified
+                    or shot["spatial_continuity"] != {"mode": "continuous", "prev_shot": i}
+                    or any(src["shots"][j].get("timeline", "present") != lane
+                           for src in (prior, ir) for j in (i - 1, i))
+                    or shots[i - 1]["index"] != i or str(i) not in verified
+                    or raw["frames"].get("samples") or shot["frame_layouts"].get("kfs")):
+                return None
+            after = state(row(shot, "ff"), entering)
+            if state(row(shot, "lf"), entering) != after:
+                return None
+            delta = shot["director_state_delta"]
+            changes = [r for r in delta["changes"] if r.get("id") == actor or r.get("label") == name]
+            trans = [r for r in shot["spatial_transitions"] if r["name"] == name]
+            events = [(k, e) for k in ("first", "last") for e in raw["frames"][k]["events"]
+                      if e.get("actor_id") == actor]
+            if not entering and not changes and not trans and not events:
+                if delta["status"] != ("changed" if delta["changes"] else "unchanged"):
+                    return None
+                continue
+            (key, event), = events
+            change, = changes
+            transition, = trans
+            before = state(row(shots[i - 1], "lf"), not entering)
+            if (not entering and i == sid - 1 and state(row(orig, "ff"), True) != before):
+                return None
+            if (key != "first" or event["op"] != op or not event["basis"]
+                    or (entering and event["to"] != after) or delta["status"] != "changed"
+                    or change != dict(frame="ff", kind="actor_location", id=actor, label=name,
+                                     before=before, after=after)
+                    or transition != {"name": name, "start": "prev", "end": "ff",
+                                      "from": location(before), "to": location(after), "event": event["basis"]}):
+                return None
+            return dict(criterion="verified_actor_" + op, shot_id=str(sid), frame_id=frame,
+                        entity_id=name, actor_id=actor, code=issue.code, transition_shot=i + 1,
+                        timeline=lane, audited_revision=rev, transition=transition)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
 def _director_g1_closure(before, script, issue, *,
                          audit_verified_shots: set[str] | None = None) -> dict | None:
     condition = normalize_director_closure(getattr(issue, "closure_condition", ""))

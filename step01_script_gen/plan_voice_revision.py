@@ -158,7 +158,7 @@ _REQUIREMENT_GRANULARITY_CODES = frozenset({
     "voice_owner_mismatch", "voice_missing_anchor", "voice_quote_missing",
     "voice_requirement_missing", "voice_outside_fact", "anchor_outside_fact",
     "voice_unrepresentable", "voice_source_conflict",
-    "speaker_attribution_error",
+    "speaker_attribution_error", "invalid_requirement_ref",
 })
 _FACT_GRANULARITY_CODES = frozenset({
     "fact_omits_key_plot", "requirement_omits_key_obligation", "negation_polarity_error",
@@ -343,10 +343,10 @@ def make_problem(
 
 
 _REF_PATTERNS = {
-    "requirement_ids": re.compile(r"(?<![A-Za-z0-9_])R(\d+)(?![A-Za-z0-9_])"),
-    "fact_ids": re.compile(r"(?<![A-Za-z0-9_])F(\d+)(?![A-Za-z0-9_])"),
-    "event_ids": re.compile(r"(?<![A-Za-z0-9_])E(\d+)(?![A-Za-z0-9_])"),
-    "voice_ids": re.compile(r"(?<![A-Za-z0-9_])V(\d+)(?![A-Za-z0-9_])"),
+    "requirement_ids": re.compile(r"(?<![A-Za-z0-9_-])R(\d+)(?![A-Za-z0-9_-])"),
+    "fact_ids": re.compile(r"(?<![A-Za-z0-9_-])F(\d+)(?![A-Za-z0-9_-])"),
+    "event_ids": re.compile(r"(?<![A-Za-z0-9_-])E(\d+)(?![A-Za-z0-9_-])"),
+    "voice_ids": re.compile(r"(?<![A-Za-z0-9_-])V(\d+)(?![A-Za-z0-9_-])"),
 }
 _MENU_REF_RE = re.compile(r"@\d+(?:\.\d+)?")
 _BEAT_INDEX_RE = re.compile(r"shot_beats\[(\d+)\]")
@@ -393,6 +393,7 @@ _STAGE1_ONLY_OPS = frozenset({
 })
 
 MINIMAL_OPS_BY_CODE = {
+    "plan_no_dialogue_lines": ["resubmit_stage1_response"],
     "invalid_speaker": ["update_characters", "fix_requirement_speaker"],
     "speaker_attribution_error": ["update_characters", "fix_requirement_speaker"],
     "voice_owner_mismatch": ["remove_extra_voice_pick", "patch_requirements"],
@@ -401,6 +402,7 @@ MINIMAL_OPS_BY_CODE = {
     "voice_requirement_missing": ["patch_requirements", "update_fact_sources"],
     "voice_outside_fact": ["update_fact_sources", "patch_requirements"],
     "anchor_outside_fact": ["update_fact_sources", "patch_requirements"],
+    "invalid_requirement_ref": ["patch_requirements"],
     "stage1_source_ref_invalid": ["update_fact_sources", "patch_requirements"],
     "voice_unrepresentable": [
         "share_single_menu_ref", "pick_legal_pair", "resplit_affected_requirements",
@@ -437,6 +439,7 @@ _LOCKED_REQUIREMENT_FIELDS = {
     "voice_requirement_missing": frozenset({"source_id", "anchor_id"}),
     "voice_outside_fact": frozenset({"source_id", "anchor_id"}),
     "anchor_outside_fact": frozenset({"source_id", "anchor_id"}),
+    "invalid_requirement_ref": frozenset({"source_id"}),
     "voice_unrepresentable": frozenset({"source_id", "anchor_id", "delivery", "speaker"}),
     "voice_source_conflict": frozenset({"source_id", "anchor_id"}),
     "stage1_source_ref_invalid": frozenset({"source_id", "anchor_id"}),
@@ -522,6 +525,141 @@ def _requirement_field_diffs(base_req: dict, cand_req: dict) -> list[str]:
         if cand_req.get(key) != base_req.get(key):
             diffs.append(key)
     return diffs
+
+
+def _index_voice_picks(stage1: dict | None) -> dict[str, dict]:
+    """Order-independent v2.0 voice_picks index per requirement_id.
+
+    Status values:
+    - ``unique``: exactly one pick entry for the requirement_id.
+    - ``duplicate_same``: multiple identical pick entries for the requirement_id.
+    - ``duplicate_conflict``: multiple conflicting pick entries for the requirement_id.
+    Absent requirement_ids are omitted (status ``missing``).
+    """
+    raw_by_req: dict[str, list[str]] = {}
+    if isinstance(stage1, dict):
+        for pick in _seq(stage1.get("voice_picks")):
+            if not isinstance(pick, dict):
+                continue
+            rid = str(pick.get("requirement_id") or "")
+            if not rid:
+                continue
+            raw_by_req.setdefault(rid, []).append(str(pick.get("source_id") or ""))
+    index: dict[str, dict] = {}
+    for rid, srcs in raw_by_req.items():
+        if len(srcs) == 1:
+            index[rid] = {
+                "status": "unique",
+                "sources": (srcs[0],),
+                "unique_source": srcs[0],
+            }
+        elif len(set(srcs)) == 1:
+            index[rid] = {
+                "status": "duplicate_same",
+                "sources": tuple(srcs),
+                "unique_source": None,
+            }
+        else:
+            index[rid] = {
+                "status": "duplicate_conflict",
+                "sources": tuple(srcs),
+                "unique_source": None,
+            }
+    return index
+
+
+def _coerce_pick_index(
+    pick_index: dict[str, dict] | None,
+    pick_src: dict[str, str] | None,
+) -> dict[str, dict] | None:
+    if pick_index is not None:
+        return pick_index
+    if pick_src is None:
+        return None
+    return {
+        str(rid): {
+            "status": "unique",
+            "sources": (str(src),),
+            "unique_source": str(src),
+        }
+        for rid, src in pick_src.items()
+    }
+
+
+def _requirement_effective_field_diffs(
+    base_req: dict,
+    cand_req: dict,
+    *,
+    contract_version: str = "v2.1",
+    base_pick_src: dict[str, str] | None = None,
+    cand_pick_src: dict[str, str] | None = None,
+    base_pick_index: dict[str, dict] | None = None,
+    cand_pick_index: dict[str, dict] | None = None,
+    require_unique: bool = False,
+) -> list[str]:
+    """Compare five requirement fields, including external voice_picks.source_id for v2.0."""
+    diffs = _requirement_field_diffs(base_req, cand_req)
+    base_idx = _coerce_pick_index(base_pick_index, base_pick_src)
+    cand_idx = _coerce_pick_index(cand_pick_index, cand_pick_src)
+    if contract_version != "v2.1" and base_idx is not None and cand_idx is not None:
+        base_rid = str(base_req.get("id") or "")
+        cand_rid = str(cand_req.get("id") or base_rid)
+        base_entry = base_idx.get(base_rid)
+        cand_entry = cand_idx.get(cand_rid)
+        if require_unique:
+            both_visual = (
+                base_req.get("delivery") == VISUAL and cand_req.get("delivery") == VISUAL
+            )
+            if both_visual:
+                same_pick = base_entry is None and cand_entry is None
+            else:
+                same_pick = (
+                    base_entry is not None
+                    and cand_entry is not None
+                    and base_entry["status"] == "unique"
+                    and cand_entry["status"] == "unique"
+                    and base_entry["unique_source"] == cand_entry["unique_source"]
+                )
+        else:
+            if base_entry is None and cand_entry is None:
+                same_pick = True
+            elif base_entry is None or cand_entry is None:
+                same_pick = False
+            else:
+                same_pick = (
+                    base_entry["status"] == cand_entry["status"]
+                    and sorted(base_entry["sources"]) == sorted(cand_entry["sources"])
+                )
+        if not same_pick and "source_id" not in diffs:
+            diffs.append("source_id")
+    return diffs
+
+
+def _effective_pick_state(
+    req: dict,
+    pick_index: dict[str, dict] | None,
+    contract_version: str,
+) -> tuple[str, str, str, tuple[str, ...]]:
+    """Order-independent ``(source_id, anchor_id, pick_status, conflict_sources)``.
+
+    For v2.0 non-unique picks (``duplicate_same`` / ``duplicate_conflict``),
+    never collapses arbitrarily to the first entry; returns ``source_id=""``
+    and the sorted unique ``conflict_sources`` tuple instead.
+    """
+    rid = str(req.get("id") or "")
+    anc = str(req.get("anchor_id") or "")
+    if contract_version == "v2.1":
+        src = str(req.get("source_id") or "")
+        return src, (anc or src), ("unique" if src else "missing"), ()
+    entry = (pick_index or {}).get(rid)
+    if entry is None:
+        return "", anc, "missing", ()
+    status = str(entry.get("status") or "unique")
+    if status == "unique":
+        src = str(entry.get("unique_source") or "")
+        return src, (anc or src), "unique", ()
+    conflicts = tuple(sorted(set(str(s) for s in (entry.get("sources") or ()) if str(s))))
+    return "", anc, status, conflicts
 
 
 def compute_target_permissions(problems, baseline_stage1: dict | None = None) -> dict[str, dict]:
@@ -1021,13 +1159,6 @@ def compute_fact_permissions(problems, baseline_stage1: dict | None = None) -> d
                 if path_text.endswith(".source_ids") or ".source_ids" in reason_text:
                     if "update_fact_sources" not in bucket:
                         bucket.append("update_fact_sources")
-            if code in ("voice_quote_missing", "voice_missing_anchor"):
-                # Splitting combined action+speech obligations is a documented recovery path
-                # when a quote error co-occurs with a missing requirement or anchor outside quote.
-                if "resplit_affected_requirements" not in bucket:
-                    reason_text = f"{problem.get('reason') or ''} {problem.get('detail') or ''}"
-                    if "动作另列" in reason_text or "锚点在引语外" in reason_text:
-                        bucket.append("resplit_affected_requirements")
     result = {
         fid: _fact_permission_entry(ops, removable.get(fid))
         for fid, ops in out.items()
@@ -1090,17 +1221,36 @@ def blocking_problems(problems) -> list[dict]:
     ]
 
 
+_PICK_PATH_CODES = frozenset({
+    "invalid_requirement_ref", "stage1_source_ref_invalid",
+    "voice_owner_mismatch", "voice_outside_fact",
+    "voice_quote_missing", "voice_missing_anchor",
+})
+
+
 def extract_target_refs(problem: dict, data: dict | None = None) -> dict:
     """Direct error targets only: never expands a fact into sibling requirements."""
     refs = _empty_refs()
     if not isinstance(problem, dict):
         return refs
-    if (str(problem.get("code") or "") == "fact_omits_key_plot"
-            and str(problem.get("path") or "") == "chapter"):
+    code = str(problem.get("code") or "")
+    if code == "fact_omits_key_plot" and str(problem.get("path") or "") == "chapter":
         return refs
-    supplied = problem.get("target_refs")
-    if not isinstance(supplied, dict) or not any(supplied.get(k) for k in refs):
-        supplied = problem.get("stable_refs")
+    structured_verified = bool(problem.get("structured_target_verified"))
+    stale_text_fallback = bool(
+        isinstance(data, dict)
+        and problem.get("_target_refs_from_text_fallback")
+        and not structured_verified
+    )
+    supplied_target = None if stale_text_fallback else problem.get("target_refs")
+    has_supplied_target = (
+        isinstance(supplied_target, dict) and any(supplied_target.get(k) for k in refs)
+    )
+    supplied = (
+        supplied_target
+        if has_supplied_target
+        else (None if stale_text_fallback else problem.get("stable_refs"))
+    )
     local_notice_refs = _is_local_rejection_notice(problem) and isinstance(supplied, dict)
     if isinstance(supplied, dict):
         for key in refs:
@@ -1113,26 +1263,66 @@ def extract_target_refs(problem: dict, data: dict | None = None) -> dict:
             except (TypeError, ValueError):
                 continue
         refs["beat_indices"] = sorted(set(refs["beat_indices"]))
+    evidence = problem.get("evidence") if isinstance(problem.get("evidence"), dict) else {}
+    # A structured, verified target is authoritative: never widen it back from
+    # free text / path parsing (a fact-level finding must not silently acquire
+    # sibling requirement ids and drag protected facts into the rewrite scope).
+    if not local_notice_refs and not isinstance(data, dict) and not structured_verified:
+        if not refs["requirement_ids"]:
+            ev_rid = str(evidence.get("requirement_id") or "").strip()
+            if ev_rid:
+                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], ev_rid])
+            for item in _seq(evidence.get("requirement_ids")):
+                cand_rid = str(item or "").strip()
+                if cand_rid:
+                    refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
+        if not refs["fact_ids"] and not refs["requirement_ids"]:
+            ev_fid = str(evidence.get("fact_id") or "").strip()
+            if ev_fid:
+                refs["fact_ids"] = _dedupe([*refs["fact_ids"], ev_fid])
+    has_structured_reqs = bool(refs["requirement_ids"])
+    has_structured_facts = bool(refs["fact_ids"])
     path_text = "" if local_notice_refs else str(problem.get("path") or "")
     reason_text = "" if local_notice_refs else f"{problem.get('reason') or ''} {problem.get('detail') or ''}"
     prefixes = {"requirement_ids": "R", "fact_ids": "F", "event_ids": "E", "voice_ids": "V"}
-    for key, pattern in _REF_PATTERNS.items():
-        refs[key] = _dedupe([
-            *refs[key], *(prefixes[key] + m.group(1) for m in pattern.finditer(path_text)),
-        ])
-    if isinstance(data, dict) and not local_notice_refs:
+    if isinstance(data, dict) and not local_notice_refs and not structured_verified:
         facts_list = [f for f in _seq(data.get("facts")) if isinstance(f, dict)]
+        picks_list = [p for p in _seq(data.get("voice_picks")) if isinstance(p, dict)]
         fact_by_req, reqs_by_fact, _ = _fact_req_maps(data)
         known_facts = set(reqs_by_fact)
         known_reqs = set(fact_by_req)
+        if not has_structured_reqs:
+            ev_rid = str(evidence.get("requirement_id") or "").strip()
+            if ev_rid and ev_rid in known_reqs:
+                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], ev_rid])
+            for item in _seq(evidence.get("requirement_ids")):
+                cand_rid = str(item or "").strip()
+                if cand_rid and cand_rid in known_reqs:
+                    refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
+        if not has_structured_facts and not refs["requirement_ids"]:
+            ev_fid = str(evidence.get("fact_id") or "").strip()
+            if ev_fid and ev_fid in known_facts:
+                refs["fact_ids"] = _dedupe([*refs["fact_ids"], ev_fid])
+        if not refs["requirement_ids"]:
+            stripped_path = path_text.strip()
+            if stripped_path in known_reqs and code not in _PICK_PATH_CODES:
+                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], stripped_path])
+        if not refs["requirement_ids"]:
+            pick_match = re.fullmatch(r"voice_picks\[(\d+)\]", path_text.strip())
+            if pick_match:
+                pi = int(pick_match.group(1))
+                if 0 <= pi < len(picks_list):
+                    cand_rid = str(picks_list[pi].get("requirement_id") or "")
+                    if cand_rid in known_reqs:
+                        refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
         idx_match = re.search(r"facts\[(\d+)\](?:\.requirements\[(\d+)\])?", path_text)
         if idx_match:
             fi = int(idx_match.group(1))
             if 0 <= fi < len(facts_list):
                 fid = str(facts_list[fi].get("id") or "")
-                if fid:
+                if fid and not has_structured_facts:
                     refs["fact_ids"] = _dedupe([*refs["fact_ids"], fid])
-                if idx_match.group(2) is not None:
+                if idx_match.group(2) is not None and not refs["requirement_ids"]:
                     ri = int(idx_match.group(2))
                     req_list = [
                         q for q in _seq(facts_list[fi].get("requirements"))
@@ -1142,34 +1332,55 @@ def extract_target_refs(problem: dict, data: dict | None = None) -> dict:
                         rid = str(req_list[ri].get("id") or "")
                         if rid:
                             refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], rid])
-        for m in re.finditer(r"facts\[([^\]]+)\]", path_text):
-            cand_fid = m.group(1)
-            if cand_fid in known_facts:
-                refs["fact_ids"] = _dedupe([*refs["fact_ids"], cand_fid])
-        for m in re.finditer(r"requirements\[([^\]]+)\]", path_text):
-            cand_rid = m.group(1)
-            if cand_rid in known_reqs:
-                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
-        stripped_path = path_text.strip()
-        if stripped_path in known_reqs:
-            refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], stripped_path])
-        elif stripped_path in known_facts:
-            refs["fact_ids"] = _dedupe([*refs["fact_ids"], stripped_path])
-        for m in re.finditer(r"requirement_id=([^\s,;，；\)\]]+)", reason_text):
-            cand_rid = m.group(1)
-            if cand_rid in known_reqs:
-                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
-        for m in re.finditer(r"fact_id=([^\s,;，；\)\]]+)", reason_text):
-            cand_fid = m.group(1)
-            if cand_fid in known_facts:
-                refs["fact_ids"] = _dedupe([*refs["fact_ids"], cand_fid])
-        if not refs["requirement_ids"] and not refs["fact_ids"]:
-            for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]*)\(anchor_id=", path_text):
+        if not has_structured_facts:
+            for m in re.finditer(r"facts\[([^\]]+)\]", path_text):
+                cand_fid = m.group(1)
+                if cand_fid in known_facts:
+                    refs["fact_ids"] = _dedupe([*refs["fact_ids"], cand_fid])
+        if not refs["requirement_ids"]:
+            for m in re.finditer(r"requirements\[([^\]]+)\]", path_text):
                 cand_rid = m.group(1)
                 if cand_rid in known_reqs:
                     refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
-    resolved = bool(refs["fact_ids"] or refs["requirement_ids"])
-    if not resolved:
+            stripped_path = path_text.strip()
+            if stripped_path in known_reqs:
+                refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], stripped_path])
+            elif stripped_path in known_facts and not has_structured_facts:
+                refs["fact_ids"] = _dedupe([*refs["fact_ids"], stripped_path])
+            if not refs["requirement_ids"] and "(anchor_id=" in path_text:
+                for chunk in path_text.split("、"):
+                    if "(anchor_id=" in chunk:
+                        cand_rid = chunk.split("(anchor_id=", 1)[0].strip()
+                        if cand_rid in known_reqs:
+                            refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
+        if not refs["requirement_ids"]:
+            for m in re.finditer(r"requirement_id=([^\s,;，；\)\]]+)", reason_text):
+                cand_rid = m.group(1)
+                if cand_rid in known_reqs:
+                    refs["requirement_ids"] = _dedupe([*refs["requirement_ids"], cand_rid])
+        if not has_structured_facts and not refs["requirement_ids"]:
+            for m in re.finditer(r"fact_id=([^\s,;，；\)\]]+)", reason_text):
+                cand_fid = m.group(1)
+                if cand_fid in known_facts:
+                    refs["fact_ids"] = _dedupe([*refs["fact_ids"], cand_fid])
+            if not refs["fact_ids"]:
+                for m in re.finditer(r"facts\[(\d+)\]", reason_text):
+                    fi = int(m.group(1))
+                    if 0 <= fi < len(facts_list):
+                        fid = str(facts_list[fi].get("id") or "")
+                        if fid:
+                            refs["fact_ids"] = _dedupe([*refs["fact_ids"], fid])
+    if not structured_verified:
+        for key, pattern in _REF_PATTERNS.items():
+            if key == "requirement_ids" and refs["requirement_ids"]:
+                continue
+            if key == "fact_ids" and (refs["fact_ids"] or refs["requirement_ids"]):
+                continue
+            refs[key] = _dedupe([
+                *refs[key], *(prefixes[key] + m.group(1) for m in pattern.finditer(path_text)),
+            ])
+    resolved = bool(refs["fact_ids"] or refs["requirement_ids"]) or structured_verified
+    if not resolved and not structured_verified:
         for key, pattern in _REF_PATTERNS.items():
             refs[key] = _dedupe([
                 *refs[key], *(prefixes[key] + m.group(1) for m in pattern.finditer(reason_text)),
@@ -1200,7 +1411,10 @@ def extract_stable_refs(problem: dict, data: dict | None = None) -> dict:
             refs["requirement_ids"] = []
             refs["event_ids"] = []
             return refs
-        stable = problem.get("stable_refs")
+        if isinstance(data, dict) and problem.get("_target_refs_from_text_fallback") and not problem.get("structured_target_verified"):
+            stable = None
+        else:
+            stable = problem.get("stable_refs")
         if isinstance(stable, dict):
             refs["fact_ids"] = _dedupe([
                 *refs["fact_ids"], *(stable.get("fact_ids") or ()),
@@ -1241,7 +1455,7 @@ def target_req_ids_for_problems(problems, data: dict | None = None) -> list[str]
             continue
         refs = extract_target_refs(problem, data)
         rids = list(refs.get("requirement_ids") or ())
-        if not rids:
+        if not rids and not refs.get("fact_ids") and not problem.get("structured_target_verified"):
             text = f"{problem.get('path') or ''} {problem.get('reason') or ''} {problem.get('detail') or ''}"
             rids = ["R" + m.group(1) for m in _REF_PATTERNS["requirement_ids"].finditer(text)]
         for rid in rids:
@@ -1408,8 +1622,35 @@ def enrich_problem(problem: dict, data: dict | None = None, *, menu: dict | None
     owner = str(rec.get("owner") or owner_for_code(code))
     if owner not in PROBLEM_OWNERS:
         owner = owner_for_code(code)
+    had_structured_input = bool(
+        _is_local_rejection_notice(rec)
+        or rec.get("structured_target_verified")
+        or (
+            isinstance(rec.get("target_refs"), dict)
+            and any(rec["target_refs"].get(k) for k in ("requirement_ids", "fact_ids"))
+            and not rec.get("_target_refs_from_text_fallback")
+        )
+        or (
+            isinstance(rec.get("stable_refs"), dict)
+            and any(rec["stable_refs"].get(k) for k in ("requirement_ids", "fact_ids"))
+            and not rec.get("_target_refs_from_text_fallback")
+        )
+        or (
+            isinstance(rec.get("evidence"), dict)
+            and any(
+                rec["evidence"].get(k)
+                for k in ("requirement_id", "requirement_ids", "fact_id")
+            )
+        )
+    )
     target_refs = extract_target_refs(rec, data)
     refs = extract_stable_refs(rec, data)
+    if isinstance(data, dict):
+        rec.pop("_target_refs_from_text_fallback", None)
+    elif not had_structured_input and (
+        target_refs.get("requirement_ids") or target_refs.get("fact_ids")
+    ):
+        rec["_target_refs_from_text_fallback"] = True
     chapter_omission = (
         code == "fact_omits_key_plot" and str(rec.get("path") or "") == "chapter"
     )
@@ -2155,20 +2396,17 @@ def local_patch_schema(*, allow_reorder: bool = False, contract_version: str = "
     return _local_patch_schema(allow_reorder, contract_version, allowed_ops)
 
 
-STAGE1_LOCAL_PATCH_PROMPT = """依据待修复问题对已锁定的局部事实做事务性修订，只输出 JSON。
-保留受保护事实、事件、角色与声音选材原样，按当前问题可用动作修订指定范围。
-输出字段：
-replace_facts：受影响事实的完整数组，每项写 id、event_id、claim、source_ids 与 requirements，覆盖每个受影响事实 id，逐项保留全部关键义务与说话人。
-replace_voice_picks：受影响声段的选材数组，每项写 requirement_id 与 source_id；v2.1 契约在 requirements 内填写 source_id 与 anchor_id，本字段填空数组。
-patch_requirements：针对目标义务做最小修订的数组，每项写 fact_id、requirement_id、statement、delivery、speaker、source_id、anchor_id，仅改目标义务。
-update_fact_sources：调整事实来源的数组，每项写 fact_id、add_source_ids 与 remove_source_ids，后者填待清理编号。
-remove_voice_pick_ids：需要移除的 visual 义务编号数组，其余填空数组。
-requirement_transitions：记录义务保留 keep、拆分 split、合并 merge、替代 replace 的数组，每项写 op、from_ids、to_ids、reason；拆分由一条义务形成多条，合并由多条义务形成一条，替代由一条义务形成一条。
-update_characters：需要增补的合法角色名数组，其余填空数组。
-update_fatal_victims：需要补充的死亡记录数组，其余填空数组。
-原文表编号用于 source_ids 与 anchor_id；菜单标注可分段并选的同类摘录可分别选用；重叠或逗号相邻会按整体合并计时；多项义务可共用同一合法≤单镜上限编号。
-按语义充分性核对局部来源与义务拆分，保留主体、受事、时间、条件、否定、因果与言语意图；动作仅凭画面可见时用 visual，其余信息保留声音。
-名册缺说话人时在 update_characters 增补角色名；选材与锚点不符时用 patch_requirements 同步更新；事实来源缺编号时用 update_fact_sources 增补；需要反映全部修改时返回完整 replace_facts。
+STAGE1_LOCAL_PATCH_PROMPT = """按待修复问题对已锁定局部事实做事务性修订，只输出 JSON，保留受保护范围原样。
+字段：
+replace_facts：纯最小字段/名册/来源补丁填空数组 []；只要填写本数组（重写或拆分任一受影响事实），须完整覆盖本次全部受影响事实 ID（每项含 id、event_id、claim、source_ids、requirements），其余仅做字段修订或保持不变的受影响事实原样一并携带。
+replace_voice_picks：v2.1 在 requirements 内填 source_id 与 anchor_id，本字段填空数组 []；v2.0 填受影响声段。
+patch_requirements：目标义务最小字段补丁（fact_id、requirement_id、statement、delivery、speaker、source_id、anchor_id），同义务 ID 修订授权字段优先用此字段。
+update_fact_sources：按 fact_id 用 add_source_ids 追加来源；仅明确授权移除的非法编号可填 remove_source_ids，其余填 []。
+remove_voice_pick_ids：待移除的 visual 义务编号，其余填空数组 []。
+requirement_transitions：仅发生拆分 split、合并 merge 或已获 rewrite_affected_facts 授权的替代 replace 时填写（op、from_ids、to_ids、reason）；用 patch_requirements 修订同义务 ID、无身份流转时填空数组 []。keep 要求 statement、delivery、speaker、source_id、anchor_id 五字段原样不变，已改动字段不填 keep。
+update_characters：增补缺失角色名，其余填空数组 []。
+update_fatal_victims：补充或修正死亡记录，其余填空数组 []。
+规则：选材与锚点用原文表编号，重叠或逗号相邻会合并计时，多项义务可共用合法≤单镜上限编号；保留主体、受事、时间、条件、否定、因果与言语意图，真实直接对白保留 spoken。选材在引语外且事实内无直接引语时，属第三人称叙述则用 patch_requirements 改为 delivery="narration"、speaker=""，属直接引语则先用 update_fact_sources 补齐来源再更新 source_id。
 """
 
 
@@ -2377,7 +2615,8 @@ def build_local_revision_prompt(
     add_facts_line = (
         "add_facts：整章遗漏整条核心情节时，"
         "按原文补录的新事实数组，每项写 id、event_id、claim、source_ids 与 requirements；其余填空数组。"
-        if allowed_ops and "add_missing_facts" in {str(op) for op in allowed_ops} else ""
+        if allowed_ops and "add_missing_facts" in {str(op) for op in allowed_ops}
+        else "add_facts：本次未开放新增事实，本字段填空数组 []。"
     )
     target_line = (
         "本次可修订目标义务编号：" + "、".join(str(rid) for rid in target_req_ids)
@@ -2387,7 +2626,25 @@ def build_local_revision_prompt(
     target_req_set = set(
         target_req_ids if target_req_ids is not None else (scope.get("target_req_ids") or ())
     )
-    minimal_view = edit_granularity in ("characters_or_speaker", "fatal_victims")
+    _minimal_patch_ops = {
+        "update_characters", "fix_requirement_speaker", "update_fatal_victims",
+        "patch_requirements", "update_fact_sources", "remove_extra_voice_pick",
+    }
+    has_resplit_required = any(
+        isinstance(p, dict) and isinstance(p.get("legal_actions"), dict)
+        and bool(p["legal_actions"].get("resplit_required"))
+        for p in (problems or ())
+    )
+    minimal_view = (
+        edit_granularity in ("characters_or_speaker", "fatal_victims")
+        or (
+            edit_granularity == "requirement"
+            and bool(target_req_set)
+            and bool(allowed_op_set)
+            and allowed_op_set <= _minimal_patch_ops
+            and not has_resplit_required
+        )
+    )
     if minimal_view:
         facts_section_title = "目标义务条目（最小修订范围）"
         facts_section_data = []
@@ -2410,14 +2667,48 @@ def build_local_revision_prompt(
                         "statement": q.get("statement"), "delivery": q.get("delivery"),
                     })
         extra_lines = [
-            "最小动作指令：仅修订目标义务条目或在 update_characters 增补缺失角色名；同事实兄弟义务保持原样，replace_facts 保持空数组。",
+            "最小动作指令：仅通过 patch_requirements、update_characters、update_fact_sources、remove_voice_pick_ids 或 update_fatal_victims 修订目标义务条目、增补缺失角色名或调整事实来源；同事实兄弟义务保持原样，未拆分或未重写整条事实时 replace_facts 与 requirement_transitions 均保持空数组 []。",
             "同事实只读兄弟义务（保持原样）",
             json.dumps(sibling_view, ensure_ascii=False, separators=(",", ":")),
         ]
     else:
         facts_section_title = "受影响事实（可替换）"
         facts_section_data = affected_facts
-        extra_lines = []
+        affected_id_list = [
+            str(f.get("id") or "") for f in affected_facts if str(f.get("id") or "")
+        ]
+        if affected_id_list:
+            affected_ids_text = "、".join(affected_id_list)
+            extra_lines = [
+                f"replace_facts 完整覆盖集合：{affected_ids_text}（纯最小字段/名册/来源修订时 replace_facts 填 []；"
+                "一旦填写 replace_facts，须完整包含上述全部事实 ID，其余仅做字段修订或保持不变的受影响事实原样一并携带）。",
+            ]
+        else:
+            extra_lines = []
+    if (contract_version == "v2.1" and "resplit_affected_requirements" in allowed_op_set
+            and any(p.get("code") == "anchor_omits_key_conclusion" for p in problem_view)):
+        extra_lines.insert(0, (
+            "补齐结论：每条声音义务只播 source_id 对应原文，anchor_id 填空串沿用该段，"
+            "或选完全落在该段内的编号。优先选同时覆盖前提和结论的合时长单段。"
+            "需要两段时，用 replace_facts 保留全部旧 source_ids 并追加缺少的编号，"
+            "将目标义务拆为两条，各按对应原文填写 statement、source_id 和 anchor_id，"
+            "保持原发声方式与说话人。requirement_transitions 填 op=split，"
+            "from_ids 列原义务 ID，to_ids 列拆后两个不同 ID，reason 说明分工。"
+        ))
+    if (contract_version == "v2.1" and "pick_legal_pair" in allowed_op_set
+            and any((p.get("legal_actions") or {}).get("legal_pair_candidates")
+                    for p in problem_view)):
+        if allowed_op_set <= {"pick_legal_pair", "share_single_menu_ref", "resplit_affected_requirements"}:
+            facts_section_title = "受影响事实（核对原有来源与义务，优先最小修订）"
+        extra_lines.insert(0, (
+            "pick_legal_pair 仅调整选材时：先核对原文，组合只证明时长兼容，不证明语义覆盖。"
+            "能保留的选材和义务保持原样。仅对需改选的义务填 patch_requirements，"
+            "带原 fact_id、requirement_id，照抄原 statement、delivery、speaker，"
+            "修改 source_id，必要时同步 anchor_id 使锚点落入新摘录。"
+            "按所属事实合并 update_fact_sources：保留全部旧 source_ids（含不再选用的编号），"
+            "add_source_ids 只填缺少的新选编号，remove_source_ids 填 []；无需增补则省去该项。"
+            "仅做上述调整时 replace_facts、requirement_transitions、replace_voice_picks 均填 []。"
+        ))
     lines = [
         STAGE1_LOCAL_PATCH_PROMPT,
         reorder_line.rstrip(),
@@ -2597,26 +2888,366 @@ def _check_patch_shape(patch, *, allow_reorder: bool, contract_version: str = "v
         isinstance(rid, str) and rid.strip() for rid in patch["remove_voice_pick_ids"]
     ):
         raise LocalRevisionError("local_revision_patch_invalid", "remove_voice_pick_ids", "remove_voice_pick_ids 必须为字符串数组")
-    if not isinstance(patch["requirement_transitions"], list):
-        raise LocalRevisionError("local_revision_patch_invalid", "requirement_transitions", "requirement_transitions 必须为数组")
-    transition_keys = {"op", "from_ids", "to_ids", "reason"}
-    valid_ops = {"keep", "split", "merge", "replace"}
-    for i, item in enumerate(patch["requirement_transitions"]):
-        path = f"requirement_transitions[{i}]"
-        if not isinstance(item, dict) or set(item.keys()) != transition_keys:
-            raise LocalRevisionError("local_revision_patch_invalid", path, "义务流转字段需为 op/from_ids/to_ids/reason")
-        if item["op"] not in valid_ops:
-            raise LocalRevisionError("local_revision_patch_invalid", f"{path}.op", "流转 op 仅限 keep/split/merge/replace")
-        for key in ("from_ids", "to_ids"):
-            if (not isinstance(item[key], list) or not item[key]
-                    or not all(isinstance(x, str) and x.strip() for x in item[key])):
-                raise LocalRevisionError("local_revision_patch_invalid", f"{path}.{key}", f"{key} 必须为非空字符串数组")
-        if not isinstance(item["reason"], str):
-            raise LocalRevisionError("local_revision_patch_invalid", f"{path}.reason", "reason 必须为字符串")
+    _validate_requirement_transitions_shape(patch["requirement_transitions"])
     if allow_reorder and "reorder_event_ids" in patch:
         order = patch["reorder_event_ids"]
         if not isinstance(order, list) or not all(isinstance(e, str) and e.strip() for e in order):
             raise LocalRevisionError("local_revision_patch_invalid", "reorder_event_ids", "reorder_event_ids 必须为字符串数组")
+
+
+def _validate_requirement_transitions_shape(transitions) -> list[dict]:
+    if not isinstance(transitions, list):
+        raise LocalRevisionError(
+            "local_revision_patch_invalid", "requirement_transitions",
+            "requirement_transitions 必须为数组",
+        )
+    transition_keys = {"op", "from_ids", "to_ids", "reason"}
+    valid_ops = {"keep", "split", "merge", "replace"}
+    for i, item in enumerate(transitions):
+        path = f"requirement_transitions[{i}]"
+        if not isinstance(item, dict) or set(item.keys()) != transition_keys:
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", path,
+                "义务流转字段需为 op/from_ids/to_ids/reason",
+            )
+        if item["op"] not in valid_ops:
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"{path}.op",
+                "流转 op 仅限 keep/split/merge/replace",
+            )
+        for key in ("from_ids", "to_ids"):
+            if (not isinstance(item[key], list) or not item[key]
+                    or not all(isinstance(x, str) and x.strip() for x in item[key])):
+                raise LocalRevisionError(
+                    "local_revision_patch_invalid", f"{path}.{key}",
+                    f"{key} 必须为非空字符串数组",
+                )
+        if not isinstance(item["reason"], str):
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"{path}.reason",
+                "reason 必须为字符串",
+            )
+    return list(transitions)
+
+
+def _audit_requirement_lineage(
+    transitions: list[dict],
+    *,
+    facts_by_id: dict[str, dict],
+    cand_facts_by_id: dict[str, dict],
+    fact_by_req: dict[str, str],
+    reqs_by_fact: dict[str, list[str]],
+    affected: list[str],
+    affected_set: set[str],
+    protected_facts: set[str],
+    protected_reqs: set[str],
+    contract_version: str,
+    base_pick_index: dict[str, dict],
+    cand_pick_index: dict[str, dict],
+    restricted: bool,
+    ops: set[str] | None,
+    target_set: set[str] | None,
+    target_permissions,
+    fact_permissions,
+    allowed_fields_fn,
+    old_to_new: dict[str, str] | None = None,
+    old_to_new_by_fact: dict[tuple[str, str], str] | None = None,
+) -> tuple[list[dict], dict[str, str], dict[str, set[str]]]:
+    """Validate explicit requirement_transitions and emit canonical post-renumber lineage."""
+    o2n = old_to_new or {}
+    o2n_fact = old_to_new_by_fact or {}
+    lineage: list[dict] = []
+    seen_targets: dict[str, str] = {}
+    seen_from: set[str] = set()
+    allowed_new_by_fact: dict[str, set[str]] = {}
+    for idx, item in enumerate(transitions):
+        op = item["op"]
+        from_ids = list(item["from_ids"])
+        to_ids = list(item["to_ids"])
+        if len(set(from_ids)) != len(from_ids) or len(set(to_ids)) != len(to_ids):
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
+                "from_ids 与 to_ids 不得包含重复元素",
+            )
+        owners = {fact_by_req.get(rid) for rid in from_ids}
+        if None in owners or len(owners) != 1:
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
+                f"流转来源义务 {from_ids} 需属于同一既有事实",
+            )
+        fid = owners.pop()
+        mapped_to_ids = [o2n_fact.get((fid, tid), o2n.get(tid, tid)) for tid in to_ids]
+        if len(set(mapped_to_ids)) != len(mapped_to_ids):
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"requirement_transitions[{idx}].to_ids",
+                "重编号映射后的目标义务编号出现重复",
+            )
+        if fid in protected_facts or set(from_ids) & protected_reqs:
+            raise LocalRevisionError(
+                "local_revision_protected_mutated", f"requirement_transitions[{idx}]",
+                f"义务流转涉及受保护范围 {fid}",
+            )
+        if fid not in affected_set:
+            raise LocalRevisionError(
+                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                f"事实 {fid} 不在受影响集合 {affected} 内",
+            )
+        orig_rids = set(reqs_by_fact.get(fid) or ())
+        if not set(from_ids) <= orig_rids:
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
+                f"来源义务 {from_ids} 不属于事实 {fid} 的原始义务集合 {sorted(orig_rids)}",
+            )
+        if op in ("split", "merge", "replace"):
+            allowed_from = (
+                set(target_permissions) if isinstance(target_permissions, dict)
+                else target_set
+            )
+            if allowed_from is not None and not set(from_ids) <= allowed_from:
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"来源义务 {from_ids} 超出本次目标义务集合 {sorted(allowed_from)}",
+                )
+        clone_rids = {
+            str(q.get("id") or "")
+            for q in (cand_facts_by_id.get(fid) or {}).get("requirements") or ()
+        }
+        if not set(mapped_to_ids) <= clone_rids:
+            raise LocalRevisionError(
+                "local_revision_out_of_scope", f"requirement_transitions[{idx}].to_ids",
+                f"目标义务 {mapped_to_ids} 需存在于补丁后的 requirements",
+            )
+        clone_fact_reqs = {
+            str(q.get("id") or ""): q
+            for q in (cand_facts_by_id.get(fid) or {}).get("requirements") or ()
+            if isinstance(q, dict)
+        }
+        base_fact_reqs = {
+            str(q.get("id") or ""): q
+            for q in (facts_by_id.get(fid) or {}).get("requirements") or ()
+            if isinstance(q, dict)
+        }
+        if op == "keep":
+            if (len(from_ids) != 1 or len(to_ids) != 1
+                    or from_ids[0] != to_ids[0] or mapped_to_ids[0] != from_ids[0]):
+                if len(from_ids) > len(to_ids):
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                        "keep 流转不得减少义务数量或合并义务",
+                    )
+                raise LocalRevisionError(
+                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
+                    "keep 需一条义务原样对应的唯一目标义务",
+                )
+            base_req = base_fact_reqs.get(from_ids[0])
+            clone_req = clone_fact_reqs.get(mapped_to_ids[0])
+            if base_req is None or clone_req is None:
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"keep 流转的义务 {from_ids[0]} 需在基线与补丁后同时存在",
+                )
+            keep_diffs = _requirement_effective_field_diffs(
+                base_req, clone_req,
+                contract_version=contract_version,
+                base_pick_index=base_pick_index,
+                cand_pick_index=cand_pick_index,
+                require_unique=True,
+            )
+            if keep_diffs:
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"keep 流转要求义务 {from_ids[0]} 内容与唯一选材原样保留，禁止改动或掩盖字段 {keep_diffs}",
+                )
+        elif op == "split":
+            if len(from_ids) != 1 or len(to_ids) < 2:
+                raise LocalRevisionError(
+                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
+                    "split 需一条义务拆分为至少两条目标义务",
+                )
+            split_ops = ops
+            if isinstance(target_permissions, dict):
+                split_ops = {
+                    str(x) for x in
+                    (((target_permissions.get(from_ids[0]) or {}).get("ops")) or ())
+                }
+            elif isinstance(fact_permissions, dict):
+                split_ops = {
+                    str(x) for x in
+                    (((fact_permissions.get(fid) or {}).get("ops")) or ())
+                }
+            if (restricted or isinstance(target_permissions, dict)) and not (
+                (split_ops or set()) & {"resplit_affected_requirements", "rewrite_affected_facts"}
+            ):
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"义务 {from_ids[0]} 当前授权动作 {sorted(split_ops or ())} 未授权义务拆分",
+                )
+            base_req = base_fact_reqs.get(from_ids[0]) or {}
+            target_reqs = [clone_fact_reqs[tid] for tid in mapped_to_ids if tid in clone_fact_reqs]
+            sigs = []
+            for target_req in target_reqs:
+                target_rid = str(target_req.get("id") or "")
+                cand_pick_entry = cand_pick_index.get(target_rid)
+                source_ref = (
+                    target_req.get("source_id") if contract_version == "v2.1"
+                    else (
+                        cand_pick_entry["unique_source"]
+                        if (cand_pick_entry and cand_pick_entry["status"] == "unique")
+                        else (
+                            tuple(sorted(cand_pick_entry["sources"]))
+                            if cand_pick_entry else target_req.get("anchor_id")
+                        )
+                    )
+                )
+                sigs.append((
+                    target_req.get("statement"), target_req.get("delivery"),
+                    source_ref, target_req.get("anchor_id"),
+                ))
+            if target_reqs and len(set(sigs)) != len(sigs):
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    "split 不得产生完全重复的空壳义务",
+                )
+            _guard_split_group(
+                base_req, target_reqs, allowed_fields_fn(from_ids[0]), contract_version,
+                base_pick_index, cand_pick_index, f"requirement_transitions[{idx}]",
+            )
+        elif op == "merge":
+            if len(from_ids) < 2 or len(to_ids) != 1:
+                raise LocalRevisionError(
+                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
+                    "merge 需至少两条义务合并为一条目标义务",
+                )
+            if ops is None or "rewrite_affected_facts" not in ops:
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"当前问题动作 {sorted(ops or ())} 未显式授权义务合并",
+                )
+            if isinstance(target_permissions, dict):
+                missing_merge = [
+                    rid for rid in from_ids
+                    if "rewrite_affected_facts" not in {
+                        str(x) for x in
+                        (((target_permissions.get(rid) or {}).get("ops")) or ())
+                    }
+                ]
+                if missing_merge:
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                        f"来源义务 {missing_merge} 未授权事实级重写，禁止合并",
+                    )
+                target_req = clone_fact_reqs.get(mapped_to_ids[0])
+                if target_req is not None:
+                    base_from = [base_fact_reqs.get(rid) or {} for rid in from_ids]
+                    if (any(br.get("delivery") != VISUAL for br in base_from)
+                            and target_req.get("delivery") == VISUAL):
+                        delivery_authorized = all(
+                            "delivery" in {
+                                str(f) for f in
+                                (((target_permissions.get(rid) or {}).get("fields")) or ())
+                            }
+                            for rid in from_ids
+                        )
+                        if not delivery_authorized:
+                            raise LocalRevisionError(
+                                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                                f"merge 禁止将有声来源义务 {from_ids} 合并为纯 visual 空壳",
+                            )
+                    common_fields: set[str] | None = None
+                    for rid in from_ids:
+                        entry_fields = {
+                            str(f) for f in
+                            (((target_permissions.get(rid) or {}).get("fields")) or ())
+                        }
+                        common_fields = (
+                            entry_fields if common_fields is None
+                            else (common_fields & entry_fields)
+                        )
+                    for rid in from_ids:
+                        diffs = _requirement_effective_field_diffs(
+                            base_fact_reqs.get(rid) or {}, target_req,
+                            contract_version=contract_version,
+                            base_pick_index=base_pick_index,
+                            cand_pick_index=cand_pick_index,
+                        )
+                        forbidden = [key for key in diffs if key not in (common_fields or set())]
+                        if forbidden:
+                            raise LocalRevisionError(
+                                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                                f"merge 目标义务 {mapped_to_ids[0]} 字段级授权为 "
+                                f"{sorted(common_fields or set()) or '无'}，禁止改动 {sorted(set(forbidden))}",
+                            )
+        elif op == "replace":
+            if len(from_ids) != 1 or len(to_ids) != 1 or not item["reason"].strip():
+                raise LocalRevisionError(
+                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
+                    "replace 需一条义务替代为一条目标义务并写明非空 reason",
+                )
+            if restricted and "rewrite_affected_facts" not in (ops or ()):
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                    f"当前问题动作 {sorted(ops or ())} 未授权义务替代",
+                )
+            if isinstance(target_permissions, dict):
+                replace_ops = {
+                    str(x) for x in
+                    (((target_permissions.get(from_ids[0]) or {}).get("ops")) or ())
+                }
+                if "rewrite_affected_facts" not in replace_ops:
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                        f"义务 {from_ids[0]} 当前授权动作 {sorted(replace_ops)} 未授权义务替代",
+                    )
+            base_req = base_fact_reqs.get(from_ids[0]) or {}
+            target_req = clone_fact_reqs.get(mapped_to_ids[0])
+            if target_req is not None:
+                replace_fields = allowed_fields_fn(from_ids[0])
+                diffs = _requirement_effective_field_diffs(
+                    base_req, target_req,
+                    contract_version=contract_version,
+                    base_pick_index=base_pick_index,
+                    cand_pick_index=cand_pick_index,
+                )
+                forbidden = [key for key in diffs if key not in replace_fields]
+                if forbidden:
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
+                        f"replace 目标义务 {mapped_to_ids[0]} 字段级授权为 "
+                        f"{sorted(replace_fields) or '无'}，禁止改动 {sorted(set(forbidden))}",
+                    )
+        overlap_from = set(from_ids) & seen_from
+        if overlap_from:
+            raise LocalRevisionError(
+                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
+                f"义务 {sorted(overlap_from)} 被多条流转重复声明",
+            )
+        for tid in mapped_to_ids:
+            if tid in seen_targets:
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope", f"requirement_transitions[{idx}].to_ids",
+                    f"目标义务 {tid} 被多条流转复用，视为伪装合并",
+                )
+        seen_from.update(from_ids)
+        for tid in mapped_to_ids:
+            seen_targets[tid] = op
+        if op in ("split", "merge", "replace"):
+            allowed_new_by_fact.setdefault(fid, set()).update(mapped_to_ids)
+        lineage_entry = {
+            "fact_id": fid,
+            "op": op,
+            "from_ids": list(from_ids),
+            "to_ids": list(mapped_to_ids),
+            "reason": str(item.get("reason") or ""),
+        }
+        if mapped_to_ids != to_ids:
+            lineage_entry["pre_renumber_to_ids"] = list(to_ids)
+            lineage_entry["renumber_map"] = {
+                raw_tid: new_tid
+                for raw_tid, new_tid in zip(to_ids, mapped_to_ids)
+                if raw_tid != new_tid
+            }
+        lineage.append(lineage_entry)
+    return lineage, seen_targets, allowed_new_by_fact
 
 
 def _next_req_id(used: set[str], max_num: int) -> tuple[str, int]:
@@ -2882,13 +3513,11 @@ def apply_local_patch(
                         f"fix_requirement_speaker 仅允许调整 speaker，禁止改动字段 {changed}",
                     )
                 if contract_version != "v2.1":
-                    base_pick = next(
-                        (p for p in baseline_stage1.get("voice_picks") or ()
-                         if isinstance(p, dict) and str(p.get("requirement_id") or "") == rid),
-                        None,
-                    )
-                    if (base_pick is not None
-                            and item["source_id"] != str(base_pick.get("source_id") or "")):
+                    base_pick_entry = _index_voice_picks(baseline_stage1).get(rid)
+                    if base_pick_entry is not None and (
+                        base_pick_entry["status"] != "unique"
+                        or item["source_id"] != base_pick_entry["unique_source"]
+                    ):
                         raise LocalRevisionError(
                             "local_revision_out_of_scope", f"patch_requirements[{i}]",
                             "fix_requirement_speaker 仅允许调整 speaker，禁止改动 voice_picks 的 source_id",
@@ -3010,6 +3639,7 @@ def apply_local_patch(
             max_num = max(max_num, int(m.group(1)))
     used_req_ids = set(protected_reqs) | set(patch_req_ids)
     old_to_new: dict[str, str] = {}
+    old_to_new_by_fact: dict[tuple[str, str], str] = {}
     replacement_by_id: dict[str, dict] = {}
     for fact in replace_facts:
         fid = fact["id"]
@@ -3024,6 +3654,7 @@ def apply_local_patch(
                     "action": "renumber_requirement_id", "fact_id": fid, "from": rid, "to": new_id,
                 })
                 old_to_new[rid] = new_id
+                old_to_new_by_fact[(fid, rid)] = new_id
                 used_req_ids.add(new_id)
             if contract_version == "v2.1":
                 new_req = {
@@ -3069,7 +3700,7 @@ def apply_local_patch(
     pick_updates: list[dict] = []
     for item in patch["patch_requirements"]:
         fid = item["fact_id"]
-        rid = old_to_new.get(item["requirement_id"], item["requirement_id"])
+        rid = old_to_new_by_fact.get((fid, item["requirement_id"]), old_to_new.get(item["requirement_id"], item["requirement_id"]))
         fact = clone_facts_by_id.get(fid)
         req = next(
             (q for q in (fact or {}).get("requirements") or () if str(q.get("id") or "") == rid),
@@ -3293,14 +3924,18 @@ def apply_local_patch(
             if item["delivery"] == VISUAL:
                 clone_picks = [p for p in clone_picks if p["requirement_id"] != rid]
                 continue
-            found = False
+            updated_picks = []
+            replaced = False
             for pick in clone_picks:
                 if pick["requirement_id"] == rid:
-                    pick["source_id"] = item["source_id"]
-                    found = True
-                    break
-            if not found:
-                clone_picks.append({"requirement_id": rid, "source_id": item["source_id"]})
+                    if not replaced:
+                        updated_picks.append({"requirement_id": rid, "source_id": item["source_id"]})
+                        replaced = True
+                    continue
+                updated_picks.append(pick)
+            if not replaced:
+                updated_picks.append({"requirement_id": rid, "source_id": item["source_id"]})
+            clone_picks = updated_picks
         remove_ids = {old_to_new.get(rid, rid) for rid in patch["remove_voice_pick_ids"]}
         if remove_ids:
             clone_picks = [p for p in clone_picks if p["requirement_id"] not in remove_ids]
@@ -3311,19 +3946,19 @@ def apply_local_patch(
     for entry in patch["requirement_transitions"]:
         if str(entry.get("op") or "") != "split":
             continue
+        from_list = list(entry.get("from_ids") or ())
+        split_fid = fact_by_req.get(str(from_list[0])) if from_list else None
         for tid in entry.get("to_ids") or ():
             tid = str(tid)
-            split_target_ids.add(tid)
-            if tid in old_to_new:
-                split_target_ids.add(old_to_new[tid])
-    clone_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in clone.get("voice_picks") or () if isinstance(p, dict)
-    }
-    base_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in baseline_stage1.get("voice_picks") or () if isinstance(p, dict)
-    }
+            mapped_tid = (
+                old_to_new_by_fact.get((split_fid, tid), old_to_new.get(tid, tid))
+                if split_fid else old_to_new.get(tid, tid)
+            )
+            split_target_ids.add(mapped_tid)
+            if mapped_tid == tid:
+                split_target_ids.add(tid)
+    clone_pick_index = _index_voice_picks(clone)
+    base_pick_index = _index_voice_picks(baseline_stage1)
     for fid in affected:
         base_fact = facts_by_id.get(fid)
         clone_fact = clone_facts_by_id.get(fid)
@@ -3339,12 +3974,12 @@ def apply_local_patch(
             cand_req = clone_req_map.get(rid)
             if cand_req is None:
                 continue
-            changed = _requirement_field_diffs(base_req, cand_req)
-            if contract_version != "v2.1" and (
-                base_pick_src.get(rid) != clone_pick_src.get(rid)
-                and (rid in base_pick_src or rid in clone_pick_src)
-            ):
-                changed.append("source_id")
+            changed = _requirement_effective_field_diffs(
+                base_req, cand_req,
+                contract_version=contract_version,
+                base_pick_index=base_pick_index,
+                cand_pick_index=clone_pick_index,
+            )
             allowed_fields = _allowed_fields(rid)
             if rid in split_target_ids:
                 allowed_fields = set(allowed_fields) | {"statement"}
@@ -3356,266 +3991,28 @@ def apply_local_patch(
                 )
 
     # Original requirement 100% lineage audit across every affected fact.
-    lineage: list[dict] = []
-    seen_targets: dict[str, str] = {}
-    seen_from: set[str] = set()
-    for idx, item in enumerate(patch["requirement_transitions"]):
-        op = item["op"]
-        from_ids = list(item["from_ids"])
-        to_ids = list(item["to_ids"])
-        if len(set(from_ids)) != len(from_ids) or len(set(to_ids)) != len(to_ids):
-            raise LocalRevisionError(
-                "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
-                "from_ids 与 to_ids 不得包含重复元素",
-            )
-        mapped_to_ids = [old_to_new.get(tid, tid) for tid in to_ids]
-        if len(set(mapped_to_ids)) != len(mapped_to_ids):
-            raise LocalRevisionError(
-                "local_revision_patch_invalid", f"requirement_transitions[{idx}].to_ids",
-                "重编号映射后的目标义务编号出现重复",
-            )
-        owners = {fact_by_req.get(rid) for rid in from_ids}
-        if None in owners or len(owners) != 1:
-            raise LocalRevisionError(
-                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
-                f"流转来源义务 {from_ids} 需属于同一既有事实",
-            )
-        fid = owners.pop()
-        if fid in protected_facts or set(from_ids) & protected_reqs:
-            raise LocalRevisionError(
-                "local_revision_protected_mutated", f"requirement_transitions[{idx}]",
-                f"义务流转涉及受保护范围 {fid}",
-            )
-        if fid not in affected_set:
-            raise LocalRevisionError(
-                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                f"事实 {fid} 不在受影响集合 {affected} 内",
-            )
-        orig_rids = set(reqs_by_fact.get(fid) or ())
-        if not set(from_ids) <= orig_rids:
-            raise LocalRevisionError(
-                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
-                f"来源义务 {from_ids} 不属于事实 {fid} 的原始义务集合 {sorted(orig_rids)}",
-            )
-        if op in ("split", "merge", "replace"):
-            allowed_from = (
-                set(target_permissions) if isinstance(target_permissions, dict)
-                else target_set
-            )
-            if (allowed_from is not None and not set(from_ids) <= allowed_from):
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"来源义务 {from_ids} 超出本次目标义务集合 {sorted(allowed_from)}",
-                )
-        clone_rids = {str(q.get("id") or "") for q in clone_facts_by_id[fid].get("requirements") or ()}
-        if not set(mapped_to_ids) <= clone_rids:
-            raise LocalRevisionError(
-                "local_revision_out_of_scope", f"requirement_transitions[{idx}].to_ids",
-                f"目标义务 {to_ids} 需存在于补丁后的 requirements",
-            )
-        clone_fact_reqs = {
-            str(q.get("id") or ""): q
-            for q in (clone_facts_by_id.get(fid) or {}).get("requirements") or ()
-            if isinstance(q, dict)
-        }
-        base_fact_reqs = {
-            str(q.get("id") or ""): q
-            for q in (facts_by_id.get(fid) or {}).get("requirements") or ()
-            if isinstance(q, dict)
-        }
-        if op == "keep":
-            if (len(from_ids) != 1 or len(to_ids) != 1
-                    or from_ids[0] != to_ids[0] or mapped_to_ids[0] != from_ids[0]):
-                if len(from_ids) > len(to_ids):
-                    raise LocalRevisionError(
-                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                        "keep 流转不得减少义务数量或合并义务",
-                    )
-                raise LocalRevisionError(
-                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
-                    "keep 需一条义务原样对应的唯一目标义务",
-                )
-            base_req = base_fact_reqs.get(from_ids[0])
-            clone_req = clone_fact_reqs.get(mapped_to_ids[0])
-            if base_req is None or clone_req is None:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"keep 流转的义务 {from_ids[0]} 需在基线与补丁后同时存在",
-                )
-            keep_diffs = _requirement_field_diffs(base_req, clone_req)
-            if keep_diffs:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"keep 流转要求义务 {from_ids[0]} 内容原样保留，禁止改动字段 {keep_diffs}",
-                )
-        elif op == "split":
-            if len(from_ids) != 1 or len(to_ids) < 2:
-                raise LocalRevisionError(
-                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
-                    "split 需一条义务拆分为至少两条目标义务",
-                )
-            split_ops = ops
-            if isinstance(target_permissions, dict):
-                split_ops = {
-                    str(x) for x in
-                    (((target_permissions.get(from_ids[0]) or {}).get("ops")) or ())
-                }
-            elif isinstance(fact_permissions, dict):
-                split_ops = {
-                    str(x) for x in
-                    (((fact_permissions.get(fid) or {}).get("ops")) or ())
-                }
-            if (restricted or isinstance(target_permissions, dict)) and not (
-                split_ops & {"resplit_affected_requirements", "rewrite_affected_facts"}
-            ):
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"义务 {from_ids[0]} 当前授权动作 {sorted(split_ops or ())} 未授权义务拆分",
-                )
-            base_req = base_fact_reqs.get(from_ids[0]) or {}
-            target_reqs = [clone_fact_reqs[tid] for tid in mapped_to_ids if tid in clone_fact_reqs]
-            sigs = []
-            for target_req in target_reqs:
-                target_rid = str(target_req.get("id") or "")
-                source_ref = (
-                    target_req.get("source_id") if contract_version == "v2.1"
-                    else clone_pick_src.get(target_rid, target_req.get("anchor_id"))
-                )
-                sigs.append((
-                    target_req.get("statement"), target_req.get("delivery"),
-                    source_ref, target_req.get("anchor_id"),
-                ))
-            if target_reqs and len(set(sigs)) != len(sigs):
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    "split 不得产生完全重复的空壳义务",
-                )
-            if (base_req.get("delivery") != VISUAL
-                    and target_reqs
-                    and all(req.get("delivery") == VISUAL for req in target_reqs)):
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"split 禁止将有声音义务 {from_ids[0]} 拆成纯 visual 空壳",
-                )
-            split_fields = set(_allowed_fields(from_ids[0])) | {"statement"}
-            for target_req in target_reqs:
-                diffs = _requirement_field_diffs(base_req, target_req)
-                forbidden = [key for key in diffs if key not in split_fields]
-                if forbidden:
-                    raise LocalRevisionError(
-                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                        f"split 目标义务 {target_req.get('id')} 字段级授权为 "
-                        f"{sorted(split_fields) or '无'}，禁止改动 {sorted(set(forbidden))}",
-                    )
-        elif op == "merge":
-            if len(from_ids) < 2 or len(to_ids) != 1:
-                raise LocalRevisionError(
-                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
-                    "merge 需至少两条义务合并为一条目标义务",
-                )
-            if ops is None or "rewrite_affected_facts" not in ops:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"当前问题动作 {sorted(ops or ())} 未显式授权义务合并",
-                )
-            if isinstance(target_permissions, dict):
-                missing_merge = [
-                    rid for rid in from_ids
-                    if "rewrite_affected_facts" not in {
-                        str(x) for x in
-                        (((target_permissions.get(rid) or {}).get("ops")) or ())
-                    }
-                ]
-                if missing_merge:
-                    raise LocalRevisionError(
-                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                        f"来源义务 {missing_merge} 未授权事实级重写，禁止合并",
-                    )
-                target_req = clone_fact_reqs.get(mapped_to_ids[0])
-                if target_req is not None:
-                    base_from = [base_fact_reqs.get(rid) or {} for rid in from_ids]
-                    if (any(br.get("delivery") != VISUAL for br in base_from)
-                            and target_req.get("delivery") == VISUAL):
-                        delivery_authorized = all(
-                            "delivery" in {
-                                str(f) for f in
-                                (((target_permissions.get(rid) or {}).get("fields")) or ())
-                            }
-                            for rid in from_ids
-                        )
-                        if not delivery_authorized:
-                            raise LocalRevisionError(
-                                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                                f"merge 禁止将有声来源义务 {from_ids} 合并为纯 visual 空壳",
-                            )
-                    common_fields: set[str] | None = None
-                    for rid in from_ids:
-                        entry_fields = {
-                            str(f) for f in
-                            (((target_permissions.get(rid) or {}).get("fields")) or ())
-                        }
-                        common_fields = (
-                            entry_fields if common_fields is None
-                            else (common_fields & entry_fields)
-                        )
-                    for rid in from_ids:
-                        diffs = _requirement_field_diffs(base_fact_reqs.get(rid) or {}, target_req)
-                        forbidden = [key for key in diffs if key not in (common_fields or set())]
-                        if forbidden:
-                            raise LocalRevisionError(
-                                "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                                f"merge 目标义务 {mapped_to_ids[0]} 字段级授权为 "
-                                f"{sorted(common_fields or set()) or '无'}，禁止改动 {sorted(set(forbidden))}",
-                            )
-        elif op == "replace":
-            if len(from_ids) != 1 or len(to_ids) != 1 or not item["reason"].strip():
-                raise LocalRevisionError(
-                    "local_revision_patch_invalid", f"requirement_transitions[{idx}]",
-                    "replace 需一条义务替代为一条目标义务并写明非空 reason",
-                )
-            if restricted and "rewrite_affected_facts" not in ops:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                    f"当前问题动作 {sorted(ops)} 未授权义务替代",
-                )
-            if isinstance(target_permissions, dict):
-                replace_ops = {
-                    str(x) for x in
-                    (((target_permissions.get(from_ids[0]) or {}).get("ops")) or ())
-                }
-                if "rewrite_affected_facts" not in replace_ops:
-                    raise LocalRevisionError(
-                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                        f"义务 {from_ids[0]} 当前授权动作 {sorted(replace_ops)} 未授权义务替代",
-                    )
-            base_req = base_fact_reqs.get(from_ids[0]) or {}
-            target_req = clone_fact_reqs.get(mapped_to_ids[0])
-            if target_req is not None:
-                replace_fields = _allowed_fields(from_ids[0])
-                diffs = _requirement_field_diffs(base_req, target_req)
-                forbidden = [key for key in diffs if key not in replace_fields]
-                if forbidden:
-                    raise LocalRevisionError(
-                        "local_revision_out_of_scope", f"requirement_transitions[{idx}]",
-                        f"replace 目标义务 {mapped_to_ids[0]} 字段级授权为 "
-                        f"{sorted(replace_fields) or '无'}，禁止改动 {sorted(set(forbidden))}",
-                    )
-        overlap_from = set(from_ids) & seen_from
-        if overlap_from:
-            raise LocalRevisionError(
-                "local_revision_patch_invalid", f"requirement_transitions[{idx}].from_ids",
-                f"义务 {sorted(overlap_from)} 被多条流转重复声明",
-            )
-        for tid in mapped_to_ids:
-            if tid in seen_targets:
-                raise LocalRevisionError(
-                    "local_revision_out_of_scope", f"requirement_transitions[{idx}].to_ids",
-                    f"目标义务 {tid} 被多条流转复用，视为伪装合并",
-                )
-        seen_from.update(from_ids)
-        for tid in mapped_to_ids:
-            seen_targets[tid] = op
-        lineage.append({"fact_id": fid, **item})
+    lineage, seen_targets, allowed_new_by_fact = _audit_requirement_lineage(
+        patch["requirement_transitions"],
+        facts_by_id=facts_by_id,
+        cand_facts_by_id=clone_facts_by_id,
+        fact_by_req=fact_by_req,
+        reqs_by_fact=reqs_by_fact,
+        affected=affected,
+        affected_set=affected_set,
+        protected_facts=protected_facts,
+        protected_reqs=protected_reqs,
+        contract_version=contract_version,
+        base_pick_index=base_pick_index,
+        cand_pick_index=clone_pick_index,
+        restricted=restricted,
+        ops=ops,
+        target_set=target_set,
+        target_permissions=target_permissions,
+        fact_permissions=fact_permissions,
+        allowed_fields_fn=_allowed_fields,
+        old_to_new=old_to_new,
+        old_to_new_by_fact=old_to_new_by_fact,
+    )
 
     for fid in affected:
         orig_rids = list(reqs_by_fact.get(fid) or ())
@@ -3640,7 +4037,7 @@ def apply_local_patch(
         for entry in lineage:
             if entry["fact_id"] != fid:
                 continue
-            entry_targets = {old_to_new.get(tid, tid) for tid in entry["to_ids"]}
+            entry_targets = set(entry["to_ids"])
             reused = sorted(entry_targets & implicit_kept)
             if reused:
                 raise LocalRevisionError(
@@ -3648,7 +4045,7 @@ def apply_local_patch(
                     f"目标义务 {reused} 复用幸存兄弟义务，视为伪装合并",
                 )
         if restricted:
-            allowed_new = set(seen_targets) | set(old_to_new.values())
+            allowed_new = set(allowed_new_by_fact.get(fid) or ())
             added = [
                 rid for rid in sorted(clone_rids)
                 if rid not in set(orig_rids) and rid not in allowed_new
@@ -3753,26 +4150,23 @@ def detect_substantive_carrier_changes(
     menu=None,
     novel=None,
 ) -> list[dict]:
-    """Detect substantive evidence/claim/statement changes requiring semantic review.
+    """Detect substantive evidence/claim/statement/voice-attribution changes requiring semantic review.
 
     Purely structural/geometric (no keyword lists): flags claim or statement
-    rewrites, and any change where a valid baseline anchor or voice selection
-    is replaced or narrowed without covering the original evidence span.
-    Non-lossy repairs (fixing invalid/empty refs, expanding a pick to cover its
-    original anchor, adding a missing speaker) return an empty list.
+    rewrites, voice carrier/delivery changes, speaker attribution changes on
+    speaking carriers, and any change where a valid baseline anchor or voice
+    selection is replaced or narrowed without covering the original evidence
+    span.  Non-lossy repairs (fixing invalid/empty refs or non-string schema
+    defects, expanding a pick to cover its original anchor, completing the
+    character roster without changing an obligation's voice attribution, or
+    clearing an illegal speaker on a non-speaking carrier) return an empty list.
     """
     if not isinstance(baseline_stage1, dict) or not isinstance(candidate_stage1, dict):
         return []
     base_ver = stage1_contract_version(baseline_stage1)
     cand_ver = stage1_contract_version(candidate_stage1)
-    base_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(baseline_stage1.get("voice_picks")) if isinstance(p, dict)
-    }
-    cand_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(candidate_stage1.get("voice_picks")) if isinstance(p, dict)
-    }
+    base_pick_index = _index_voice_picks(baseline_stage1)
+    cand_pick_index = _index_voice_picks(candidate_stage1)
     base_facts = {
         str(f.get("id") or ""): f for f in _seq(baseline_stage1.get("facts")) if isinstance(f, dict)
     }
@@ -3780,6 +4174,8 @@ def detect_substantive_carrier_changes(
         str(f.get("id") or ""): f for f in _seq(candidate_stage1.get("facts")) if isinstance(f, dict)
     }
     has_menu = isinstance(menu, dict) and bool(menu)
+    valid_deliveries = ("spoken", "inner_monologue", "narration", VISUAL)
+    speaking_deliveries = ("spoken", "inner_monologue")
     findings: list[dict] = []
     for fid, base_fact in base_facts.items():
         cand_fact = cand_facts.get(fid)
@@ -3808,44 +4204,121 @@ def detect_substantive_carrier_changes(
             reasons: list[str] = []
             if str(cand_req.get("statement") or "") != str(base_req.get("statement") or ""):
                 reasons.append("statement_changed")
-            base_src, base_anc = _effective_req_refs(base_req, base_pick_src, base_ver)
-            cand_src, cand_anc = _effective_req_refs(cand_req, cand_pick_src, cand_ver)
+            raw_base_delivery = base_req.get("delivery")
+            raw_cand_delivery = cand_req.get("delivery")
+            base_delivery = raw_base_delivery.strip() if isinstance(raw_base_delivery, str) else ""
+            cand_delivery = raw_cand_delivery.strip() if isinstance(raw_cand_delivery, str) else ""
+            if base_delivery in valid_deliveries and cand_delivery != base_delivery:
+                reasons.append("delivery_changed")
+            raw_base_speaker = base_req.get("speaker")
+            raw_cand_speaker = cand_req.get("speaker")
+            base_speaker = raw_base_speaker.strip() if isinstance(raw_base_speaker, str) else ""
+            cand_speaker = raw_cand_speaker.strip() if isinstance(raw_cand_speaker, str) else ""
+            if isinstance(raw_base_speaker, str) and cand_speaker != base_speaker:
+                non_speaking_cleanup = (
+                    base_delivery == cand_delivery
+                    and cand_delivery in (VISUAL, "narration")
+                    and cand_speaker == ""
+                )
+                if not non_speaking_cleanup and (
+                    base_delivery in speaking_deliveries or cand_delivery in speaking_deliveries
+                ):
+                    reasons.append("speaker_changed")
+            base_src, base_anc, base_pstatus, base_conflicts = _effective_pick_state(
+                base_req, base_pick_index, base_ver,
+            )
+            cand_src, cand_anc, cand_pstatus, cand_conflicts = _effective_pick_state(
+                cand_req, cand_pick_index, cand_ver,
+            )
             base_anc_valid = bool(base_anc) and (not has_menu or base_anc in menu)
             base_src_valid = bool(base_src) and (not has_menu or base_src in menu)
             if base_anc_valid and cand_anc != base_anc:
                 if not _span_covers(cand_anc, base_anc, menu):
                     reasons.append("anchor_not_covered")
-            if (str(cand_req.get("delivery") or "") != VISUAL
-                    and base_src_valid and cand_src != base_src):
-                covers_src = _span_covers(cand_src, base_src, menu)
-                covers_anc = base_anc_valid and _span_covers(cand_src, base_anc, menu)
-                if not covers_src and not covers_anc:
-                    reasons.append("selection_not_covered")
+            if str(cand_req.get("delivery") or "") != VISUAL:
+                covers_anc = base_anc_valid and bool(cand_src) and _span_covers(cand_src, base_anc, menu)
+                if base_ver != "v2.1" and base_pstatus in ("duplicate_same", "duplicate_conflict"):
+                    valid_base_srcs = [
+                        s for s in base_conflicts
+                        if s and (not has_menu or s in menu)
+                    ]
+                    if (valid_base_srcs and not covers_anc
+                            and (not cand_src or not all(_span_covers(cand_src, s, menu) for s in valid_base_srcs))):
+                        reasons.append("selection_not_covered")
+                elif base_src_valid and cand_src != base_src:
+                    covers_src = bool(cand_src) and _span_covers(cand_src, base_src, menu)
+                    if not covers_src and not covers_anc:
+                        reasons.append("selection_not_covered")
             if reasons:
+                before_obj = {
+                    "statement": str(base_req.get("statement") or ""),
+                    "delivery": str(base_req.get("delivery") or ""),
+                    "speaker": str(base_req.get("speaker") or ""),
+                    "source_id": base_src,
+                    "anchor_id": base_anc,
+                    "source_text": _ref_snippet(base_src, menu, novel),
+                    "anchor_text": _ref_snippet(base_anc, menu, novel),
+                }
+                if base_pstatus in ("duplicate_same", "duplicate_conflict"):
+                    before_obj["pick_status"] = base_pstatus
+                    before_obj["conflict_sources"] = list(base_conflicts)
+                after_obj = {
+                    "statement": str(cand_req.get("statement") or ""),
+                    "delivery": str(cand_req.get("delivery") or ""),
+                    "speaker": str(cand_req.get("speaker") or ""),
+                    "source_id": cand_src,
+                    "anchor_id": cand_anc,
+                    "source_text": _ref_snippet(cand_src, menu, novel),
+                    "anchor_text": _ref_snippet(cand_anc, menu, novel),
+                }
+                if cand_pstatus in ("duplicate_same", "duplicate_conflict"):
+                    after_obj["pick_status"] = cand_pstatus
+                    after_obj["conflict_sources"] = list(cand_conflicts)
                 findings.append({
                     "kind": reasons[0],
                     "reasons": reasons,
                     "fact_id": fid,
                     "requirement_id": rid,
-                    "before": {
-                        "statement": str(base_req.get("statement") or ""),
-                        "delivery": str(base_req.get("delivery") or ""),
-                        "speaker": str(base_req.get("speaker") or ""),
-                        "source_id": base_src,
-                        "anchor_id": base_anc,
-                        "source_text": _ref_snippet(base_src, menu, novel),
-                        "anchor_text": _ref_snippet(base_anc, menu, novel),
-                    },
-                    "after": {
-                        "statement": str(cand_req.get("statement") or ""),
-                        "delivery": str(cand_req.get("delivery") or ""),
-                        "speaker": str(cand_req.get("speaker") or ""),
-                        "source_id": cand_src,
-                        "anchor_id": cand_anc,
-                        "source_text": _ref_snippet(cand_src, menu, novel),
-                        "anchor_text": _ref_snippet(cand_anc, menu, novel),
-                    },
+                    "before": before_obj,
+                    "after": after_obj,
                 })
+        for rid, cand_req in cand_reqs.items():
+            if rid in base_reqs:
+                continue
+            cand_src, cand_anc, cand_pstatus, cand_conflicts = _effective_pick_state(
+                cand_req, cand_pick_index, cand_ver,
+            )
+            after_add = {
+                "statement": str(cand_req.get("statement") or ""),
+                "delivery": str(cand_req.get("delivery") or ""),
+                "speaker": str(cand_req.get("speaker") or ""),
+                "source_id": cand_src,
+                "anchor_id": cand_anc,
+                "source_text": _ref_snippet(cand_src, menu, novel),
+                "anchor_text": _ref_snippet(cand_anc, menu, novel),
+            }
+            if cand_pstatus in ("duplicate_same", "duplicate_conflict"):
+                after_add["pick_status"] = cand_pstatus
+                after_add["conflict_sources"] = list(cand_conflicts)
+            findings.append({
+                "kind": "requirement_added",
+                "reasons": ["requirement_added"],
+                "fact_id": fid,
+                "requirement_id": rid,
+                "before": {},
+                "after": after_add,
+            })
+    for fid, cand_fact in cand_facts.items():
+        if fid in base_facts:
+            continue
+        findings.append({
+            "kind": "fact_added",
+            "reasons": ["fact_added"],
+            "fact_id": fid,
+            "requirement_id": "",
+            "before": {},
+            "after": {"claim": str(cand_fact.get("claim") or "")},
+        })
     # Detect newly added fatal victims, anonymous->named resolutions, and
     # substantive changes to valid death evidence/event bindings.
     base_fatals = [
@@ -3970,14 +4443,8 @@ def build_revision_diff_evidence(
         return []
     base_ver = stage1_contract_version(baseline_stage1)
     cand_ver = stage1_contract_version(candidate_stage1)
-    base_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(baseline_stage1.get("voice_picks")) if isinstance(p, dict)
-    }
-    cand_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(candidate_stage1.get("voice_picks")) if isinstance(p, dict)
-    }
+    base_pick_index = _index_voice_picks(baseline_stage1)
+    cand_pick_index = _index_voice_picks(candidate_stage1)
     base_facts = {
         str(f.get("id") or ""): f for f in _seq(baseline_stage1.get("facts")) if isinstance(f, dict)
     }
@@ -4024,58 +4491,86 @@ def build_revision_diff_evidence(
         }
         for rid, cand_req in cand_reqs.items():
             base_req = base_reqs.get(rid)
-            cand_src, cand_anc = _effective_req_refs(cand_req, cand_pick_src, cand_ver)
+            cand_src, cand_anc, cand_pstatus, cand_conflicts = _effective_pick_state(
+                cand_req, cand_pick_index, cand_ver,
+            )
             if base_req is None:
+                after_add = {
+                    "statement": str(cand_req.get("statement") or ""),
+                    "delivery": str(cand_req.get("delivery") or ""),
+                    "speaker": str(cand_req.get("speaker") or ""),
+                    "source_id": cand_src,
+                    "anchor_id": cand_anc,
+                    "source_text": _ref_snippet(cand_src, menu, novel),
+                    "anchor_text": _ref_snippet(cand_anc, menu, novel),
+                }
+                if cand_pstatus in ("duplicate_same", "duplicate_conflict"):
+                    after_add["pick_status"] = cand_pstatus
+                    after_add["conflict_sources"] = list(cand_conflicts)
                 diffs.append({
                     "kind": "requirement_added",
                     "fact_id": fid,
                     "requirement_id": rid,
                     "before": None,
-                    "after": {
-                        "statement": str(cand_req.get("statement") or ""),
-                        "delivery": str(cand_req.get("delivery") or ""),
-                        "speaker": str(cand_req.get("speaker") or ""),
-                        "source_id": cand_src,
-                        "anchor_id": cand_anc,
-                        "source_text": _ref_snippet(cand_src, menu, novel),
-                        "anchor_text": _ref_snippet(cand_anc, menu, novel),
-                    },
+                    "after": after_add,
                 })
                 continue
-            base_src, base_anc = _effective_req_refs(base_req, base_pick_src, base_ver)
+            base_src, base_anc, base_pstatus, base_conflicts = _effective_pick_state(
+                base_req, base_pick_index, base_ver,
+            )
             changed = _requirement_field_diffs(base_req, cand_req)
-            if base_src != cand_src and "source_id" not in changed:
+            pick_changed = (
+                (base_pstatus, base_src, base_conflicts)
+                != (cand_pstatus, cand_src, cand_conflicts)
+            )
+            if pick_changed and "source_id" not in changed:
                 changed.append("source_id")
             if base_anc != cand_anc and "anchor_id" not in changed:
                 changed.append("anchor_id")
             if changed:
+                before_mod = {
+                    "statement": str(base_req.get("statement") or ""),
+                    "delivery": str(base_req.get("delivery") or ""),
+                    "speaker": str(base_req.get("speaker") or ""),
+                    "source_id": base_src,
+                    "anchor_id": base_anc,
+                    "source_text": _ref_snippet(base_src, menu, novel),
+                    "anchor_text": _ref_snippet(base_anc, menu, novel),
+                }
+                after_mod = {
+                    "statement": str(cand_req.get("statement") or ""),
+                    "delivery": str(cand_req.get("delivery") or ""),
+                    "speaker": str(cand_req.get("speaker") or ""),
+                    "source_id": cand_src,
+                    "anchor_id": cand_anc,
+                    "source_text": _ref_snippet(cand_src, menu, novel),
+                    "anchor_text": _ref_snippet(cand_anc, menu, novel),
+                }
+                if base_pstatus in ("duplicate_same", "duplicate_conflict") or cand_pstatus in ("duplicate_same", "duplicate_conflict"):
+                    before_mod["pick_status"] = base_pstatus
+                    after_mod["pick_status"] = cand_pstatus
+                    if base_conflicts:
+                        before_mod["conflict_sources"] = list(base_conflicts)
+                    if cand_conflicts:
+                        after_mod["conflict_sources"] = list(cand_conflicts)
                 diffs.append({
                     "kind": "requirement_modified",
                     "fact_id": fid,
                     "requirement_id": rid,
                     "changed_fields": sorted(set(changed)),
-                    "before": {
-                        "statement": str(base_req.get("statement") or ""),
-                        "delivery": str(base_req.get("delivery") or ""),
-                        "speaker": str(base_req.get("speaker") or ""),
-                        "source_id": base_src,
-                        "anchor_id": base_anc,
-                        "source_text": _ref_snippet(base_src, menu, novel),
-                        "anchor_text": _ref_snippet(base_anc, menu, novel),
-                    },
-                    "after": {
-                        "statement": str(cand_req.get("statement") or ""),
-                        "delivery": str(cand_req.get("delivery") or ""),
-                        "speaker": str(cand_req.get("speaker") or ""),
-                        "source_id": cand_src,
-                        "anchor_id": cand_anc,
-                        "source_text": _ref_snippet(cand_src, menu, novel),
-                        "anchor_text": _ref_snippet(cand_anc, menu, novel),
-                    },
+                    "before": before_mod,
+                    "after": after_mod,
                 })
     for entry in lineage or ():
         if isinstance(entry, dict) and entry.get("op") in ("split", "merge", "replace"):
-            diffs.append({"kind": "lineage_transition", **entry})
+            diffs.append({
+                "kind": "lineage_transition",
+                "fact_id": str(entry.get("fact_id") or ""),
+                "op": str(entry.get("op") or ""),
+                "from_ids": list(entry.get("from_ids") or ()),
+                "to_ids": list(entry.get("to_ids") or ()),
+                "reason": str(entry.get("reason") or ""),
+            })
     base_fatals_list = [fv for fv in _seq(baseline_stage1.get("fatal_victims")) if isinstance(fv, dict)]
     cand_fatals_list = [fv for fv in _seq(candidate_stage1.get("fatal_victims")) if isinstance(fv, dict)]
     if base_fatals_list != cand_fatals_list:
@@ -4530,6 +5025,175 @@ def _guard_fatal_victims(
             )
 
 
+def _mixed_quote_split(base, targets, problems, version, before, after):
+    """Prove a two-piece action/quote repair without relying on distance or ids."""
+    if len(targets) != 2 or base.get("delivery") not in {"spoken", "inner_monologue"}:
+        return False
+    visual, voice = sorted(targets, key=lambda q: q.get("delivery") != VISUAL)
+    if (visual.get("delivery") != VISUAL or visual.get("speaker")
+            or voice.get("delivery") != "spoken" or not base.get("speaker")
+            or voice.get("speaker") != base["speaker"]):
+        return False
+    a, b = visual.get("statement"), voice.get("statement")
+    if not a or not b or base.get("statement") not in (a + b, b + a):
+        return False
+    old, anchor, status, _ = _effective_pick_state(base, before, version)
+    pick, mark, state, _ = _effective_pick_state(voice, after, version)
+    src, vis, _, _ = _effective_pick_state(visual, after, version)
+    if (status != "unique" or state != "unique" or not anchor or not pick
+            or vis != anchor or (src and src != anchor) or pick != mark or pick == anchor):
+        return False
+    for problem in problems:
+        ev = problem.get("evidence") or {}
+        if (not problem.get("structured_target_verified") or ev.get("requirement_id") != base["id"]
+                or ev.get("anchor_ref") != anchor or ev.get("selected_ref") != old
+                or ev.get("anchor_outside_quote") is not True):
+            continue
+        if problem["code"] == "voice_quote_missing" and old == anchor and ev.get("quote_candidates_in_fact") == [pick]:
+            return True
+        if problem["code"] == "voice_missing_anchor" and old == pick:
+            return True
+    return False
+
+
+def _infer_verifiable_retry_split_mapping(
+    fid: str,
+    base_fact: dict,
+    cand_fact: dict,
+    base_reqs_map: dict,
+    cand_reqs_map: dict,
+    *,
+    permissions: dict,
+    contract_version: str,
+    base_pick_index: dict[str, dict],
+    cand_pick_index: dict[str, dict],
+    blocking,
+    menu=None,
+) -> tuple[set[str], set[str], dict[str, str]]:
+    """Establish a deterministic, unambiguous source->target split map in full-draft retry.
+
+    In ``guard_full_stage1_retry`` (``use_local=False``), the model is constrained
+    by ``FACT_SCHEMA`` which has no ``requirement_transitions`` field.  An added
+    requirement is accepted ONLY if it can be uniquely and verifiably attributed
+    to a modified original requirement in ``fid`` that holds split/rewrite
+    authorization.  Returns ``(mapped_new_rids, split_source_rids, source_map)``
+    where ``source_map`` binds every inferred new requirement to the single
+    original requirement it was split from (used for field-level authorization).
+    """
+    added_rids = [rid for rid in cand_reqs_map if rid not in base_reqs_map]
+    if not added_rids:
+        return set(), set(), {}
+    split_ops = {"resplit_affected_requirements", "rewrite_affected_facts"}
+    modified_sources: list[str] = []
+    for rid, base_req in base_reqs_map.items():
+        perm_ops = {str(op) for op in (((permissions.get(rid) or {}).get("ops")) or ())}
+        if not (perm_ops & split_ops):
+            continue
+        cand_req = cand_reqs_map.get(rid)
+        if cand_req is None:
+            continue
+        diffs = _requirement_effective_field_diffs(
+            base_req, cand_req,
+            contract_version=contract_version,
+            base_pick_index=base_pick_index,
+            cand_pick_index=cand_pick_index,
+        )
+        if diffs:
+            modified_sources.append(rid)
+    if not modified_sources:
+        return set(), set(), {}
+    def refs(req, index):
+        src, anc, status, _ = _effective_pick_state(req, index, contract_version)
+        if req.get("delivery") != VISUAL and status != "unique":
+            return set()
+        return {src, anc} - {""}
+
+    def overlaps(a, b):
+        return a == b or (a in spans and b in spans
+            and max(spans[a][0], spans[b][0]) < min(spans[a][1], spans[b][1]))
+
+    spans = menu or {}
+    origins = {rid: refs(q, base_pick_index) for rid, q in base_reqs_map.items()}
+    original = base_fact.get("source_ids") or ()
+    current = cand_fact.get("source_ids") or ()
+
+    quotes = {ev["requirement_id"]: ev["anchor_quote_span"] for p in blocking
+              if p.get("structured_target_verified") and (ev := p.get("evidence"))
+              and ev.get("requirement_id") and ev.get("anchor_quote_span")}
+
+    def belongs(piece, src, mixed):
+        selected = refs(cand_reqs_map[piece], cand_pick_index)
+        if not selected or not origins[src] or not selected <= spans.keys():
+            return False
+        for ref in selected:
+            if not all(any(_span_covers(s, ref, spans) for s in pool) for pool in (original, current)):
+                return False
+            if any(overlaps(ref, other) for rid, owned in origins.items() if rid != src
+                   for other in owned if other not in origins[src]):
+                return False
+            if mixed or any(_span_covers(s, ref, spans) for s in origins[src]):
+                continue
+            # A contiguous excerpt must be inside the same quoted utterance.
+            quote = quotes.get(src)
+            if not (quote and quote[0] <= spans[ref][0] < spans[ref][1] <= quote[1]
+                    and cand_reqs_map[piece].get("speaker") in ("", base_reqs_map[src].get("speaker"))
+                    and any(s in spans and quote[0] <= spans[s][0] < spans[s][1] <= quote[1]
+                            and (spans[s][1] == spans[ref][0] or spans[ref][1] == spans[s][0])
+                            for s in origins[src])):
+                return False
+        return True
+
+    source_map = {}
+    for rid in added_rids:
+        matches = []
+        for src in modified_sources:
+            mixed = _mixed_quote_split(
+                base_reqs_map[src], [cand_reqs_map[src], cand_reqs_map[rid]],
+                blocking, contract_version, base_pick_index, cand_pick_index,
+            )
+            if belongs(rid, src, mixed) and belongs(src, src, mixed):
+                matches.append(src)
+        if len(matches) == 1:
+            source_map[rid] = matches[0]
+    for src in set(source_map.values()):
+        group = [src] + [rid for rid, owner in source_map.items() if owner == src]
+        if len(group) > 2 and not all(belongs(rid, src, False) for rid in group):
+            return set(), set(), {}
+    return set(source_map), set(source_map.values()), source_map
+
+
+def _guard_split_group(base_req, target_reqs, fields, contract_version,
+                       base_pick_index, cand_pick_index, path):
+    if (base_req.get("delivery") != VISUAL
+            and target_reqs
+            and all(req.get("delivery") == VISUAL for req in target_reqs)):
+        raise LocalRevisionError(
+            "local_revision_out_of_scope", path,
+            f"split 禁止将有声音义务 {base_req['id']} 拆成纯 visual 空壳",
+        )
+    split_fields = set(fields) | {"statement"}
+    for target_req in target_reqs:
+        diffs = _requirement_effective_field_diffs(
+            base_req, target_req,
+            contract_version=contract_version,
+            base_pick_index=base_pick_index,
+            cand_pick_index=cand_pick_index,
+        )
+        piece_fields = set(split_fields)
+        if (target_req.get("delivery") == VISUAL
+                and not str(target_req.get("speaker") or "")):
+            # Companion visual split piece (at least one vocal piece is
+            # already guaranteed above; semantic review remains mandatory).
+            piece_fields |= {"delivery", "speaker"}
+        forbidden = [key for key in diffs if key not in piece_fields]
+        if forbidden:
+            raise LocalRevisionError(
+                "local_revision_out_of_scope", path,
+                f"split 目标义务 {target_req.get('id')} 字段级授权为 "
+                f"{sorted(piece_fields) or '无'}，禁止改动 {sorted(set(forbidden))}",
+            )
+
+
 def _guard_added_requirements(
     fid: str,
     base_reqs_map: dict,
@@ -4539,15 +5203,24 @@ def _guard_added_requirements(
     cand_pick_src: dict,
     allow_add: bool,
     semantic_reverify_available: bool,
+    allowed_new_rids: set[str] | None = None,
+    transitions_supported: bool = True,
+    add_reject_reason: str | None = None,
 ) -> None:
-    """Unified added-requirement guard: authorization -> shell checks -> semantic gate."""
+    """Unified added-requirement guard: authorization -> shell checks -> semantic gate -> explicit lineage.
+
+    ``transitions_supported`` tells the guard whether the current entry point can
+    carry an explicit ``requirement_transitions`` payload.  The full-draft retry
+    path is schema-bound to ``FACT_SCHEMA`` (no ``requirement_transitions`` field),
+    so it must never ask the model to declare a field it cannot emit.
+    """
     added_rids = [rid for rid in cand_reqs_map if rid not in base_reqs_map]
     if not added_rids:
         return
     if not allow_add:
         raise LocalRevisionError(
             "local_revision_out_of_scope", f"facts[{fid}]",
-            f"事实 {fid} 当前问题动作未授权新增义务 {added_rids}",
+            add_reject_reason or f"事实 {fid} 当前问题动作未授权新增义务 {added_rids}",
         )
     if (any(q.get("delivery") != VISUAL for q in base_reqs_map.values())
             and all(q.get("delivery") == VISUAL for q in cand_reqs_map.values())):
@@ -4573,10 +5246,38 @@ def _guard_added_requirements(
             "local_revision_out_of_scope", f"facts[{fid}]",
             f"新增义务 {duplicated} 与既有/新增义务完全重复，视为重复空壳",
         )
+    allowed_new = set(allowed_new_rids or ())
+    unmapped = [rid for rid in added_rids if rid not in allowed_new]
     if not semantic_reverify_available:
+        if not unmapped:
+            reason = "新增义务需要独立语义复核，当前语义复核未启用或配额已耗尽，禁止静默放行"
+        elif transitions_supported:
+            reason = (
+                "新增义务缺少 requirement_transitions 且当前语义复核未启用或配额已耗尽，"
+                "禁止静默放行"
+            )
+        else:
+            reason = (
+                "新增义务缺少可验证的来源映射且当前语义复核未启用或配额已耗尽，"
+                "禁止静默放行"
+            )
         raise LocalRevisionError(
-            "local_revision_semantic_reverify_required", f"facts[{fid}]",
-            "新增义务缺少 requirement_transitions 且当前语义复核未启用或配额已耗尽，禁止静默放行",
+            "local_revision_semantic_reverify_required", f"facts[{fid}]", reason,
+        )
+    if unmapped:
+        if transitions_supported:
+            reason = (
+                f"完整回答新增义务 {unmapped} 缺少可验证的 requirement_transitions 原始义务来源映射；"
+                "新增或拆分义务须显式声明 requirement_transitions（split/merge/replace）"
+            )
+        else:
+            reason = (
+                f"整稿重试新增义务 {unmapped} 未获可验证的来源授权；"
+                "该模式载荷（FACT_SCHEMA）无义务流转声明字段，"
+                "请在既有义务上原地修正，或改用局部修订通道显式声明义务流转（split/merge/replace）"
+            )
+        raise LocalRevisionError(
+            "local_revision_out_of_scope", f"facts[{fid}]", reason,
         )
 
 
@@ -4594,6 +5295,7 @@ def guard_full_stage1_answer(
     fact_permissions=None,
     semantic_reverify_available: bool = False,
     fatal_permissions=None,
+    requirement_transitions=None,
     menu=None,
     novel=None,
 ) -> dict:
@@ -4700,14 +5402,44 @@ def guard_full_stage1_answer(
             "local_revision_protected_mutated", "voice_picks",
             "受保护义务的 voice_picks 被改动或删除",
         )
-    base_pick_src_all = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in baseline_stage1.get("voice_picks") or () if isinstance(p, dict)
-    }
+    base_pick_index_all = _index_voice_picks(baseline_stage1)
+    cand_pick_index_all = _index_voice_picks(candidate)
     cand_pick_src_all = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in candidate.get("voice_picks") or () if isinstance(p, dict)
+        rid: (entry["unique_source"] if entry["status"] == "unique" else tuple(sorted(entry["sources"])))
+        for rid, entry in cand_pick_index_all.items()
     }
+    def _answer_allowed_fields(rid: str) -> set[str]:
+        return _resolve_target_fields(
+            target_permissions, rid, restricted=restricted, ops=ops,
+            fallback_fields=fallback_fields, target_set=target_set,
+        )
+    allowed_new_by_fact: dict[str, set[str]] = {}
+    split_target_ids: set[str] = set()
+    if requirement_transitions is not None:
+        valid_transitions = _validate_requirement_transitions_shape(requirement_transitions)
+        _ans_lineage, _ans_seen_targets, allowed_new_by_fact = _audit_requirement_lineage(
+            valid_transitions,
+            facts_by_id=base_facts,
+            cand_facts_by_id=cand_facts,
+            fact_by_req=fact_by_req,
+            reqs_by_fact=reqs_by_fact,
+            affected=sorted(affected),
+            affected_set=affected,
+            protected_facts=protected_facts,
+            protected_reqs=protected_reqs,
+            contract_version=contract_version,
+            base_pick_index=base_pick_index_all,
+            cand_pick_index=cand_pick_index_all,
+            restricted=restricted,
+            ops=ops,
+            target_set=target_set,
+            target_permissions=target_permissions,
+            fact_permissions=fact_permissions,
+            allowed_fields_fn=_answer_allowed_fields,
+        )
+        for entry in _ans_lineage:
+            if entry.get("op") == "split":
+                split_target_ids.update(entry.get("to_ids") or ())
     for fid in affected:
         base_fact = base_facts.get(fid)
         cand_fact = cand_facts.get(fid)
@@ -4737,6 +5469,8 @@ def guard_full_stage1_answer(
             cand_pick_src=cand_pick_src_all,
             allow_add=(not restricted) or fact_perm["full_rewrite"] or fact_perm["allow_split"],
             semantic_reverify_available=semantic_reverify_available,
+            allowed_new_rids=allowed_new_by_fact.get(fid, set()),
+            transitions_supported=requirement_transitions is not None,
         )
         if target_permissions is not None:
             for rid in base_rids:
@@ -4744,17 +5478,17 @@ def guard_full_stage1_answer(
                 cand_req = cand_reqs.get(rid)
                 if base_req is None or cand_req is None:
                     continue
-                changed = _requirement_field_diffs(base_req, cand_req)
-                if (contract_version != "v2.1"
-                        and base_pick_src_all.get(rid) != cand_pick_src_all.get(rid)
-                        and (rid in base_pick_src_all or rid in cand_pick_src_all)):
-                    changed.append("source_id")
+                changed = _requirement_effective_field_diffs(
+                    base_req, cand_req,
+                    contract_version=contract_version,
+                    base_pick_index=base_pick_index_all,
+                    cand_pick_index=cand_pick_index_all,
+                )
                 if not changed:
                     continue
-                allowed_fields = _resolve_target_fields(
-                    target_permissions, rid, restricted=restricted, ops=ops,
-                    fallback_fields=fallback_fields, target_set=target_set,
-                )
+                allowed_fields = _answer_allowed_fields(rid)
+                if rid in split_target_ids:
+                    allowed_fields = set(allowed_fields) | {"statement"}
                 forbidden = [key for key in changed if key not in allowed_fields]
                 if forbidden:
                     raise LocalRevisionError(
@@ -4936,6 +5670,7 @@ def guard_full_stage1_retry(
     *,
     problems,
     semantic_reverify_available: bool = False,
+    requirement_transitions=None,
     menu=None,
     novel=None,
 ) -> dict:
@@ -4971,6 +5706,8 @@ def guard_full_stage1_retry(
     )
     resolvable = bool(scope.get("resolvable", True))
     blocking_codes = {str(p.get("code") or "") for p in blocking if isinstance(p, dict)}
+    if blocking_codes == {"plan_no_dialogue_lines"}:
+        any_full_rewrite = False
     base_facts = {
         str(f.get("id") or ""): f for f in _seq(baseline_stage1.get("facts")) if isinstance(f, dict)
     }
@@ -5083,14 +5820,53 @@ def guard_full_stage1_retry(
         menu=menu, novel=novel,
     )
 
-    base_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(baseline_stage1.get("voice_picks")) if isinstance(p, dict)
-    }
+    base_pick_index = _index_voice_picks(baseline_stage1)
+    cand_pick_index = _index_voice_picks(candidate)
     cand_pick_src = {
-        str(p.get("requirement_id") or ""): str(p.get("source_id") or "")
-        for p in _seq(candidate.get("voice_picks")) if isinstance(p, dict)
+        rid: (entry["unique_source"] if entry["status"] == "unique" else tuple(sorted(entry["sources"])))
+        for rid, entry in cand_pick_index.items()
     }
+    fact_by_req_retry, reqs_by_fact_retry, _ = _fact_req_maps(baseline_stage1)
+    retry_allowed_new_by_fact: dict[str, set[str]] = {}
+    retry_split_target_ids: set[str] = set()
+    if requirement_transitions is not None:
+        valid_retry_trans = _validate_requirement_transitions_shape(requirement_transitions)
+        retry_affected = (
+            list(scope.get("affected_fact_ids") or ())
+            if resolvable else list(base_facts.keys())
+        )
+        retry_protected_facts = set(scope.get("protected_fact_ids") or ()) if resolvable else set()
+        retry_protected_reqs = set(scope.get("protected_req_ids") or ()) if resolvable else set()
+        def _retry_allowed_fields(rid: str) -> set[str]:
+            if resolvable:
+                return _resolve_target_fields(
+                    permissions, rid, restricted=True, ops=ops_scope,
+                    fallback_fields=set(), target_set=None,
+                )
+            return set(_ALL_REQUIREMENT_FIELDS)
+        _r_lineage, _r_seen, retry_allowed_new_by_fact = _audit_requirement_lineage(
+            valid_retry_trans,
+            facts_by_id=base_facts,
+            cand_facts_by_id=cand_facts,
+            fact_by_req=fact_by_req_retry,
+            reqs_by_fact=reqs_by_fact_retry,
+            affected=retry_affected,
+            affected_set=set(retry_affected),
+            protected_facts=retry_protected_facts,
+            protected_reqs=retry_protected_reqs,
+            contract_version=contract_version,
+            base_pick_index=base_pick_index,
+            cand_pick_index=cand_pick_index,
+            restricted=True,
+            ops=ops_scope,
+            target_set=set(permissions) if resolvable else None,
+            target_permissions=permissions if resolvable else None,
+            fact_permissions=fact_permissions if resolvable else None,
+            allowed_fields_fn=_retry_allowed_fields,
+        )
+        for entry in _r_lineage:
+            if entry.get("op") == "split":
+                retry_split_target_ids.update(entry.get("to_ids") or ())
 
     if resolvable:
         for fid in scope.get("protected_fact_ids") or ():
@@ -5149,26 +5925,62 @@ def guard_full_stage1_retry(
                         "local_revision_out_of_scope", f"facts[{fid}].source_ids",
                         f"事实 {fid} 当前问题动作 {sorted(fact_ops)} 未授权增补来源",
                     )
+            fact_allowed_new = set(retry_allowed_new_by_fact.get(fid, set()))
+            fact_split_targets = set(retry_split_target_ids)
+            inferred_source_map: dict[str, str] = {}
+            if requirement_transitions is None and any(
+                rid not in base_reqs_map for rid in cand_reqs_map
+            ):
+                inferred_new, inferred_sources, inferred_source_map = (
+                    _infer_verifiable_retry_split_mapping(
+                        fid, base_fact, cand_fact, base_reqs_map, cand_reqs_map,
+                        permissions=permissions,
+                        contract_version=contract_version,
+                        base_pick_index=base_pick_index,
+                        cand_pick_index=cand_pick_index,
+                        menu=menu, blocking=blocking,
+                    )
+                )
+                fact_allowed_new.update(inferred_new)
+                fact_split_targets.update(inferred_sources)
             _guard_added_requirements(
                 fid, base_reqs_map, cand_reqs_map,
                 contract_version=contract_version,
                 cand_pick_src=cand_pick_src,
                 allow_add=fact_perm["full_rewrite"] or fact_perm["allow_split"],
                 semantic_reverify_available=semantic_reverify_available,
+                allowed_new_rids=fact_allowed_new,
+                transitions_supported=requirement_transitions is not None,
             )
+            for src in sorted(set(inferred_source_map.values())):
+                pieces = [src] + [k for k, owner in inferred_source_map.items() if owner == src]
+                fields = _resolve_target_fields(
+                    permissions, src, restricted=True, ops=ops_scope, fallback_fields=set(), target_set=None,
+                )
+                targets = [cand_reqs_map[k] for k in pieces]
+                if _mixed_quote_split(base_reqs_map[src], targets, blocking, contract_version,
+                                      base_pick_index, cand_pick_index):
+                    fields |= {"delivery"}
+                _guard_split_group(
+                    base_reqs_map[src], targets, fields,
+                    contract_version, base_pick_index, cand_pick_index, f"facts[{fid}].requirements[{src}]",
+                )
             for rid, base_req in base_reqs_map.items():
                 cand_req = cand_reqs_map.get(rid) or {}
-                changed = _requirement_field_diffs(base_req, cand_req)
-                if (contract_version != "v2.1"
-                        and base_pick_src.get(rid) != cand_pick_src.get(rid)
-                        and (rid in base_pick_src or rid in cand_pick_src)):
-                    changed.append("source_id")
+                changed = _requirement_effective_field_diffs(
+                    base_req, cand_req,
+                    contract_version=contract_version,
+                    base_pick_index=base_pick_index,
+                    cand_pick_index=cand_pick_index,
+                )
                 if not changed:
                     continue
                 allowed_fields = _resolve_target_fields(
                     permissions, rid, restricted=True, ops=ops_scope,
                     fallback_fields=set(), target_set=None,
                 )
+                if rid in fact_split_targets:
+                    continue  # All pieces already checked together, including the retained id.
                 if ("delivery" not in allowed_fields
                         and base_req.get("delivery") in ("spoken", "inner_monologue")
                         and cand_req.get("delivery") in ("spoken", "inner_monologue")
@@ -5192,6 +6004,7 @@ def guard_full_stage1_retry(
         chapter_add_only = (
             "fact_omits_key_plot" in blocking_codes and "add_missing_facts" in ops_scope
         )
+        dialogue_changes = 0
         for fid, base_fact in base_facts.items():
             cand_fact = cand_facts.get(fid) or {}
             base_reqs_map = {
@@ -5244,20 +6057,85 @@ def guard_full_stage1_retry(
                         "local_revision_out_of_scope", f"facts[{fid}].claim",
                         f"事实 {fid} 的既有 claim 在整稿重试中被清空",
                     )
+            # Chapter-level, unlocalizable problems: the model may only open the
+            # minimal fields required to fix that specific chapter-level problem.
+            # Added obligations must be attributable to an authority that this
+            # entry point can actually verify, otherwise `allow_add` would be a
+            # dead branch and the feedback would demand a field the payload
+            # schema (FACT_SCHEMA) cannot carry.
+            added_rids = [rid for rid in cand_reqs_map if rid not in base_reqs_map]
+            allowed_new = set(retry_allowed_new_by_fact.get(fid, set()))
+            if no_dialogue_only:
+                dialogue_changes += len(upgraded_rids) + len(added_rids)
+                if dialogue_changes > 1:
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope", f"facts[{fid}]",
+                        "plan_no_dialogue_lines 全章仅允许升级或新增一条对白义务",
+                    )
+            if added_rids and no_dialogue_only:
+                # `plan_no_dialogue_lines` may be repaired by restoring dialogue:
+                # either upgrade an existing silent obligation in place, or add
+                # exactly one spoken obligation inside the fact's own sources
+                # (quote validity itself stays with the pick diagnostics).
+                base_source_set = {
+                    str(s) for s in _seq(base_fact.get("source_ids"))
+                    if isinstance(s, str) and s.strip()
+                }
+                has_spoken = any(
+                    str(req.get("delivery") or "") == "spoken"
+                    for req in base_reqs_map.values()
+                )
+                if not has_spoken and base_source_set:
+                    for rid in added_rids:
+                        cand_req = cand_reqs_map[rid]
+                        if str(cand_req.get("delivery") or "") != "spoken":
+                            continue
+                        new_src, new_anc, _, _ = _effective_pick_state(
+                            cand_req, cand_pick_index, contract_version,
+                        )
+                        new_ref = new_src or new_anc
+                        if not new_ref:
+                            continue
+                        if new_ref in base_source_set or (
+                            isinstance(menu, dict) and menu
+                            and any(_span_covers(fs, new_ref, menu) for fs in base_source_set)
+                        ):
+                            allowed_new.add(rid)
+            elif added_rids and any_full_rewrite:
+                # Fact-level rewrite authority covers the whole requirement set.
+                allowed_new.update(added_rids)
+            if added_rids and not allowed_new:
+                if no_dialogue_only:
+                    add_reject_reason = (
+                        f"plan_no_dialogue_lines 下仅允许在事实 {fid} 既有来源内新增一条 "
+                        "spoken 义务（delivery=spoken、speaker 须在角色名册内），"
+                        "其余新增义务未授权；请改为对既有旁白义务原地升级 delivery"
+                    )
+                else:
+                    add_reject_reason = (
+                        f"章级问题无法定位具体事实时既有事实 {fid} 的义务默认受保护，"
+                        f"禁止新增义务 {added_rids}；请在既有义务上原地修正"
+                    )
+            else:
+                add_reject_reason = None
             _guard_added_requirements(
                 fid, base_reqs_map, cand_reqs_map,
                 contract_version=contract_version,
                 cand_pick_src=cand_pick_src,
-                allow_add=bool(no_dialogue_only or any_full_rewrite),
+                allow_add=bool(allowed_new),
                 semantic_reverify_available=semantic_reverify_available,
+                allowed_new_rids=allowed_new,
+                transitions_supported=requirement_transitions is not None,
+                add_reject_reason=add_reject_reason,
             )
             for rid, base_req in base_reqs_map.items():
                 cand_req = cand_reqs_map.get(rid) or {}
-                changed = _requirement_field_diffs(base_req, cand_req)
-                if (contract_version != "v2.1"
-                        and base_pick_src.get(rid) != cand_pick_src.get(rid)
-                        and (rid in base_pick_src or rid in cand_pick_src)):
-                    changed.append("source_id")
+                changed = _requirement_effective_field_diffs(
+                    base_req, cand_req,
+                    contract_version=contract_version,
+                    base_pick_index=base_pick_index,
+                    cand_pick_index=cand_pick_index,
+                )
                 if not changed:
                     continue
                 if not any_full_rewrite:
@@ -5298,6 +6176,10 @@ def guard_full_stage1_retry(
                             "local_revision_out_of_scope", f"facts[{fid}].requirements[{rid}]",
                             f"义务 {rid} 不得从 {base_delivery} 降级为 visual 删去声音表达",
                         )
+        if dialogue_changes and not semantic_reverify_available:
+            raise LocalRevisionError(
+                "local_revision_semantic_reverify_required", "facts", "对白升级需要独立语义复核",
+            )
 
     return candidate
 
@@ -5335,6 +6217,43 @@ def _attribution_entry(problem: dict, data: dict | None = None) -> dict:
         "reason": str((problem or {}).get("reason") or (problem or {}).get("detail") or ""),
         "refs": extract_stable_refs(problem if isinstance(problem, dict) else {}, data),
     }
+
+
+_MASKABLE_PICK_DEFECTS = frozenset({
+    "voice_quote_missing", "voice_missing_anchor",
+    "voice_owner_mismatch", "voice_outside_fact",
+})
+
+
+def _masked_by_resolved_conflict(
+    clone_problem: dict, baseline_problems, baseline_stage1: dict | None,
+) -> bool:
+    """Require an unchanged conflict context and the retained pick’s own prior defect."""
+    code = str((clone_problem or {}).get("code") or "")
+    if code not in _MASKABLE_PICK_DEFECTS:
+        return False
+    evidence = clone_problem.get("evidence") if isinstance(clone_problem.get("evidence"), dict) else {}
+    selected_ref = str(evidence.get("selected_ref") or "")
+    if not selected_ref:
+        return False
+    clone_refs = extract_stable_refs(clone_problem, baseline_stage1)
+    clone_rids = {str(x) for x in (clone_refs.get("requirement_ids") or ())}
+    if not clone_rids:
+        return False
+    if len(clone_rids) != 1 or not evidence.get("single_pick_context"):
+        return False
+    uid = next(iter(clone_rids))
+    for base in baseline_problems or ():
+        if base.get("code") != "invalid_requirement_ref":
+            continue
+        ev = base.get("evidence") or {}
+        defects = ev.get("candidate_defects") or {}
+        if (ev.get("requirement_id") == uid and ev.get("pick_status") == "duplicate_conflict"
+                and ev.get("conflict_context") == evidence["single_pick_context"]
+                and set(defects) == set(ev.get("conflict_sources") or ())
+                and all(defects.values()) and code in defects.get(selected_ref, ())):
+            return True
+    return False
 
 
 def adoption_decision(
@@ -5427,6 +6346,14 @@ def adoption_decision(
     for sig, problem in clone_by_sig.items():
         if sig in baseline_sigs:
             attribution["preexisting"].append(_attribution_entry(problem, baseline_stage1))
+            continue
+        if _masked_by_resolved_conflict(problem, baseline_probs, baseline_stage1):
+            # Base defect that the resolved duplicate conflict had masked: it is
+            # provably pre-existing, so it must not block the adoption (the next
+            # round re-exposes it with the matching field authority).
+            attribution["preexisting_exposed"].append(
+                _attribution_entry(problem, baseline_stage1)
+            )
             continue
         if baseline_verifier is not None:
             if verifier_failed or verifier_sigs is None:

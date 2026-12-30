@@ -285,8 +285,33 @@ def _problem(code: str, path: str, reason: str, **extra: Any) -> dict:
     }
     rec.update(extra)
     excerpt = getattr(reason, "source_excerpt", "")
-    if excerpt and "evidence" not in rec:
-        rec["evidence"] = {"source_excerpt": str(excerpt)}
+    sem_fact_id = str(getattr(reason, "fact_id", "") or "").strip()
+    sem_req_id = str(getattr(reason, "requirement_id", "") or "").strip()
+    sem_req_ids = tuple(str(x).strip() for x in (getattr(reason, "requirement_ids", ()) or ()) if str(x).strip())
+    sem_dim = str(getattr(reason, "dimension", "") or "").strip()
+    if excerpt or sem_fact_id or sem_req_id or sem_req_ids or sem_dim:
+        ev = dict(rec.get("evidence") or {})
+        if excerpt and "source_excerpt" not in ev:
+            ev["source_excerpt"] = str(excerpt)
+        if sem_fact_id and "fact_id" not in ev:
+            ev["fact_id"] = sem_fact_id
+        if sem_req_id and "requirement_id" not in ev:
+            ev["requirement_id"] = sem_req_id
+        if sem_req_ids and "requirement_ids" not in ev:
+            ev["requirement_ids"] = list(sem_req_ids)
+        if sem_dim and "dimension" not in ev:
+            ev["dimension"] = sem_dim
+        rec["evidence"] = ev
+    if (sem_req_ids or sem_req_id or sem_fact_id) and "target_refs" not in rec:
+        trefs: dict[str, list[str]] = {}
+        if sem_req_ids:
+            trefs["requirement_ids"] = list(dict.fromkeys(sem_req_ids))
+        elif sem_req_id:
+            trefs["requirement_ids"] = [sem_req_id]
+        elif sem_fact_id:
+            trefs["fact_ids"] = [sem_fact_id]
+        rec["target_refs"] = trefs
+        rec["structured_target_verified"] = True
     from step01_script_gen import plan_voice_revision as pvr
     return pvr.enrich_problem(rec)
 
@@ -457,12 +482,36 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
                 last = best
             if last == right:
                 break
+        # Append one disjoint alternative pair without renumbering existing excerpts.
+        if legacy or len(commas) < 2 or any(a < right and b > left for a, b in quote_spans):
+            return
+        first = choices.get(f"@{group}.1")
+        if not first or first[0] != left:
+            return
+        gaps = [(a, b) for a, b in zip(commas, commas[1:]) if b <= first[1]]
+        for a, b in sorted(gaps, key=lambda pair: pair[1] - pair[0]):
+            if not norm_carrier_text(novel[a + 1:b]):
+                continue
+            best = b
+            for end in ends:
+                if end <= b:
+                    continue
+                if float(_estimate_duration(novel[b + 1:end].strip())) > cap + 0.01:
+                    break
+                best = end
+            if best > first[1]:
+                for lo, hi in ((left, a), (b + 1, best)):
+                    if (lo, hi) not in (choices[k] for k in group_keys):
+                        offer(lo, hi, alternative=True)
+                break
 
     # Preserve embedded quoted terms in context. Only isolate attributed
     # or standalone speech. Padding keeps an outer quote from being peeled.
     edges = set()
+    quotes = list(vr2.quoted_ranges(novel))
+    quote_spans = [(q.start, q.end) for q, _ in quotes]
     intact_quotes = {}
-    for inner, quote_text in vr2.quoted_ranges(novel):
+    for inner, quote_text in quotes:
         left, right = inner.start - 1, inner.end
         before = novel[:left].rstrip(" 　")
         if not before or before[-1] in "：:，,\r\n" + _SENT_END_CHARS or quote_text[-1] in _SENT_END_CHARS:
@@ -3726,7 +3775,7 @@ def _run_voice_route_two_stage_plan(
                     user_prompt=_rev_prompt,
                     max_tokens=_outline_max_tokens(),
                     temperature=0.0,
-                    json_schema=vr2.SEMANTIC_REVIEW_SCHEMA,
+                    json_schema=vr2.review_schema(packet),
                     model=model,
                     deadline_monotonic=_dl,
                 )
@@ -5071,7 +5120,7 @@ def _run_two_stage_legacy_plan(
                         user_prompt=_rev_prompt,
                         max_tokens=_outline_max_tokens(),
                         temperature=0.0,
-                        json_schema=vr2.SEMANTIC_REVIEW_SCHEMA,
+                        json_schema=vr2.review_schema(review_packet),
                         model=model,
                         deadline_monotonic=_dl,
                     )

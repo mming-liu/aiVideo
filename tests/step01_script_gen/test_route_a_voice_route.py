@@ -286,7 +286,7 @@ def test_unsplittable_sources_retry_with_menu_and_preserved_evidence(records):
     action["delivery"] = "narration"
     ref = action["anchor_id"]
     bad["voice_picks"].append(dict(requirement_id=action["id"], source_id=ref))
-    result, svc = _run(novel, bad, first, second)
+    result, svc = _run(novel, bad, first, second, semantic_reviewer=lambda packet: [])
     assert result["executable"] and len(svc.requests) == 3
     assert records[0]["problems_out"][0]["code"] == "voice_unrepresentable"
     feedback = svc.requests[1].user_prompt.split("[voice_unrepresentable]")[-1]
@@ -371,7 +371,7 @@ def test_reject_invented_dialogue_and_retry_before_lock(records):
     novel, first, second = _case()
     bad = copy.deepcopy(first)
     bad["facts"][0]["requirements"][2].update(delivery="spoken", speaker="值班员")
-    result, service = _run(novel, bad, first, second)
+    result, service = _run(novel, bad, first, second, semantic_reviewer=lambda packet: [])
     assert result["executable"], result["failure"]
     assert records[0]["problems_out"][0]["code"] == "voice_quote_missing"
     assert records[1]["plan_in"] == bad and records[2]["plan_in"]["source_plan"] == first
@@ -1737,3 +1737,78 @@ def test_budgeted_service_still_hard_rejects_exhaustion_without_side_channel():
         wrapped.generate(req)
     assert len(inner.requests) == 1 and budget.total_model_calls == 1
 
+
+def test_clipped_narration_requires_bound_review():
+    novel, first, _ = _case()
+    old = "此前从未有船获准通行。"
+    head = "接到船主申请后港口复核员逐项核对了货船上的封条并登记全部到港的旅客"
+    gap = "天色渐暗"
+    tail = "直到三天以后港务处才批准第一艘船离开码头前往对岸交付已经约定的全部货物"
+    source = f"{head}，{gap}，{tail}。"
+    novel = novel.replace(old, source)
+    _, menu = lpt._source_menu(novel, 15)
+    ids = _ids(novel)
+    fact = first["facts"][0]
+    fact["source_ids"][-1] = ids[source]
+    req = fact["requirements"][-1]
+    req.update(statement="核对封条，三天以后才批准第一艘船离开。", anchor_id=ids[head])
+    first["voice_picks"][0]["source_id"] = ids[head]
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    packet = route.semantic_review_packet(prepared, novel)
+    check, = packet["narration_checks"]["C"]
+    assert tail in check["omitted_after"] and check["text"] == head
+    assert "narration_proofs" in route.review_schema(packet)["schema"]["required"]
+    assert "narration_proofs" not in route.SEMANTIC_REVIEW_SCHEMA["schema"]["required"]
+
+    def review(proofs):
+        return route.evaluate_semantic_review_payload(
+            dict(findings=[], narration_proofs=proofs), prepared, novel_text=novel)
+
+    proof = dict(requirement_id="C", voice_id=check["voice_id"], voice_excerpt=tail, explanation="核验")
+    for proofs in ([], [proof], [dict(proof, voice_id="V1", voice_excerpt=head)]):
+        assert review(proofs)["protocol_errors"]
+    finding = dict(dimension="requirement_to_carrier", code="anchor_omits_key_conclusion",
+                   fact_id="F", requirement_id="C", source_excerpt=tail, reason="缺少获准时间与结果",
+                   suggestion="保留核验并补播批准时间与结果")
+    result = route.evaluate_semantic_review_payload(
+        dict(findings=[finding], narration_proofs=[]), prepared, novel_text=novel)
+    assert result["issues"][0][:2] == ("anchor_omits_key_conclusion", "C")
+    req["statement"] = "复核员核验封条并登记旅客。"
+    prepared = route.prepare(first, novel, menu, 15, 680)
+    proof.update(voice_excerpt=head, explanation="逐项核对与登记均已播出")
+    assert review([proof])["is_legal_empty"]
+    assert not review([proof, proof])["is_legal_empty"]
+    assert "重复举证" in review([proof, proof])["protocol_errors"][0][2]
+    errors = review([dict(proof, requirement_id="B")])["protocol_errors"][0][2]
+    assert "B 未列入 narration_checks" in errors and "['C'] 缺少举证" in errors
+    assert "核对本项" in review([dict(proof, voice_excerpt=tail)])["protocol_errors"][0][2]
+    assert "已报 finding" in route._check_proofs(
+        dict(narration_proofs=[proof]), prepared, novel, [finding])[0][2]
+    fact["requirements"].append(dict(req, id="D", statement=tail, anchor_id=ids[tail + "。"]))
+    first["voice_picks"].append(dict(requirement_id="D", source_id=ids[tail + "。"]))
+    compiled = route.prepare(first, novel, menu, 15, 680)
+    assert [u.text for u in compiled.lock.units][-2:] == [head, tail + "。"]
+
+
+def test_conclusion_patch_explains_audible_span_and_split():
+    from step01_script_gen import plan_voice_revision as revision
+
+    novel, draft, _ = _case()
+    picks = {p["requirement_id"]: p["source_id"] for p in draft.pop("voice_picks")}
+    for req in draft["facts"][0]["requirements"]:
+        req["source_id"] = picks.get(req["id"], "")
+    _, menu = lpt._source_menu(novel, 15)
+
+    def prompt(code, ops):
+        return revision.build_local_revision_prompt(
+            novel, draft, [{"code": code}], {"affected_fact_ids": ["F"]},
+            menu=menu, cap=15, budget=680, contract_version="v2.1", allowed_ops=ops,
+        )
+
+    code = "anchor_omits_key_conclusion"
+    ops = ["resplit_affected_requirements"]
+    text = prompt(code, ops)
+    assert "只播 source_id" in text and "完全落在该段内" in text
+    assert "保留全部旧 source_ids" in text and "to_ids 列拆后两个不同 ID" in text
+    assert "只播 source_id" not in prompt(code, ["fix_requirement_speaker"])
+    assert "只播 source_id" not in prompt("voice_unrepresentable", ops)

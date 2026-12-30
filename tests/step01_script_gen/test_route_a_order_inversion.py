@@ -469,7 +469,7 @@ def test_t12_and_t13_semantic_review_compound_obligations_and_negation_conclusio
 
     cmd = "把备用钥匙交出来。"
     reply = "除非收到书面调令，否则绝不交出。"
-    novel = f"科长命令：“{cmd}”\n\n保管员拒绝：“{reply}”"
+    novel = f"科长命令：“{cmd}”\n\n保管员拒绝：“{reply}”\n\n柜门紧闭。"
     ids = _ids(novel)
     # Draft 1 omits the command and only keeps the reply (T12)
     draft_missing_cmd = dict(
@@ -505,6 +505,12 @@ def test_t12_and_t13_semantic_review_compound_obligations_and_negation_conclusio
         hook_voice_ids=["V2"],
     )
     # T12: review catches missing command via anchor_omits_key_conclusion -> retries Stage1 -> passes
+    for draft in (draft_missing_cmd, draft_complete):
+        draft["facts"].append(dict(id="F2", event_id="E1", claim="柜门紧闭。", source_ids=[ids["柜门紧闭。"]],
+                                   requirements=[dict(id="R3", statement="柜门紧闭。", delivery="visual",
+                                                      speaker="", anchor_id=ids["柜门紧闭。"])]))
+    stage2["shot_beats"].append(dict(event_id="E1", text="柜门紧闭。", purpose="柜门状态",
+                                     source_id=ids["柜门紧闭。"], voice_id="", visual_ids=["R3"], fatal_victims=[]))
     svc_t12 = _Svc([
         draft_missing_cmd,
         {"findings": [{
@@ -516,7 +522,10 @@ def test_t12_and_t13_semantic_review_compound_obligations_and_negation_conclusio
             "reason": "复合义务仅保留保管员回应，缺失科长下达交钥匙命令的前半部分",
             "suggestion": "拆分为科长命令与保管员回应两项 spoken 义务分别锚定",
         }]},
-        draft_complete,
+        dict(replace_facts=draft_complete["facts"][:1], replace_voice_picks=draft_complete["voice_picks"],
+             update_characters=[], update_fatal_victims=[],
+             requirement_transitions=[dict(op="split", from_ids=["R1"], to_ids=["R1", "R2"],
+                                           reason="命令和条件回应分别承载")]),
         {"findings": []},
         stage2,
     ])

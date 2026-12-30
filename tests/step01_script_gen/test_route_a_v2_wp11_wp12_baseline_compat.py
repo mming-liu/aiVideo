@@ -333,7 +333,7 @@ def test_wp11_bucket_b_diagnostics_and_menu_compatibility_contracts():
     with pytest.raises(route.PickErrors) as exc_r5:
         route.prepare(_payload(run5, 3), novel, menu, CAP, BUDGET)
     reason5 = exc_r5.value.issues[0][2]
-    assert "同组可选" in reason5 and "@44.4" in reason5 and "等共7项" in reason5
+    assert "同组可选" in reason5 and "@44.4" in reason5 and "等共9项" in reason5
     assert "fact.source_ids" in reason5 and "anchor_id" in reason5
     pair_text5 = reason5.split("合法可分段双选组合：", 1)[1].split("；", 1)[0]
     assert "@44.1+@44.6(需同步锚点)" in pair_text5
@@ -349,8 +349,8 @@ def test_wp11_bucket_b_diagnostics_and_menu_compatibility_contracts():
 
     report = menu_group_compatibility(novel, menu, cap=CAP)
     assert len(report) == 23
-    assert sum(len(group["overflow_pairs"]) for group in report.values()) == 138
-    assert sum(len(group["legal_pairs"]) for group in report.values()) == 19
+    assert sum(len(group["overflow_pairs"]) for group in report.values()) == 138 + 58
+    assert sum(len(group["legal_pairs"]) for group in report.values()) == 19 + 68
     assert sum(len(group["single_keys"]) for group in report.values()) >= 85
     replayed_cases += 1
 
@@ -414,10 +414,23 @@ def test_wp11_bucket_c_minimal_counterfactuals_pass_production_entry(monkeypatch
     # Run 4: valid deterministic Stage 1 + legal empty semantic findings + legal Stage 2.
     run4 = _run(fixture, "run4")
     s1_r4 = copy.deepcopy(_payload(run4, 1))
+    original = route.prepare(s1_r4, novel, menu, CAP, BUDGET)
+    assert route.evaluate_semantic_review_payload(
+        {"findings": []}, original, novel_text=novel)["protocol_errors"]
+    next(f for f in s1_r4["facts"] if f["id"] == "F2")["source_ids"].append("@25.2")
+    next(q for f in s1_r4["facts"] for q in f["requirements"] if q["id"] == "R6")["anchor_id"] = "@25.2"
+    next(p for p in s1_r4["voice_picks"] if p["requirement_id"] == "R6")["source_id"] = "@25.2"
     prepared4 = route.prepare(s1_r4, novel, menu, CAP, BUDGET)
+    checks = route.semantic_review_packet(prepared4, novel)["narration_checks"]
+    proofs = []
+    for rid, words in {"R6": ("秀才", "最炙手可热的未婚青年"), "R15": ("泰州府", "两百贯宝钞")}.items():
+        voice, = checks[rid]
+        assert all(word in voice["text"] for word in words)
+        proofs.append(dict(requirement_id=rid, voice_id=voice["voice_id"], voice_excerpt=voice["text"],
+                           explanation="实播明确交代" + "与".join(words)))
     s2_r4 = _build_valid_stage2(prepared4, menu)
     result4, svc4 = _run_production(
-        monkeypatch, novel, [s1_r4, {"findings": []}, s2_r4], semantic_review=True,
+        monkeypatch, novel, [s1_r4, dict(findings=[], narration_proofs=proofs), s2_r4], semantic_review=True,
     )
     assert len(svc4.requests) == 3
     _assert_frozen_readback_and_parent_admission(result4, novel, menu)
@@ -509,6 +522,15 @@ def test_wp12_ch01_138_overflow_19_legal_exact_compiler_consistency():
     novel = _ch01_novel(fixture)
     _, menu = lpt._source_menu(novel, CAP)
     report = menu_group_compatibility(novel, menu, cap=CAP)
+    expanded = report
+    historical = {k: tuple(v) for k, v in fixture["ch01_menu_choices_3602df18"].items()}
+    assert all(menu[k] == span for k, span in historical.items())
+    report = menu_group_compatibility(novel, historical, cap=CAP)
+    for base, group in report.items():
+        for key in ("legal_pairs", "overflow_pairs"):
+            assert group[key] == [p for p in expanded[base][key]
+                                  if p["left"] in historical and p["right"] in historical]
+    assert _assert_compat_group_closed_over_compiler(novel, menu, expanded) == 283
     assert len(report) == 23
     overflow = sum(len(group["overflow_pairs"]) for group in report.values())
     legal = sum(len(group["legal_pairs"]) for group in report.values())
@@ -741,8 +763,8 @@ def test_wp12_source_menu_coordinates_and_fact_prompt_positive_gate():
     baseline_choices = {
         key: tuple(coords) for key, coords in fixture["ch01_menu_choices_3602df18"].items()
     }
-    assert choices == baseline_choices
-    assert len(choices) == 194 and len(menu_text) > 0
+    assert baseline_choices.items() <= choices.items() and len(baseline_choices) == 194
+    assert len(choices) == 194 + 32 and len(menu_text) > 0
 
     prompt = route.FACT_PROMPT
     assert len(prompt) < 1800

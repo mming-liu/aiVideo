@@ -1279,15 +1279,16 @@ def test_codex_p0_2_unresolvable_no_dialogue_retry_blocks_unrelated_replacement_
     assert scope["resolvable"] is False
 
     # Legal control: only upgrade F1/R1 back to spoken dialogue, leaving F2 intact.
+    # Upgrading delivery/speaker changes voice attribution, so semantic review must be active.
     prepared_ok = route.diagnose_stage1(v21_ok, novel, menu, CAP, BUDGET)["prepared"]
     stage2_ok = _build_stage2_with_visuals_and_fatal(prepared_ok, menu)
-    _prod_env(monkeypatch)
+    _prod_env(monkeypatch, semantic_review=True)
     (ok_main, ok_main_svc), (ok_leg, ok_leg_svc) = _run_both_schedulers(
-        novel, [copy.deepcopy(baseline), copy.deepcopy(v21_ok), copy.deepcopy(stage2_ok)],
+        novel, [copy.deepcopy(baseline), copy.deepcopy(v21_ok), {"findings": []}, copy.deepcopy(stage2_ok)],
     )
     for result, service in ((ok_main, ok_main_svc), (ok_leg, ok_leg_svc)):
         assert result["executable"] is True, result.get("failure")
-        assert len(service.requests) == 3
+        assert len(service.requests) == 4
 
     # Counterexample: fix F1 dialogue while replacing F2 claim/obligations/source (keeping F2/R2/R3 IDs).
     replaced_f2 = copy.deepcopy(v21_ok)
@@ -2706,24 +2707,26 @@ def test_nogo_recheck_p1_omitted_optional_flashback_and_null_tamper_both_schedul
     stage2_ok = _build_stage2_with_visuals_and_fatal(prep, menu)
 
     # 1) 4B-CRITICAL: omitted flashback_evidence_id + fixing ONLY unrelated F1 invalid_speaker (patch & full).
+    # Reassigning speaker ("陌生船客" -> "灯塔守卫") changes voice attribution and requires semantic review.
     bad_spk = copy.deepcopy(valid_omitted_fb)
     bad_spk["facts"][0]["requirements"][0]["speaker"] = "陌生船客"
     patch_fix_spk = _empty_patch(
         patch_requirements=[_patch_req_item(bad_spk, "R1", speaker="灯塔守卫")],
     )
-    _prod_env(monkeypatch, semantic_review=False)
+    _prod_env(monkeypatch, semantic_review=True)
     for tag, cand in (
         ("4b_crit_patch", patch_fix_spk),
         ("4b_crit_full_omitted", valid_omitted_fb),
         ("4b_crit_full_empty_str", valid_empty_fb),
     ):
         (m_res, m_svc), (l_res, l_svc) = _run_both_schedulers(
-            novel, [copy.deepcopy(bad_spk), copy.deepcopy(cand), copy.deepcopy(stage2_ok)],
+            novel, [copy.deepcopy(bad_spk), copy.deepcopy(cand), {"findings": []}, copy.deepcopy(stage2_ok)],
         )
         for sched, res_obj, svc_obj in (("main", m_res, m_svc), ("legacy", l_res, l_svc)):
             assert res_obj["executable"] is True, (tag, sched, res_obj.get("failure"))
             assert res_obj["plan"]["fatal_victims"] == ["老船夫"], (tag, sched)
-            assert len(svc_obj.requests) == 3, (tag, sched)
+            assert len(svc_obj.requests) == 4, (tag, sched)
+    _prod_env(monkeypatch, semantic_review=False)
 
     # Counterexample: while fixing F1, tampering omitted flashback_evidence_id to clerk_ref MUST REJECT!
     tamper_omitted = copy.deepcopy(valid_omitted_fb)

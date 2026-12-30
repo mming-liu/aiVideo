@@ -1064,6 +1064,8 @@ def test_codex_p0_3_five_runs_protected_revision_convergence_both_schedulers(mon
         assert v21_diag["issues"] == [], (label, v21_diag["issues"])
         v21_stage2 = _build_stage2_with_visuals_and_fatal(v21_diag["prepared"], menu)
 
+        baseline_v20, candidate_v20 = _isolate_voice_edits(baseline_v20, candidate_v20, novel, menu)
+        v21_base, v21_cand = _isolate_voice_edits(v21_base, v21_cand, novel, menu)
         # Validate the packet-inspecting reviewer's findings directly against validate_semantic_findings.
         review_fn = _six_gap_semantic_reviewer(label, novel)
         expected_gap_count = {"c5f56037": 2, "4951ab5a": 1, "d8f5e881": 2, "9a9e9a65": 0, "b71cd3ff": 1}[label]
@@ -1081,6 +1083,69 @@ def test_codex_p0_3_five_runs_protected_revision_convergence_both_schedulers(mon
             ("v2.0", baseline_v20, candidate_v20, stage2),
             ("v2.1", v21_base, v21_cand, v21_stage2),
         ):
+            # When the revision adds split obligations in a local-revision round, submit them
+            # through the proper local-patch contract with explicit requirement_transitions
+            # (full Stage 1 answers are forbidden from bypassing requirement_transitions).
+            base_fmap = {f["id"]: f for f in base_obj["facts"]}
+            cand_fmap = {f["id"]: f for f in cand_obj["facts"]}
+            has_added_reqs = any(
+                any(
+                    q["id"] not in {bq["id"] for bq in base_fmap[fid]["requirements"]}
+                    for q in cand_fmap[fid]["requirements"]
+                )
+                for fid in scope["affected_fact_ids"]
+                if fid in base_fmap and fid in cand_fmap
+            )
+            if has_added_reqs:
+                added_chars = [
+                    c for c in cand_obj["characters"] if c not in base_obj["characters"]
+                ]
+                replace_facts = [
+                    copy.deepcopy(cand_fmap[fid]) for fid in scope["affected_fact_ids"]
+                    if fid in cand_fmap
+                ]
+                transitions = []
+                for fid in scope["affected_fact_ids"]:
+                    b_reqs = base_fmap[fid]["requirements"]
+                    c_reqs = cand_fmap[fid]["requirements"]
+                    b_rids = [q["id"] for q in b_reqs]
+                    c_rids = [q["id"] for q in c_reqs]
+                    extra_rids = [rid for rid in c_rids if rid not in set(b_rids)]
+                    if not extra_rids:
+                        continue
+                    # Each split resolution in _SEMANTIC_COMPLETE_REFS places the new req
+                    # immediately after its source req inside the fact's requirements list.
+                    for idx_c, q in enumerate(c_reqs):
+                        if q["id"] in extra_rids:
+                            src_rid = c_reqs[idx_c - 1]["id"]
+                            transitions.append({
+                                "op": "split",
+                                "from_ids": [src_rid],
+                                "to_ids": [src_rid, q["id"]],
+                                "reason": "超长义务拆分为兼容互补载体",
+                            })
+                replace_picks = []
+                if ver_tag == "v2.0":
+                    aff_c_rids = {
+                        q["id"] for f in replace_facts for q in f["requirements"]
+                    }
+                    replace_picks = [
+                        copy.deepcopy(p) for p in cand_obj.get("voice_picks") or ()
+                        if p["requirement_id"] in aff_c_rids
+                    ]
+                round2_ans = {
+                    "replace_facts": replace_facts,
+                    "replace_voice_picks": replace_picks,
+                    "update_characters": added_chars,
+                    "update_fatal_victims": [],
+                    "patch_requirements": [],
+                    "update_fact_sources": [],
+                    "remove_voice_pick_ids": [],
+                    "requirement_transitions": transitions,
+                }
+            else:
+                round2_ans = cand_obj
+
             seen_packets: list[dict] = []
 
             def _tracked_reviewer(packet, _fn=review_fn, _bucket=seen_packets):
@@ -1088,9 +1153,9 @@ def test_codex_p0_3_five_runs_protected_revision_convergence_both_schedulers(mon
                 return _fn(packet)
 
             answers = (
-                [copy.deepcopy(base_obj), copy.deepcopy(cand_obj), copy.deepcopy(s2_obj)]
+                [copy.deepcopy(base_obj), copy.deepcopy(round2_ans), copy.deepcopy(s2_obj)]
                 if label == "9a9e9a65"
-                else [copy.deepcopy(base_obj), copy.deepcopy(cand_obj), copy.deepcopy(cand_obj), copy.deepcopy(s2_obj)]
+                else [copy.deepcopy(base_obj), copy.deepcopy(round2_ans), copy.deepcopy(round2_ans), copy.deepcopy(s2_obj)]
             )
             main_svc = _Svc(copy.deepcopy(answers))
             main_res = lw.generate_lightweight_outline_result(
@@ -1195,3 +1260,26 @@ def test_codex_p0_3_anonymous_complete_disjoint_pair_passes_semantic_review_both
     for sched_name, res_obj in (("main", main_res), ("legacy", leg_res)):
         assert res_obj["executable"] is True, (sched_name, res_obj.get("failure"))
         assert res_obj["revision"]["stop_reason"] == "ok", sched_name
+
+
+def _isolate_voice_edits(base, candidate, novel, menu):
+    """Keep the original negative, then isolate unrelated dialogue edits on a verbatim control."""
+    prepared = route.prepare(candidate, novel, menu, CAP, BUDGET)
+    checks = route.semantic_review_packet(prepared, novel)["narration_checks"]
+    assert route.evaluate_semantic_review_payload(
+        {"findings": []}, prepared, novel_text=novel)["protocol_errors"]
+    base, candidate = copy.deepcopy((base, candidate))
+    picks = {p["requirement_id"]: p["source_id"] for p in candidate.get("voice_picks", [])}
+    for fact in candidate["facts"]:
+        for req in fact["requirements"]:
+            if req["id"] in checks:
+                picks.setdefault(req["id"], req.get("source_id"))
+    for draft in (base, candidate):
+        for fact in draft["facts"]:
+            for req in fact["requirements"]:
+                if req["id"] in checks:
+                    voice, = checks[req["id"]]
+                    text = novel[slice(*menu[picks[req["id"]]])]
+                    assert req["delivery"] == "narration" and text in voice["text"]
+                    req["statement"] = text
+    return base, candidate

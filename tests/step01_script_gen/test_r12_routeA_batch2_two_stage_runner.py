@@ -412,7 +412,7 @@ def test_source_menu_union_preserves_every_character_and_rechecks_mode():
     draft, _, _ = _rule_case()
     menu, choices = lpt._source_menu(novel, 15)
     refs = [k for k in choices if "." in k]
-    assert len(refs) == 2 and all(k in menu for k in refs)
+    assert len(refs) == 4 and all(k in menu for k in refs)
     assert choices[refs[0]][1] > choices[refs[1]][0]
     fact = draft["facts"][0]
     fact.update(claim="码头人员查验证件、船只登记证明并归档。", carrier_mode="visual")

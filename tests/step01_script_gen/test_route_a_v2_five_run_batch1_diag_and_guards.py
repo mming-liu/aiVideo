@@ -733,7 +733,7 @@ def test_batch1_ch01_menu_compatibility_counts_unchanged():
     report = menu_group_compatibility(novel, menu, cap=CAP)
     overflow = sum(len(group["overflow_pairs"]) for group in report.values())
     legal = sum(len(group["legal_pairs"]) for group in report.values())
-    assert (overflow, legal) == (138, 19)
+    assert (overflow, legal) == (138 + 58, 19 + 68)
     for group in report.values():
         for pair in group["legal_pairs"]:
             result = evaluate_span_pair_compatibility(

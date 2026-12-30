@@ -1152,7 +1152,51 @@ def _compute_changed_shots(original_ir: dict, updated_ir: dict) -> list[int]:
     ]
 
 
-def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, known_handoffs=None):
+def _enter_pairs(source, allowed, scopes, goals):
+    shots = source["shots"]
+    targets = {p[1] for p in allowed}
+    for row in scopes.packet(_path):
+        dst = _parts(row["path"])
+        if (row["kind"] != "actor" or "enter" not in row["allowed_ops"]
+                or dst not in allowed or dst[2:] != ("frames", "first", "events")):
+            continue
+        i = dst[1]
+        j = i + 1
+        if (j in targets or _is_timeline_boundary_shot(shots, i) or _is_timeline_boundary_shot(shots, j)
+                or any(goals.get(k) or shots[k].get("handoffs") for k in (i, j))):
+            continue
+        actor = row["entity_id"]
+        src = ("shots", j, "frames", "first", "events")
+        matches = [e for e in _get(source, src) if e.get("actor_id") == actor]
+        if len(matches) != 1 or _actor_events(shots[i], actor):
+            continue
+        old = matches[0]
+        if old["op"] == "enter" and old.keys() == {"op", "actor_id", "to", "basis"}:
+            yield {"from": _path(src), "append_to": row["path"], "event": old}
+
+
+def _actor_events(shot, actor):
+    return [e for path in _frames(shot).values() for e in _get(shot["frames"], path)["events"]
+            if e.get("actor_id") == actor]
+
+
+def _transfer_enter(source, current, pair):
+    dst = _parts(pair["append_to"])
+    old = pair["event"]
+    events = _get(current, dst)
+    if not events or events[:-1] != _get(source, dst) or _actor_events(source["shots"][dst[1]], old["actor_id"]):
+        return
+    new = events[-1]
+    if (new.keys() == old.keys() and new == dict(old, basis=new["basis"])
+            and _actor_events(current["shots"][dst[1]], old["actor_id"]) == [new]):
+        src = _parts(pair["from"])
+        following = _get(current, src)
+        if [e for e in following if e.get("actor_id") == old["actor_id"]] != [old]:
+            raise ValueError("Stale enter transfer")
+        following.remove(old)
+
+
+def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, known_handoffs=None, pairs=()):
     if not isinstance(response, dict) or response.keys() != {"operations"}:
         raise ValueError("Expected only operations")
     ops = response["operations"]
@@ -1217,6 +1261,8 @@ def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, kn
         if _protected_marks(before, goal_ids) != _protected_marks(after, goal_ids):
             raise SpatialIrError("UNAUTHORIZED_HANDOFF_MARK", f"shots[{i}].frames",
                                  "Cannot add, remove or alter marks for a different handoff")
+    for pair in pairs:
+        _transfer_enter(source, current, pair)
     if current == source:
         raise ValueError("No IR changes")
     return current
@@ -1445,6 +1491,12 @@ class DirectorRepair:
                       str(i + 1): _compact_frame_evidence(candidate["shots"][i], scoped_tokens)
                       for i in shots},
                   "spaces": original["spaces"], "actors": original["actors"], "props": original["props"]}
+        known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
+                          for i, shot in enumerate(candidate["shots"])}
+        pairs = list(_enter_pairs(original, allowed, event_scopes, known_handoffs)) if not handoffs else []
+        if pairs:
+            packet["atomic_enter_transfers"] = pairs
+            packet["transfer_rule"] = "仅在 append_to 末尾追加同人同位置 enter，沿途无该角色其他事件时系统同步移除 from 的旧入场。勿写 from。"
         packet_sha = plan_digest(packet)
         self.audit_telemetry.append({
             "kind": "audit_repair_attempt",
@@ -1469,12 +1521,10 @@ class DirectorRepair:
                 "blocking_count": len(blocking),
             })
             return None
-        known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
-                          for i, shot in enumerate(candidate["shots"])}
 
         def _validate_ops(ops_list: list) -> tuple[dict, dict, object, list[dict]]:
             upd = _apply(original, {"operations": ops_list}, allowed, insert, event_scopes,
-                         handoffs=handoffs, known_handoffs=known_handoffs)
+                         pairs=pairs, handoffs=handoffs, known_handoffs=known_handoffs)
             # R9.5-E: semantic anti-regression guard (reject reverted exits or unauthorized resurrections).
             regs = detect_semantic_regressions(original, upd, event_scopes)
             if regs:
@@ -1528,6 +1578,7 @@ class DirectorRepair:
                 "event_scopes": event_scopes,
                 "handoffs": deepcopy(handoffs),
                 "known_handoffs": deepcopy(known_handoffs),
+                "pairs": deepcopy(pairs),
                 "boundary": deepcopy(boundary),
                 "conflicts": deepcopy(conflicts),
                 "old_ledger": old_ledger if boundary is not None else None,
@@ -1623,6 +1674,7 @@ class DirectorRepair:
                                 "event_scopes": event_scopes,
                                 "handoffs": deepcopy(handoffs),
                                 "known_handoffs": deepcopy(known_handoffs),
+                                "pairs": deepcopy(pairs),
                                 "boundary": deepcopy(boundary),
                                 "conflicts": deepcopy(conflicts),
                                 "old_ledger": old_ledger if boundary is not None else None,
@@ -1743,7 +1795,10 @@ class DirectorRepair:
                     step.get("event_scopes"),
                     handoffs=step.get("handoffs"),
                     known_handoffs=step.get("known_handoffs"),
+                    pairs=step.get("pairs", ()),
                 )
+                if excluded.intersection(_compute_changed_shots(step_base, upd)):
+                    return None
                 regs = detect_semantic_regressions(step_base, upd, step.get("event_scopes"))
                 if regs:
                     return None

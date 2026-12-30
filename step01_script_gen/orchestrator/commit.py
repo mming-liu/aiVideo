@@ -77,6 +77,7 @@ def _salvage_exclusion_candidates(
     new_stable_ids: set[tuple[str, str, str, str, str]],
     blocking_records: list[dict],
     changed_shots: "set[int] | list[int] | tuple[int, ...] | None" = None,
+    *, direct: bool = True,
 ) -> list[set[int]]:
     """R10.10-W1-2: ordered shot-exclusion sets for zero-LLM deterministic salvage.
 
@@ -117,6 +118,11 @@ def _salvage_exclusion_candidates(
         candidates.append(preferred)
     if has_cross_shot and combined and combined not in candidates:
         candidates.append(combined)
+    # A projected regression can originate in an earlier state change.
+    if direct and not has_cross_shot and len(preferred) == 1 and preferred.isdisjoint(changed):
+        target = next(iter(preferred))
+        upstream = sorted((s for s in changed if s < target), reverse=True)
+        candidates.extend({s} for s in upstream[:3])
     return candidates
 
 
@@ -1759,6 +1765,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     if not _mfa._all_issue_shot_ids(p)
                     or (_mfa._all_issue_shot_ids(p) & _changed_shots_now)
                 ]
+        if director_repair is not None and any(
+            e.get("baseline_script", {}).get("step01_v2_source_sha256")
+            for group in (_tracked_unclosed, _tracked_director_closed) for e in group.values()
+        ):
+            # A later revision must reverify propagated states outside the edit delta.
+            _verify_only_now = False
+            _changed_shots_now = _delta_scope = _pending_for_audit = None
         quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
             script, novel_text, plan, audit_model, run_id,
             delta_scope=_delta_scope,
@@ -1876,6 +1889,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             )
                             for _reg_shots in _salvage_exclusion_candidates(
                                 _new_q_ids, _pre_q_blocking, _pre_changed_shots,
+                                direct=bool((getattr(director_repair, "last_batch_effect", None) or {}).get("changed_shots")),
                             ):
                                 _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
                                 if _sal_raw is None:
@@ -2081,6 +2095,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             if (director_repair is not None and hasattr(director_repair, "source_for"))
             else None
         )
+        _physical_input = copy.deepcopy(audit) if director_repair is not None else None
         _hydrated_cnt = _hydrate_missing_audit_repair_targets(
             audit, _shots_by_id_pre, source_ir=_source_ir_pre,
         )
@@ -2143,6 +2158,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 director_closures=_g1_proofs,
                 audit_verified_shots=_audit_verified_shots,
             )
+            if _g1_still and director_repair is not None and _contracts_ok and _now_det_checked:
+                _proof = _mrc._physical_g1(_g1_entry, script, audit, director_repair, _audit_verified_shots)
+                if _proof:
+                    _g1_proofs.append(_proof)
+                    _g1_still = []
             if _g1_proofs:
                 _tracked_director_closed[_g1_key] = _g1_entry
                 summary.setdefault("g1_director_closures", []).extend(
@@ -2290,6 +2310,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             if _new_key in _tracked_unclosed:
                 continue
             _new_snapshot = _g1_baseline_snapshot(script, _new_issue)
+            if director_repair is not None:
+                _mrc._bind_physical(_new_snapshot, script, _new_issue, _physical_input)
             _tracked_unclosed[_new_key] = {
                 "issue": _new_issue,
                 "baseline_script": _new_snapshot,
@@ -2605,6 +2627,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             )
             for _reg_shots in _salvage_exclusion_candidates(
                 _new_det_ids, _cand_q_blocking or [], _post_changed_shots,
+                direct=bool((getattr(director_repair, "last_batch_effect", None) or {}).get("changed_shots")),
             ):
                 _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
                 if _sal_raw is None:

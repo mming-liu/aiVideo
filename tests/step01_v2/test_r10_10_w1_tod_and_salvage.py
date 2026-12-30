@@ -106,3 +106,14 @@ def test_w1_2_salvage_exclusion_candidates_prefer_related_changed_shots():
     # Case 4: pure single-shot regression
     single_ids = {_pre_audit_det_stable_id(reg_single)}
     assert _salvage_exclusion_candidates(single_ids, [reg_single], changed_shots={8}) == [{8}]
+
+
+def test_salvage_projected_regression():
+    rows = [dict(code="offscreen_character_name_leak", shot_id=10, entity_id="guest",
+                 field_path=field) for field in ("ff_desc", "lf_desc", "prompt")]
+    ids = {_pre_audit_det_stable_id(r) for r in rows}
+    changed = [1, 7, 8, 14]
+    assert _salvage_exclusion_candidates(ids, rows, changed) == [{10}, {8}, {7}, {1}]
+    assert _salvage_exclusion_candidates(ids, rows, changed + [10]) == [{10}]
+    assert _salvage_exclusion_candidates(ids, rows, changed, direct=False) == [{10}]
+    assert _salvage_exclusion_candidates(ids, rows, changed + [2]) == [{10}, {8}, {7}, {2}]

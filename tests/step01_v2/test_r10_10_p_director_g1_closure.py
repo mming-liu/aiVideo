@@ -220,3 +220,73 @@ def test_r10_10_s2_visual_fact_missing_normalizes_shot_prefix_ids():
         assert len(closures) == 1
         assert closures[0]["shot_id"] == "4"
         assert closures[0]["criterion"] == "visual_fact_reaudited"
+
+def test_physical_g1():
+    from types import SimpleNamespace
+    from shared.quality_gate import compute_script_revision as rev
+    from step01_v2.repair import DirectorRepair
+    from test_chapter import _director2
+
+    for entering in (False, True):
+        ir, plan = _director2()
+        for shot in ir["shots"][1:]:
+            shot["frames"]["samples"] = []
+        ir["shots"][0]["frames"]["last"]["framing"] = dict(space_id="hall", coverage="full")
+        for key in ("first", "last"):
+            ir["shots"][1]["frames"][key]["framing"] = dict(space_id="station", coverage="full")
+            ir["shots"][2]["frames"][key]["framing"] = dict(space_id="hall", coverage="full")
+        leave = dict(op="exit", actor_id="guest", basis="访客离开")
+        if entering:
+            ir["shots"][0]["frames"]["last"]["events"].append(leave)
+        dr = DirectorRepair(ir, plan, request_compile_patch=None, request_audit_patch=None)
+        old = dr.compile_initial()
+        ir["shots"][1]["frames"]["first"]["events"].append(
+            dict(op="enter", actor_id="guest", basis="访客返回",
+                 to=dict(space_id="station", region_id="door")) if entering else leave)
+        from step01_v2.chapter import compile_chapter
+        new = dr._register(compile_chapter(ir, plan), ir)
+        sid = "2" if entering else "3"
+        path = "frame_layouts.ff" if entering else "frame_layouts.ff[0].presence"
+        code = "SUBJECT_MISSING_FROM_LAYOUT" if entering else "EXITED_CHARACTER_PRESENT"
+        raw = dict(code="model_audit_" + code, shot_id=sid, field_path=path, frame_id="ff",
+                   entity_id="访客乙", repair_targets=[dict(shot_id=sid, field_path=path)])
+        issue = SimpleNamespace(**raw)
+        snapshot = dict(shots=[old["shots"][int(sid) - 1]])
+        ra._bind_physical(snapshot, old, issue, dict(issues=[raw], input_revision=rev(old)))
+        entry = dict(issue=issue, baseline_script=snapshot, source_revision=rev(old))
+
+        def prove(candidate, scope=("1", "2", "3"), **changes):
+            audit = dict(status="ok", audit_status="ok", issues=[], input_revision=rev(candidate),
+                         audit_scope=ra._mrt.STEP01_AUDIT_SCOPE)
+            audit.update(changes)
+            return ra._physical_g1(entry, candidate, audit, dr, scope)
+
+        assert prove(new)["transition_shot"] == 2
+        assert not prove(new, truncated=True)
+        assert not prove(new, input_revision=rev(old))
+        assert not prove(new, audit_delta={"verify_only": True})
+        assert not prove(new, scope=("1",))
+        for field, value in (("spatial_continuity", {"mode": "reset"}),
+                             ("director_state_delta", {}), ("spatial_transitions", [])):
+            bad = deepcopy(new)
+            bad["shots"][1][field] = value
+            assert not prove(bad)
+        bad = deepcopy(new)
+        bad["shots"][int(sid) - 1]["frame_layouts"]["lf"][0]["on_screen"] = not entering
+        assert not prove(bad)
+        assert not prove(new, audit_scope="draft")
+        bad = deepcopy(new)
+        bad["shots"][1]["director_state_delta"]["changes"][0]["id"] = "other"
+        assert not prove(bad)
+        bad = deepcopy(new)
+        next(r for r in bad["shots"][1]["spatial_transitions"] if r["name"] == issue.entity_id)["to"] = "other"
+        assert not prove(bad)
+        bad = deepcopy(new)
+        rows = bad["shots"][int(sid) - 1]["frame_layouts"]["ff"]
+        rows.append(deepcopy(rows[0]))
+        assert not prove(bad)
+        unbound = {}
+        ra._bind_physical(unbound, old, issue, dict(issues=[dict(raw, repair_targets=[])], input_revision=rev(old)))
+        assert not unbound
+        issue.entity_id = "其他角色"
+        assert not prove(new)
