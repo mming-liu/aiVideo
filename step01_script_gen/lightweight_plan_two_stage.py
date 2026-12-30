@@ -30,7 +30,12 @@ import time
 from typing import Any
 
 from step01_script_gen import plan_voice_route as vr2
-from step01_script_gen.plan_voice_compiler import menu_group_compatibility
+from step01_script_gen.plan_voice_compiler import (
+    VoiceCompileError,
+    menu_group_compatibility,
+    planb_cross_shot_enabled,
+    validate_cross_shot_spans,
+)
 from step01_script_gen.outline import _voice_carrier_truncation_records
 from step01_script_gen.plan_feasibility_parts.evidence_diag import (
     evaluate_quote_truncation,
@@ -691,6 +696,11 @@ def validate_stage1_lock(
 
             spans: list[str] = []
             split_hints: list[tuple[str, ...]] = []
+            planb_cross_meta = (
+                raw_fact.get("cross_shot_spans")
+                if planb_cross_shot_enabled() and isinstance(raw_fact.get("cross_shot_spans"), dict)
+                else {}
+            )
             search_cursor = 0
             run_start = 0
             voice_boundaries: set[int] = set()
@@ -740,8 +750,32 @@ def validate_stage1_lock(
                     voice_boundaries.update(voice_length + cut for cut in boundaries)
                     voice_length += len(norm_carrier_text(sp))
                     voice_boundaries.add(voice_length)  # independently selected evidence spans
-                    parts = _voice_evidence_parts(sp, est, eff_cap, boundaries)
-                    split_hints.append(parts)
+                    norm_sp = norm_carrier_text(sp)
+                    raw_cross = planb_cross_meta.get(norm_sp)
+                    if raw_cross is not None:
+                        try:
+                            validated_cross = validate_cross_shot_spans(
+                                sp, raw_cross, cap=eff_cap,
+                            )
+                        except (ValueError, VoiceCompileError):
+                            validated_cross = None
+                        if validated_cross:
+                            parts = (sp,)
+                            split_hints.append(tuple(
+                                sp[left:right] for left, right in validated_cross
+                            ))
+                        else:
+                            parts = ()
+                            split_hints.append(())
+                            problems.append(_problem(
+                                "stage1_evidence_unrepresentable", sp_path,
+                                f"{fid} 第{si + 1}段跨镜声音授权跨度未通过程序校验。",
+                                fact_id=fid, span_index=si + 1,
+                                estimated_sec=round(est, 2), cap_sec=eff_cap,
+                            ))
+                    else:
+                        parts = _voice_evidence_parts(sp, est, eff_cap, boundaries)
+                        split_hints.append(parts)
                     # Charge even an unplayable draft, once per distinct span.
                     # This estimate is diagnostic only. It never authorizes a cut.
                     part_sec = sum(float(_estimate_duration(p)) for p in parts) if len(parts) > 1 else est
@@ -963,6 +997,7 @@ def _merge_stage2_collect(
     budget_max: float | None = None,
     shot_cap: float | None = None,
     skip_source_beat_indices: set[int] | None = None,
+    authorized_cross_shot_texts: set[str] | frozenset[str] | None = None,
 ) -> tuple[dict | None, list[dict]]:
     """Collect all Stage 2 merge/validation problems and build a best-effort plan.
 
@@ -1133,11 +1168,15 @@ def _merge_stage2_collect(
             ))
 
     # Single-shot cap & total voice duration gate
+    authorized_cross = {
+        norm_carrier_text(text) for text in (authorized_cross_shot_texts or ())
+        if isinstance(text, str) and text
+    }
     total_sec = 0.0
     for idx, line in enumerate(dialogue_lines, 1):
         est = float(_estimate_duration(line))
         total_sec += est
-        if est > eff_cap + 0.01:
+        if est > eff_cap + 0.01 and norm_carrier_text(line) not in authorized_cross:
             problems.append(_problem(
                 "stage2_voice_over_cap",
                 f"dialogue_lines[{idx - 1}]",
@@ -1912,6 +1951,7 @@ def _compile_locked_stage2_collect(
         ) or [])
     except Exception as exc:  # noqa: BLE001 - fail closed with in-band diagnostic
         acceptance = [_problem("stage2_view_invalid", "", f"{type(exc).__name__}: {exc}")]
+    acceptance = _filter_planb_acceptance_problems(acceptance, plan)
     if acceptance:
         existing_keys = {
             (p.get("code"), p.get("path"), p.get("required_fact_index"))
@@ -2369,6 +2409,10 @@ def _v2_admission_problems(plan: dict, novel_text: str, budget_max: float | None
     try:
         admit_production_plan(plan, novel_text, chapter_budget_sec=budget_max)
     except Exception as exc:  # noqa: BLE001 - admission is a hard Stage 2 gate
+        raw_problems = getattr(exc, "problems", None)
+        if (isinstance(raw_problems, list) and raw_problems
+                and not _filter_planb_acceptance_problems(raw_problems, plan)):
+            return []
         prob = _problem(
             "stage2_v2_admission_failed", "",
             f"V2 准入未通过：{type(exc).__name__}: {exc}"[:600],
@@ -2589,6 +2633,84 @@ def _semantic_protocol_reminder(problems) -> str:
     )
 
 
+def _planb_authorized_units_texts(units) -> set[str]:
+    if not (planb_cross_shot_enabled() and isinstance(units, list)):
+        return set()
+    cap = float(active_shot_cap())
+    authorized: set[str] = set()
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        text = unit.get("text")
+        spans = unit.get("cross_shot_spans")
+        if (not isinstance(text, str) or not spans
+                or unit.get("delivery") not in ("spoken", "inner_monologue")):
+            continue
+        try:
+            validate_cross_shot_spans(text, spans, cap=cap)
+        except (ValueError, VoiceCompileError):
+            continue
+        authorized.add(norm_carrier_text(text))
+    return authorized
+
+
+def _planb_authorized_voice_texts(plan: dict) -> set[str]:
+    """Exact normalized texts of frozen cross-shot voices validated by the compiler."""
+    if not (planb_cross_shot_enabled() and isinstance(plan, dict)):
+        return set()
+    contract = plan.get("voice_contract")
+    lock = contract.get("lock") if isinstance(contract, dict) else None
+    units = lock.get("units") if isinstance(lock, dict) else None
+    return _planb_authorized_units_texts(units)
+
+
+def _filter_planb_acceptance_problems(problems: list, plan: dict) -> list:
+    """Allow only the representability record of compiler-verified cross-shot voices."""
+    if not planb_cross_shot_enabled():
+        return list(problems or [])
+    authorized = _planb_authorized_voice_texts(plan)
+    if not authorized:
+        return list(problems or [])
+    from step01_script_gen.plan_feasibility import plan_dialogue_lines
+
+    dialogue = plan_dialogue_lines(plan)
+    filtered: list = []
+    for item in problems or []:
+        if isinstance(item, dict) and item.get("code") == "budget_unrepresentable":
+            kind = str(item.get("kind") or "")
+            text = ""
+            idx = item.get("index")
+            if kind in ("dialogue", "D"):
+                if type(idx) is int and 1 <= idx <= len(dialogue):
+                    text = dialogue[idx - 1]
+                else:
+                    match = re.search(
+                        r"dialogue_lines\[(\d+)\]", str(item.get("path") or ""),
+                    )
+                    if match:
+                        pos = int(match.group(1))
+                        if 0 <= pos < len(dialogue):
+                            text = dialogue[pos]
+            if text and norm_carrier_text(text) in authorized:
+                continue
+        filtered.append(item)
+    return filtered
+
+
+def _planb_no_solution_problems(problems) -> bool:
+    if not planb_cross_shot_enabled():
+        return False
+    for item in problems or ():
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("code") or "") != "voice_unrepresentable":
+            continue
+        evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+        if evidence.get("no_solution") is True:
+            return True
+    return False
+
+
 def _diagnose_stage2_attempt(
     data: Any,
     *,
@@ -2689,6 +2811,10 @@ def _diagnose_stage2_attempt(
         merged, merge_problems = _merge_stage2_collect(
             locked, fill, novel_text, budget_max=eff_budget, shot_cap=eff_cap,
             skip_source_beat_indices=skip_source_beats,
+            authorized_cross_shot_texts=(
+                _planb_authorized_units_texts((prepared.snapshot or {}).get("units"))
+                if prepared is not None else set()
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - fail-closed diagnostic boundary
         merged = None
@@ -3465,10 +3591,14 @@ def _run_voice_route_two_stage_plan(
                 stop_reason = ""
                 stop_evidence = {}
                 detail_extra = ""
-                if "BUDGET_INFEASIBLE" in codes:
+                if "BUDGET_INFEASIBLE" in codes or _planb_no_solution_problems(stage1_problems):
                     stop_reason = "no_legal_candidate"
                     stop_evidence = {
-                        "reason": "确定性诊断确认无可行解（BUDGET_INFEASIBLE）",
+                        "reason": (
+                            "确定性诊断确认无可行解（BUDGET_INFEASIBLE）"
+                            if "BUDGET_INFEASIBLE" in codes
+                            else "确定性诊断确认无可行解（voice_unrepresentable）"
+                        ),
                         "problem_signature": _problem_signature(stage1_problems),
                     }
                     detail_extra = "；确定性诊断确认无可行解"

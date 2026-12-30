@@ -10,16 +10,186 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 
-from shared.speech_execution import DELIVERIES, DELIVERY_NARRATION
+from shared.speech_execution import DELIVERIES, DELIVERY_INNER, DELIVERY_NARRATION, DELIVERY_SPOKEN
 from step01_script_gen.plan_feasibility import (
     find_legal_split,
     is_sentence_end_terminated,
     norm_carrier_text,
 )
+from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidence_quotes
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 
 VISUAL = "visual"
+PLANB_CROSS_SHOT_ENV = "STEP01_ROUTE_A_PLANB_CROSS_SHOT"
+_PAUSE_CUT_CHARS = "，；、—。！？…"
+_PAIRED_DELIMS = {
+    "“": "”", "‘": "’", "「": "」", "『": "』",
+    "《": "》", "〈": "〉", "(": ")", "（": "）",
+    "[": "]", "【": "】", "{": "}",
+}
+
+
+def planb_cross_shot_enabled() -> bool:
+    """Default-off compatibility switch for Route A v2 Plan B cross-shot voice."""
+    return str(os.getenv(PLANB_CROSS_SHOT_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def quoted_inner_spans(novel: str):
+    """Yield exact inner coordinates of every closed quotation in the novel."""
+    for quote in parse_evidence_quotes("# " + novel + " #", min_norm_len=1):
+        if quote["closed"]:
+            yield Span(quote["start"] - 1, quote["end"] - 3), quote["text"]
+
+
+def _paired_depth_zero_at(text: str, boundary: int) -> bool:
+    stack: list[str] = []
+    for ch in text[:boundary]:
+        if ch in _PAIRED_DELIMS:
+            stack.append(_PAIRED_DELIMS[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+    return not stack
+
+
+def _is_natural_pause_boundary(text: str, boundary: int) -> bool:
+    if not (0 < boundary < len(text)):
+        return False
+    if not _paired_depth_zero_at(text, boundary):
+        return False
+    left = text[boundary - 1] in _PAUSE_CUT_CHARS
+    right = text[boundary] in _PAUSE_CUT_CHARS
+    if left and right:
+        return False
+    return left or right
+
+
+def validate_cross_shot_spans(text: str, spans, *, cap: float,
+                              max_parts: int = 4) -> tuple[tuple[int, int], ...]:
+    """Six-fold structural validation for a ContinuousVoiceSpan plan.
+
+    Every condition is fail-closed: exact contiguous lossless coverage, non-empty
+    legal pieces within ``cap``, 2..``max_parts`` pieces and natural pause cut
+    boundaries that never split paired quotation marks, brackets or title marks.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise VoiceCompileError("invalid_cross_shot_input", "text")
+    if not isinstance(spans, (list, tuple)) or not (2 <= len(spans) <= max_parts):
+        raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+    if type(cap) not in (float, int) or not isfinite(cap) or cap <= 0:
+        raise VoiceCompileError("invalid_limit", "cap")
+    normalized: list[tuple[int, int]] = []
+    cursor = 0
+    for item in spans:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+        start, end = item
+        if type(start) is not int or type(end) is not int:
+            raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+        if start != cursor or not (0 <= start < end <= len(text)):
+            raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+        piece = text[start:end]
+        if not norm_carrier_text(piece):
+            raise VoiceCompileError("invalid_cross_shot_piece", "spans")
+        seconds = float(_estimate_duration(piece))
+        if not (0 < seconds <= float(cap) + 0.01):
+            raise VoiceCompileError("cross_shot_piece_over_cap", "spans")
+        if end < len(text) and not _is_natural_pause_boundary(text, end):
+            raise VoiceCompileError("cross_shot_impure_cut", "spans")
+        normalized.append((start, end))
+        cursor = end
+    if cursor != len(text):
+        raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+    if "".join(text[start:end] for start, end in normalized) != text:
+        raise VoiceCompileError("invalid_cross_shot_spans", "spans")
+    return tuple(normalized)
+
+
+def _natural_pause_cut_positions(text: str) -> list[int]:
+    stack: list[str] = []
+    cuts: list[int] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch in _PAIRED_DELIMS:
+            stack.append(_PAIRED_DELIMS[ch])
+            index += 1
+            continue
+        if stack and ch == stack[-1]:
+            stack.pop()
+            index += 1
+            continue
+        if ch in _PAUSE_CUT_CHARS:
+            end = index + 1
+            while end < length and text[end] in _PAUSE_CUT_CHARS:
+                end += 1
+            if end < length and not stack:
+                cuts.append(end)
+            index = end
+            continue
+        index += 1
+    return cuts
+
+
+def plan_continuous_quote_spans(novel: str, span: Span, *, cap: float,
+                                max_parts: int = 4) -> tuple[tuple[int, int], ...] | None:
+    """Plan a verified natural-pause split for one complete closed quote."""
+    if not (isinstance(novel, str) and _is_valid_single_span(novel, span)):
+        return None
+    text = novel[span.start:span.end]
+    if float(_estimate_duration(text)) <= float(cap) + 0.01:
+        return None
+    if not any(quote.contains(span) for quote, _ in quoted_inner_spans(novel)):
+        return None
+    # Prefer sentence-end cuts; continuous natural-pause cuts are the fallback.
+    if find_legal_split(text, cap=cap, max_parts=max_parts, source_spans=True):
+        return None
+    cuts = _natural_pause_cut_positions(text)
+    if not cuts:
+        return None
+    points = [0, *sorted(set(cuts)), len(text)]
+    count = len(points)
+    inf = float("inf")
+    dp = [[inf] * count for _ in range(max_parts + 1)]
+    choice: dict[tuple[int, int], int] = {}
+    dp[0][0] = 0.0
+    for parts in range(1, max_parts + 1):
+        for end_idx in range(1, count):
+            best = inf
+            best_start = -1
+            for start_idx in range(end_idx):
+                if dp[parts - 1][start_idx] == inf:
+                    continue
+                piece = text[points[start_idx]:points[end_idx]]
+                if not norm_carrier_text(piece):
+                    continue
+                seconds = float(_estimate_duration(piece))
+                if not (0 < seconds <= float(cap) + 0.01):
+                    continue
+                value = max(dp[parts - 1][start_idx], seconds)
+                if value < best:
+                    best = value
+                    best_start = start_idx
+            dp[parts][end_idx] = best
+            if best_start >= 0:
+                choice[(parts, end_idx)] = best_start
+    for parts in range(2, max_parts + 1):
+        if dp[parts][count - 1] == inf:
+            continue
+        spans = []
+        end_idx = count - 1
+        for level in range(parts, 0, -1):
+            start_idx = choice[(level, end_idx)]
+            spans.append((points[start_idx], points[end_idx]))
+            end_idx = start_idx
+        spans.reverse()
+        try:
+            return validate_cross_shot_spans(text, tuple(spans), cap=cap, max_parts=max_parts)
+        except VoiceCompileError:
+            return None
+    return None
 
 
 @dataclass(frozen=True, order=True)
@@ -68,6 +238,7 @@ class VoiceUnit:
     duration_sec: float
     requirement_ids: tuple[str, ...]
     fact_uids: tuple[str, ...]
+    cross_shot_spans: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -344,15 +515,36 @@ def compile_voice_units(novel: str, *, source_revision: str, facts: tuple[FactLo
     frozen, owners = _check_facts(novel, facts, characters)
     selected = _check_picks(novel, picks, owners)
     ranges = {uid: span for span, _, ids in selected for uid in ids}
+    planb = planb_cross_shot_enabled()
+    closed_quotes = [quote for quote, _ in quoted_inner_spans(novel)] if planb else []
     units = []
     failed = []
     for span, identity, ids in _voice_runs(novel, selected):
         event, delivery, speaker = identity
         text = novel[span.start:span.end]
+        if planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+            _require(any(quote.contains(span) for quote in closed_quotes),
+                     "voice_cross_quote_conflict", ids[0])
         cuts = [(0, len(text))]
         estimate = float(_estimate_duration(text))
         if estimate > cap + 0.01:
             cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
+        if not cuts and planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+            continuous = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+            if continuous:
+                linked = tuple(sorted(ids))
+                _require(linked, "voice_part_without_requirement", ids[0])
+                key = json.dumps(
+                    [source_revision, *identity, span.start, span.end,
+                     [[left, right] for left, right in continuous]],
+                    separators=(",", ":"),
+                )
+                units.append(VoiceUnit(
+                    "v_" + sha256(key.encode()).hexdigest(), len(units) + 1, event, span, text,
+                    delivery, speaker, estimate, linked,
+                    tuple(sorted({owners[uid][0] for uid in linked})), continuous,
+                ))
+                continue
         parts = []
         for left, right in cuts or ():
             part = Span(span.start + left, span.start + right)
@@ -574,15 +766,40 @@ def collect_voice_compile_issues(
                 ids = prior_ids + ids
         runs.append((span, identity, ids))
     ranges = {uid: span for span, _, ids in selected for uid in ids}
+    planb = planb_cross_shot_enabled()
+    closed_quotes = [quote for quote, _ in quoted_inner_spans(novel)] if planb else []
     units: list[VoiceUnit] = []
     failed: list[tuple] = []
     for span, identity, ids in runs:
         event, delivery, speaker = identity
         text = novel[span.start:span.end]
+        if planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+            if not any(quote.contains(span) for quote in closed_quotes):
+                timing_issues.append((
+                    "voice_cross_quote_conflict",
+                    ids[0] if ids else f"[{span.start}:{span.end}]",
+                    f"voice_cross_quote_conflict at {span.start}:{span.end}",
+                ))
+                continue
         cuts = [(0, len(text))]
         estimate = float(_estimate_duration(text))
+        continuous = None
         if estimate > cap + 0.01:
             cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
+            if not cuts and planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                continuous = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+        if continuous:
+            linked = tuple(sorted(ids))
+            key = json.dumps(
+                ["diagnose", *identity, span.start, span.end,
+                 [[left, right] for left, right in continuous]],
+                separators=(",", ":"),
+            )
+            units.append(VoiceUnit(
+                "v_" + sha256(key.encode()).hexdigest(), len(units) + 1, event, span, text,
+                delivery, speaker, estimate, linked, (), continuous,
+            ))
+            continue
         parts = []
         for left, right in cuts or ():
             part = Span(span.start + left, span.start + right)

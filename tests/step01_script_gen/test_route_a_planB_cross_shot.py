@@ -592,6 +592,99 @@ def test_exp1_anonymous_24s_full_chain(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    ("label", "ref", "speaker", "quote_key", "statement"),
+    [
+        pytest.param(
+            "ch01_28", "@28", "肖管事", "quote28",
+            "肖管事对媒人说明少爷自幼由老爷作主已在应天府老家定亲，早晚回乡成亲，"
+            "富不易妻贵不易交，不做易号再娶之事。",
+            id="ch01_28",
+        ),
+        pytest.param(
+            "ch01_106", "@106", "张十三", "quote106",
+            "张十三叫住佃仆，称城里有生意急事，让佃仆把马车赶到水边，"
+            "他和听香姑娘要扶公子马上回城。",
+            id="ch01_106",
+        ),
+    ],
+)
+def test_exp1_ch01_stage1_stage2_plan_freezes_and_revalidates_cross_shot(
+    monkeypatch, ch01, label, ref, speaker, quote_key, statement,
+):
+    novel, menu, quote = ch01["novel"], ch01["menu"], ch01[quote_key]
+    stage1 = _single_spoken_stage1(ref, speaker, statement, "锁定事实：" + label + "。")
+    plan, _result, service = _run_two_stage_plan(monkeypatch, novel, stage1)
+    assert len(service.requests) == 2
+    planned = _frozen_unit(plan, quote)
+    spans = _assert_cross_shot_spans(quote, planned.get("cross_shot_spans"))
+    view, errors = pc.view_from_plan(plan)
+    assert not errors, errors
+    route.verify(plan, view, novel, menu)
+    prepared = route.prepare(stage1, novel, menu, CAP, BUDGET)
+    assert _pairs(prepared.lock.units[0].cross_shot_spans) == spans
+    bound = route.bind_diagnostics(plan["voice_contract"]["stage2"], prepared, menu, novel)
+    assert not bound["issues"], bound["issues"]
+
+
+def test_exp1_anonymous_24s_stage1_stage2_plan_freezes_and_revalidates_cross_shot(monkeypatch):
+    menu = _run_menu(ANON_NOVEL_24)
+    ref = _menu_ref(ANON_NOVEL_24, menu, ANON_QUOTE_24)
+    stage1 = _single_spoken_stage1(
+        ref, "值班员",
+        "值班员说明港口逐项核对货船登记、货物与人员并交由主管复核签字归档。",
+        "值班员说明仓库核验记录流程。",
+    )
+    plan, _result, service = _run_two_stage_plan(monkeypatch, ANON_NOVEL_24, stage1)
+    assert len(service.requests) == 2
+    planned = _frozen_unit(plan, ANON_QUOTE_24)
+    spans = _assert_cross_shot_spans(ANON_QUOTE_24, planned.get("cross_shot_spans"))
+    view, errors = pc.view_from_plan(plan)
+    assert not errors, errors
+    route.verify(plan, view, ANON_NOVEL_24, menu)
+    prepared = route.prepare(stage1, ANON_NOVEL_24, menu, CAP, BUDGET)
+    assert _pairs(prepared.lock.units[0].cross_shot_spans) == spans
+    bound = route.bind_diagnostics(
+        plan["voice_contract"]["stage2"], prepared, menu, ANON_NOVEL_24,
+    )
+    assert not bound["issues"], bound["issues"]
+
+
+def test_stage2_cross_shot_beat_requires_same_source_and_valid_spans(monkeypatch, ch01):
+    from dataclasses import replace as _replace
+
+    monkeypatch.setenv(PLANB_ENV, "1")
+    novel, menu = ch01["novel"], ch01["menu"]
+    stage1 = _single_spoken_stage1(
+        "@28", "肖管事",
+        "肖管事对媒人说明少爷已在老家定亲，早晚回乡成亲，不做易号再娶之事。",
+        "肖管事拒婚并说明理由。",
+    )
+    prepared = route.prepare(stage1, novel, menu, CAP, BUDGET)
+    stage2 = _single_voice_stage2(stage1)
+    clean = route.bind_diagnostics(stage2, prepared, menu, novel)
+    assert not clean["issues"], clean["issues"]
+
+    unit = prepared.lock.units[0]
+    assert unit.cross_shot_spans
+    other_ref = next(
+        key for key, (start, end) in menu.items()
+        if not (start <= unit.span.start and unit.span.end <= end)
+    )
+    mismatched = copy.deepcopy(stage2)
+    mismatched["shot_beats"][0]["source_id"] = other_ref
+    issues = route.bind_diagnostics(mismatched, prepared, menu, novel)["issues"]
+    assert any(code == "voice_cross_shot_source_mismatch" for code, _path, _reason in issues), issues
+
+    bad_unit = _replace(unit, cross_shot_spans=((0, 50), (40, len(unit.text))))
+    bad_lock = route.VoiceLock(
+        prepared.lock.source_revision, prepared.lock.facts, (bad_unit,), prepared.lock.total_sec,
+    )
+    bad_prepared = route.Prepared(bad_lock, prepared.projected, {})
+    issues = route.bind_diagnostics(stage2, bad_prepared, menu, novel)["issues"]
+    assert any(code == "voice_cross_shot_invalid" for code, _path, _reason in issues), issues
+
+
 # ---------------------------------------------------------------------------
 # Exp-2: key conclusion coverage recognition
 # ---------------------------------------------------------------------------

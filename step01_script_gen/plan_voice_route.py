@@ -9,13 +9,13 @@ import re
 
 from shared.plan_cache import plan_digest
 from shared.speech_execution import DELIVERY_INNER, DELIVERY_NARRATION, DELIVERY_SPOKEN
-from step01_script_gen.plan_feasibility import norm_carrier_text
-from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidence_quotes
+from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_text
 from step01_script_gen.timecode import _estimate_duration
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
     collect_voice_compile_issues, compile_voice_units,
-    evaluate_span_pair_compatibility, source_union,
+    evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
+    quoted_inner_spans, source_union, validate_cross_shot_spans,
 )
 
 ENV = "LIGHTWEIGHT_PLAN_VOICE_LOCK"
@@ -319,9 +319,7 @@ def normalize_stage1_contract(data, *, _collect_empty_sources: list | None = Non
 
 def quoted_ranges(novel):
     """Yield exact inner coordinates, including a quotation wrapping the whole chapter."""
-    for quote in parse_evidence_quotes("# " + novel + " #", min_norm_len=1):
-        if quote["closed"]:
-            yield Span(quote["start"] - 1, quote["end"] - 3), quote["text"]
+    return quoted_inner_spans(novel)
 
 
 def _span(ref, menu):
@@ -334,6 +332,7 @@ class Prepared:
     lock: VoiceLock
     projected: dict
     snapshot: dict
+    catalog: dict | None = None
 
 
 class PickErrors(VoiceCompileError):
@@ -817,6 +816,50 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 for left, right, _rel, _sync in pairs:
                     if [left, right] not in pair_candidates:
                         pair_candidates.append([left, right])
+            if (planb_cross_shot_enabled() and code == "voice_unrepresentable"
+                    and not single_candidates and not pair_candidates):
+                req_deliveries = {
+                    str((req_lookup.get(uid, (None, {}))[1] or {}).get("delivery") or "")
+                    for uid in ids
+                }
+                quoted_selection = bool(
+                    req_deliveries & {DELIVERY_SPOKEN, DELIVERY_INNER}
+                )
+                any_feasible = False
+                if menu and novel and ids:
+                    for key, bounds in menu.items():
+                        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+                            continue
+                        start, end = bounds
+                        if not (type(start) is int and type(end) is int
+                                and 0 <= start < end <= len(novel)):
+                            continue
+                        in_group = key.split(".", 1)[0] in group_bases
+                        in_sub = (
+                            merged_span is not None
+                            and merged_span.start <= start < end <= merged_span.end
+                        )
+                        if not (in_group or in_sub):
+                            continue
+                        cand = Span(start, end)
+                        cand_text = novel[start:end]
+                        if not norm_carrier_text(cand_text):
+                            continue
+                        if float(_estimate_duration(cand_text)) <= cap + 0.01:
+                            any_feasible = True
+                            break
+                        if find_legal_split(cand_text, cap=cap, max_parts=4, source_spans=True):
+                            any_feasible = True
+                            break
+                        if quoted_selection and plan_continuous_quote_spans(
+                            novel, cand, cap=cap, max_parts=4,
+                        ):
+                            any_feasible = True
+                            break
+                if not any_feasible:
+                    evidence["no_solution"] = True
+                    evidence["no_solution_code"] = "voice_unrepresentable"
+                    evidence["gap_requirement_ids"] = ids
             legal = {
                 "allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE.get(code, [])),
                 "single_candidates": single_candidates,
@@ -1618,8 +1661,170 @@ def _diag_label(value) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value.strip() == value
 
 
+def _catalog_context_span(candidate_span, anchor_span, fact_sources, menu, group_bases, quotes):
+    for quote in quotes:
+        if quote.contains(candidate_span) and quote.contains(anchor_span):
+            return quote
+    for quote in quotes:
+        if quote.contains(candidate_span):
+            return quote
+    for base in group_bases:
+        if base in menu:
+            base_span = Span(*menu[base])
+            if base_span.contains(candidate_span):
+                return base_span
+    for source in fact_sources:
+        if source.contains(candidate_span):
+            return source
+    for source in fact_sources:
+        if source.contains(anchor_span):
+            return source
+    return candidate_span
+
+
+def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
+    """Code-first feasible selection catalog with explicit covered/omitted context."""
+    if not (planb_cross_shot_enabled() and isinstance(menu, dict)
+            and isinstance(novel, str) and isinstance(data, dict)):
+        return None
+    quotes = [quote for quote, _ in quoted_ranges(novel)]
+    owners: dict[str, tuple[Span, ...]] = {}
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        sources = _fact_source_spans(list(fact.get("source_ids") or ()), menu, novel)
+        for item in _seq(fact.get("requirements")):
+            if isinstance(item, dict) and str(item.get("id") or ""):
+                owners[str(item["id"])] = sources
+    declared: dict[str, list[str]] = {}
+    for pick in _seq(data.get("voice_picks")):
+        if not isinstance(pick, dict):
+            continue
+        rid = str(pick.get("requirement_id") or "")
+        ref = str(pick.get("source_id") or "")
+        if rid and ref and ref not in declared.setdefault(rid, []):
+            declared[rid].append(ref)
+    for mapping in (_raw_source_id_map(raw_input), _raw_anchor_id_map(raw_input)):
+        for rid, ref in mapping.items():
+            if rid in requirements and ref and ref not in declared.setdefault(rid, []):
+                declared[rid].append(ref)
+    rows: list[dict] = []
+    no_solution: list[dict] = []
+    for rid, req in requirements.items():
+        if req.delivery == VISUAL:
+            continue
+        fact_sources = owners.get(rid, ())
+        anchor = req.anchor
+        quote_context = None
+        if req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+            for quote in quotes:
+                if quote.contains(anchor):
+                    quote_context = quote
+                    break
+        group_bases: set[str] = set()
+        pool: set[str] = set()
+        for ref in declared.get(rid, ()):
+            if ref in menu:
+                pool.add(ref)
+                group_bases.add(ref.split(".", 1)[0])
+            base = ref.split(".", 1)[0]
+            if base in menu:
+                group_bases.add(base)
+                pool.add(base)
+                pool.update(k for k in menu if k.startswith(base + "."))
+        for key, bounds in menu.items():
+            if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+                continue
+            start, end = bounds
+            if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+                continue
+            span = Span(start, end)
+            if any(source.contains(span) for source in fact_sources):
+                pool.add(key)
+            elif quote_context is not None and quote_context.contains(span):
+                pool.add(key)
+        ordered = sorted(pool, key=lambda key: (menu[key], key))
+        feasible_count = 0
+        for key in ordered:
+            start, end = menu[key]
+            if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+                continue
+            span = Span(start, end)
+            text = novel[start:end]
+            if not norm_carrier_text(text):
+                continue
+            cross_shot_spans = None
+            legal_split_spans = None
+            estimate = float(_estimate_duration(text))
+            feasible = False
+            if estimate <= cap + 0.01:
+                feasible = True
+            else:
+                cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
+                if cuts:
+                    parts_ok = True
+                    for left, right in cuts:
+                        piece = text[left:right]
+                        seconds = float(_estimate_duration(piece))
+                        if not norm_carrier_text(piece) or not 0 < seconds <= cap + 0.01:
+                            parts_ok = False
+                            break
+                    if parts_ok:
+                        feasible = True
+                        legal_split_spans = [[int(left), int(right)] for left, right in cuts]
+                if (not feasible and req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)):
+                    planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+                    if planned:
+                        feasible = True
+                        cross_shot_spans = [[int(left), int(right)] for left, right in planned]
+            if not feasible:
+                continue
+            feasible_count += 1
+            context = _catalog_context_span(
+                span, anchor, fact_sources, menu, group_bases, quotes,
+            )
+            omitted_before = (
+                novel[context.start:start]
+                if context.start <= start <= context.end else ""
+            )
+            omitted_after = (
+                novel[end:context.end]
+                if context.start <= end <= context.end else ""
+            )
+            row = {
+                "requirement_id": rid,
+                "source_id": key,
+                "covered": text,
+                "omitted_before": omitted_before,
+                "omitted_after": omitted_after,
+            }
+            if cross_shot_spans is not None:
+                row["cross_shot_spans"] = cross_shot_spans
+            if legal_split_spans is not None:
+                row["legal_split_spans"] = legal_split_spans
+            row["estimated_sec"] = round(estimate, 2)
+            rows.append(row)
+        if not feasible_count:
+            no_solution.append({
+                "requirement_id": rid,
+                "delivery": req.delivery,
+                "anchor_span": [int(anchor.start), int(anchor.end)],
+                "candidate_refs": ordered,
+                "code": "no_feasible_selection",
+                "reason": "no_legal_single_or_split_selection",
+                "required_actions": ["patch_requirements", "update_fact_sources", "replace_facts"],
+            })
+    return {
+        "rows": rows,
+        "no_solution": no_solution,
+        "requirement_count": len([
+            rid for rid, req in requirements.items() if req.delivery != VISUAL
+        ]),
+    }
+
+
 def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
-                     timing_failed=(), raw_data=None):
+                     timing_failed=(), raw_data=None, catalog=None):
     problems = _structured_problems(
         issues, data if isinstance(data, dict) else None, menu, novel, cap,
         raw_source_ids=_raw_source_id_map(raw_data),
@@ -1628,7 +1833,7 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
     checked_set = frozenset(checked)
     unchecked_set = frozenset(x for x in unchecked if isinstance(x, str) and x)
     timing_failed_set = frozenset(x for x in timing_failed if isinstance(x, str) and x)
-    return {
+    result = {
         "prepared": prepared,
         "issues": list(issues),
         "problems": problems,
@@ -1640,6 +1845,9 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
             "timing_failed_req_ids": tuple(sorted(timing_failed_set)),
         },
     }
+    if catalog is not None:
+        result["selection_catalog"] = catalog
+    return result
 
 
 def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False,
@@ -1862,6 +2070,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         data, requirements, menu, novel, cap, pick_facts, declared_req_ids,
         raw_anchors=_raw_anchor_id_map(raw_input),
     ))
+    catalog = _build_selection_catalog(data, raw_input, requirements, menu, novel, cap)
 
     collect_picks = []
     grouped_picks: dict[str, list[str]] = {}
@@ -2010,7 +2219,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     if issues:
         return _diagnose_result(
             None, issues, data, menu, novel, cap, checked, unchecked,
-            timing_failed=timing_failed_ids, raw_data=raw_input,
+            timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
         )
 
     picks = []
@@ -2027,27 +2236,39 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         timing_issues = _timing_issues(exc, data, novel, menu, requirements)
         return _diagnose_result(
             None, timing_issues, data, menu, novel, cap, checked, unchecked,
-            timing_failed=timing_failed_ids, raw_data=raw_input,
+            timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
         )
     except VoiceCompileError as exc:
         issue = (exc.code, exc.path, str(exc))
         return _diagnose_result(
             None, [issue], data, menu, novel, cap, checked, unchecked,
-            timing_failed=timing_failed_ids, raw_data=raw_input,
+            timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
         )
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}
     rows = []
     for f in lock.facts:
         for q in f.requirements:
             visual = q.delivery == VISUAL
-            texts = ([novel[q.anchor.start:q.anchor.end]] if visual else
-                     [u.text for u in lock.units if q.uid in u.requirement_ids])
-            rows.append(dict(id=q.uid, event_id=f.event_id, claim=statements[q.uid],
-                             carrier_mode="visual" if visual else "voice", evidence_spans=texts))
+            units = [] if visual else [
+                u for u in lock.units if q.uid in u.requirement_ids
+            ]
+            texts = ([novel[q.anchor.start:q.anchor.end]] if visual else [u.text for u in units])
+            row = dict(id=q.uid, event_id=f.event_id, claim=statements[q.uid],
+                       carrier_mode="visual" if visual else "voice", evidence_spans=texts)
+            cross_map = {
+                norm_carrier_text(u.text): [[int(a), int(b)] for a, b in u.cross_shot_spans]
+                for u in units if getattr(u, "cross_shot_spans", None)
+            }
+            if cross_map:
+                row["cross_shot_spans"] = cross_map
+            rows.append(row)
     projected["facts"] = rows
     snapshot = json.loads(json.dumps(asdict(lock), ensure_ascii=False))
-    return {
-        "prepared": Prepared(lock, projected, snapshot),
+    for row in snapshot.get("units") or ():
+        if isinstance(row, dict) and row.get("cross_shot_spans") is None:
+            row.pop("cross_shot_spans", None)
+    result = {
+        "prepared": Prepared(lock, projected, snapshot, catalog),
         "issues": [],
         "problems": [],
         "checked_phases": frozenset(checked),
@@ -2058,6 +2279,9 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             "timing_failed_req_ids": tuple(sorted(timing_failed_ids)),
         },
     }
+    if catalog is not None:
+        result["selection_catalog"] = catalog
+    return result
 
 
 def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False, known_characters=None):
@@ -2108,18 +2332,19 @@ SEMANTIC_REVIEW_SCHEMA = {"name": "voice_lock_semantic_review", "strict": True, 
     )),
 )}
 
-SEMANTIC_REVIEW_PROMPT = """独立核验已编译的事实来源、必达义务与固定声音，只输出 JSON。
-按三维度逐项对照本章原文与锁定记录，复核只针对影响剧情推进、因果转折、主体、受事、否定、条件、时间、说话人与载体准确性的实质缺口，装饰性环境描写与重复修饰维持原样：
-1. 维度 source_to_fact（原文 → 核心事实）：核对每条事实是否遗漏主线核心剧情（fact_omits_key_plot）、否定或条件极性（negation_polarity_error）、确定死亡依据（death_evidence_missing）。
-2. 维度 fact_to_requirement（核心事实 → 必达义务）：核对事实内义务是否遗漏关键信息（requirement_omits_key_obligation）、否定或条件极性（negation_polarity_error）、死亡依据（death_evidence_missing）；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息。
-3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken 与 inner_monologue 的 speaker 与原文实际发声者一致）、delivery_mode_mismatch（引号内出口台词标 spoken，引号内角色直接内心原话标 inner_monologue，旁白及第三人称叙述人物心理、判断或认知标 narration，仅凭动作结果可见标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖该义务核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。若锁定记录附带 revision_diffs（修订前后对照），须逐项核对修订后的载体、说话人、锚点、选材与义务表述是否完整保留原义务的关键结论、否定、条件、主体与因果借口。
-每条 finding 必须写全以下 7 个字段：
+SEMANTIC_REVIEW_PROMPT = """独立核验已编译来源、义务与固定声音，只输出 JSON。
+按三维度对照原文与锁定记录，只复核影响剧情推进、因果转折、主体、受事、否定、条件、时间、说话人与载体准确性的实质缺口，装饰性环境描写与重复修饰维持原样：
+1. 维度 source_to_fact（原文 → 核心事实）：核对事实遗漏主线核心剧情（fact_omits_key_plot）、否定或条件极性（negation_polarity_error）、确定死亡依据（death_evidence_missing）。
+2. 维度 fact_to_requirement（核心事实 → 必达义务）：核对义务遗漏关键信息（requirement_omits_key_obligation）、否定或条件极性（negation_polarity_error）、死亡依据（death_evidence_missing）；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息。
+3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken/inner_monologue 的 speaker 对齐原文发声者）、delivery_mode_mismatch（引号内出口台词标 spoken，引号内角色直接内心原话标 inner_monologue，旁白及第三人称叙述人物心理、判断或认知标 narration，仅凭动作结果可见标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。含 revision_diffs（修订前后对照）时，逐项核对修订后的载体、说话人、锚点、选材与义务表述是否完整保留原义务的关键结论、否定、条件、主体与因果借口。
+每条 finding 写全 7 字段：
 dimension 取 source_to_fact / fact_to_requirement / requirement_to_carrier；
 code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attribution_error / delivery_mode_mismatch / anchor_omits_key_conclusion / negation_polarity_error / death_evidence_missing；
-fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，source_to_fact 的 fact_omits_key_plot 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
-source_excerpt 为本章原文中逐字依据片段；reason 为缺陷说明；suggestion 为正向修订依据。
-若有 narration_checks，逐项把 statement 各分句与本项实播 text 对齐。omitted_before/after 仅供对照，声音证据限本项实播。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 数组，只列 narration_checks 中未报 finding 的 requirement_id，每个恰好一项，其余 ID 全部省略，写 requirement_id、voice_id、voice_excerpt（本项逐字实播）、explanation（说明何处交代了每个结论与条件）。全部受检项均有问题则填空数组。此时同时返回 findings 和 narration_proofs。
-没有 narration_checks 且全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
+fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，该 code 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
+source_excerpt 为原文逐字依据；reason 为缺陷说明；suggestion 为正向修订依据。
+若有 selection_catalog，结合 covered/omitted_before/omitted_after 逐项核对缺口并说明遗漏代价。
+若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 供对照，声音证据取本项实播及 requirement.anchor 范围。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；spoken_proofs 摘录逐字落在 requirement.anchor 实播子区间）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。
+没有 narration_checks、spoken_checks 且全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
 {"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
 
 
@@ -2151,18 +2376,65 @@ def _narration_checks(prepared, novel):
     return checks
 
 
+def _spoken_context_span(unit_span, anchor_span, quotes):
+    for quote in quotes:
+        if quote.contains(unit_span) and quote.contains(anchor_span):
+            return quote
+    for quote in quotes:
+        if quote.contains(anchor_span):
+            return quote
+    return unit_span
+
+
+def _spoken_checks(prepared, novel):
+    if not planb_cross_shot_enabled() or not novel:
+        return {}
+    anchors = {
+        q.uid: q.anchor for f in prepared.lock.facts for q in f.requirements
+    }
+    quotes = [quote for quote, _ in quoted_ranges(novel)]
+    checks = {}
+    for unit in prepared.lock.units:
+        if unit.delivery != DELIVERY_SPOKEN:
+            continue
+        for rid in unit.requirement_ids:
+            anchor = anchors.get(rid)
+            context = unit.span
+            if anchor is not None:
+                context = _spoken_context_span(unit.span, anchor, quotes)
+                if not (context.contains(anchor) and context.contains(unit.span)):
+                    context = unit.span if unit.span.contains(anchor) else anchor
+            if anchor is not None and context.contains(anchor):
+                omitted_before = novel[context.start:anchor.start]
+                omitted_after = novel[anchor.end:context.end]
+            else:
+                omitted_before = omitted_after = ""
+            checks.setdefault(rid, []).append(dict(
+                voice_id=f"V{unit.sequence}", text=unit.text, speaker=unit.speaker,
+                omitted_before=omitted_before, omitted_after=omitted_after,
+            ))
+    return checks
+
+
 def review_schema(packet):
-    if not packet.get("narration_checks"):
+    narration = packet.get("narration_checks")
+    spoken = packet.get("spoken_checks")
+    if not narration and not spoken:
         return SEMANTIC_REVIEW_SCHEMA
     schema = copy.deepcopy(SEMANTIC_REVIEW_SCHEMA)
     root = schema["schema"]
-    root["properties"]["narration_proofs"] = _many(_obj(
-        requirement_id=_TEXT, voice_id=_TEXT, voice_excerpt=_TEXT, explanation=_TEXT))
-    root["required"].append("narration_proofs")
+    if narration:
+        root["properties"]["narration_proofs"] = _many(_obj(
+            requirement_id=_TEXT, voice_id=_TEXT, voice_excerpt=_TEXT, explanation=_TEXT))
+        root["required"].append("narration_proofs")
+    if spoken:
+        root["properties"]["spoken_proofs"] = _many(_obj(
+            requirement_id=_TEXT, voice_id=_TEXT, voice_excerpt=_TEXT, explanation=_TEXT))
+        root["required"].append("spoken_proofs")
     return schema
 
 
-def _check_proofs(payload, prepared, novel, findings):
+def _check_narration_proofs(payload, prepared, novel, findings):
     checks = _narration_checks(prepared, novel)
     if not checks:
         return []
@@ -2199,6 +2471,62 @@ def _check_proofs(payload, prepared, novel, findings):
     return []
 
 
+def _check_spoken_proofs(payload, prepared, novel, findings):
+    checks = _spoken_checks(prepared, novel)
+    if not checks:
+        return []
+    proofs = payload.get("spoken_proofs") if isinstance(payload, dict) else None
+    pending = set(checks) - {f["requirement_id"] for f in findings}
+    if not isinstance(proofs, list):
+        return [_protocol_issue("spoken_proofs", "口播台词须逐项核对实播，缺失结论报 anchor_omits_key_conclusion，已覆盖须举证")]
+    anchors = {
+        q.uid: q.anchor for f in prepared.lock.facts for q in f.requirements
+    }
+    seen = set()
+    errors = []
+    for proof in proofs:
+        if not isinstance(proof, dict) or set(proof) != {
+            "requirement_id", "voice_id", "voice_excerpt", "explanation"
+        } or not all(isinstance(x, str) and x.strip() for x in proof.values()):
+            return [_protocol_issue("spoken_proofs", "实播举证字段缺失或非法")]
+        rid = proof["requirement_id"]
+        if rid in seen:
+            errors.append(f"{rid} 重复举证，仅保留一项")
+            continue
+        seen.add(rid)
+        if rid not in checks:
+            errors.append(f"{rid} 未列入 spoken_checks，删除多余举证")
+            continue
+        if rid not in pending:
+            errors.append(f"{rid} 已报 finding，删除该举证")
+            continue
+        anchor = anchors.get(rid)
+        anchor_text = None
+        if anchor is not None and isinstance(novel, str) and 0 <= anchor.start < anchor.end <= len(novel):
+            anchor_text = novel[anchor.start:anchor.end]
+        matched = any(
+            v["voice_id"] == proof["voice_id"]
+            and norm_carrier_text(proof["voice_excerpt"])
+            and proof["voice_excerpt"] in (anchor_text if anchor_text is not None else v["text"])
+            for v in checks[rid]
+        )
+        if not matched:
+            errors.append(f"{rid} 请核对本项 voice_id 并逐字引用 requirement.anchor 内实播范围")
+    missing = sorted(pending - seen)
+    if missing:
+        errors.append(f"{missing} 缺少举证，请报缺口或逐项给出实播依据")
+    if errors:
+        return [_protocol_issue("spoken_proofs", "；".join(errors))]
+    return []
+
+
+def _check_proofs(payload, prepared, novel, findings):
+    errors = _check_narration_proofs(payload, prepared, novel, findings)
+    if errors:
+        return errors
+    return _check_spoken_proofs(payload, prepared, novel, findings)
+
+
 def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
     claims = {row["id"]: row["claim"] for row in prepared.projected["facts"]}
@@ -2230,6 +2558,11 @@ def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     )
     if checks := _narration_checks(prepared, novel):
         packet["narration_checks"] = checks
+    if spoken_checks := _spoken_checks(prepared, novel):
+        packet["spoken_checks"] = spoken_checks
+    catalog = getattr(prepared, "catalog", None)
+    if catalog is not None:
+        packet["selection_catalog"] = catalog
     if revision_diffs:
         packet["revision_diffs"] = list(revision_diffs)
     return packet
@@ -2624,6 +2957,28 @@ def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
                 beat_unit = u
                 seen_voice_pos[vid] = i
                 declared_voices.append((i, path, vid, u))
+                if planb_cross_shot_enabled() and getattr(u, "cross_shot_spans", None):
+                    try:
+                        validate_cross_shot_spans(
+                            u.text, u.cross_shot_spans,
+                            cap=float(_bind_cap) if _bind_cap else 15.0,
+                        )
+                    except VoiceCompileError as exc:
+                        issues.append((
+                            "voice_cross_shot_invalid", f"{path}.voice_id",
+                            f"{vid} 跨镜连续发声跨度未通过程序校验：{exc.code}",
+                        ))
+                    if not any(quote.contains(u.span) for quote, _ in quoted_ranges(novel)):
+                        issues.append((
+                            "voice_cross_shot_invalid", f"{path}.voice_id",
+                            f"{vid} 跨镜连续发声未落在同一闭合引语内",
+                        ))
+                    if span is None or not span.contains(u.span):
+                        issues.append((
+                            "voice_cross_shot_source_mismatch", f"{path}.source_id",
+                            f"{vid} 跨镜连续发声须挂载在同一原文来源的相邻节拍；"
+                            f"本拍 source_id={b_source_id!r} 未覆盖该声音原文区间",
+                        ))
                 if b_event in events and b_event != u.event_id:
                     issues.append((
                         "voice_event_conflict",
