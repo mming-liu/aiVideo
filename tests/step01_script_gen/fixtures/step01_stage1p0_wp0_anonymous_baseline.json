@@ -1,0 +1,1317 @@
+{
+  "schema_version": "step01-stage1p0-wp0-anonymous-baseline.v1",
+  "title": "Anonymous WP0 frozen audit evidence and acceptance fixtures (offline only, no live calls)",
+  "anonymous": true,
+  "cap_sec": 15.0,
+  "chapter_budget_sec": 680.0,
+  "provenance": {
+    "audit_report": "docs/reviews/step01_codex_audit_20261231.md",
+    "baseline_branch": "feature/step01-unified-director",
+    "baseline_head": "aa5c539ad1e138c158cd8e1d2faf07259050bfab",
+    "samples_note": "Anonymous, deterministic, committed fixtures; no runtime dependency on scratch directories, production outputs or the source novel.",
+    "runs": {
+      "T1": {
+        "run_id": "602804cecde74cc4be585181ebdee7e8",
+        "run_tag": "602804ce",
+        "head": "f9f1ac196ea59a659e5e21f2882b9629042aa35a",
+        "calls": 3,
+        "facts": null,
+        "obligations": 50,
+        "deliveries": {
+          "narration": 29,
+          "spoken": 17,
+          "inner_monologue": 2,
+          "visual": 2
+        },
+        "terminal": "semantic_rejected",
+        "semantic_findings_current_protocol": {
+          "first": 17,
+          "second": 5
+        },
+        "mechanical_lock_units": 48,
+        "cross_shot_compiled_units": 0,
+        "diagnostic_cross_shot_records": 0,
+        "formal_consumable_cross_shot_units": 0,
+        "sample_keys": [
+          "semantic_counterexamples.key_consequence",
+          "semantic_counterexamples.speaker"
+        ],
+        "evidence_ref": "audit §2.2, §8, §9.2"
+      },
+      "T2": {
+        "run_id": "d2eca1715cb540d3abda17fa904dee1b",
+        "run_tag": "d2eca171",
+        "head": "2211bc62a317808a01ffbd9f292d34e2cd815b52",
+        "calls": 4,
+        "facts": null,
+        "obligations": 63,
+        "deliveries": {
+          "narration": 33,
+          "spoken": 14,
+          "inner_monologue": 2,
+          "visual": 14
+        },
+        "terminal": "semantic_rejected_stage2_capacity_overflow",
+        "semantic_findings_current_protocol": 9,
+        "mechanical_lock_units": 48,
+        "cross_shot_compiled_units": 0,
+        "diagnostic_cross_shot_records": 0,
+        "formal_consumable_cross_shot_units": 0,
+        "voice_estimate_sec": 509.728,
+        "stage2_packing": {
+          "code": "stage2_episode_capacity_overflow",
+          "first_event_sec": 71.6,
+          "first_event_dialogue_count": 0,
+          "second_event_sec": 139.177,
+          "second_event_dialogue_count": 1,
+          "combined_sec": 210.777
+        },
+        "sample_keys": [
+          "observations.T2.stage2_packing"
+        ],
+        "evidence_ref": "audit §2.2, §5.2, §5.4, §8"
+      },
+      "T3": {
+        "run_id": "89c05a3eae69411dbc61e4a513fb0d53",
+        "run_tag": "89c05a3e",
+        "head": "50ee1c6338131898997238fa4ca3a4eb49127ca3",
+        "calls": 4,
+        "facts": null,
+        "obligations": 55,
+        "deliveries": {
+          "narration": 30,
+          "spoken": 23,
+          "inner_monologue": 2,
+          "visual": 0
+        },
+        "terminal": "semantic_protocol_rejected",
+        "semantic_findings_current_protocol": 10,
+        "protocol_errors_current": 0,
+        "mechanical_lock_units": 53,
+        "cross_shot_compiled_units": 2,
+        "cross_shot_units": [
+          {
+            "voice_id": "V9",
+            "requirement_ids": [
+              "R9",
+              "R10"
+            ],
+            "duration_sec": 15.356,
+            "spans": [
+              [
+                0,
+                34
+              ],
+              [
+                34,
+                67
+              ]
+            ]
+          },
+          {
+            "voice_id": "V52",
+            "requirement_ids": [
+              "R53",
+              "R54"
+            ],
+            "duration_sec": 15.578,
+            "spans": [
+              [
+                0,
+                35
+              ],
+              [
+                35,
+                68
+              ]
+            ]
+          }
+        ],
+        "diagnostic_cross_shot_records": 2,
+        "formal_consumable_cross_shot_units": 0,
+        "voice_estimate_sec": 551.689,
+        "existing_fixture_ref": "tests/step01_script_gen/fixtures/step01_stage1p0_trial3_89c05a3e_bodies.json",
+        "sample_keys": [
+          "observations.T3.cross_shot_units"
+        ],
+        "evidence_ref": "audit §2.2, §8, §9.2"
+      },
+      "T4": {
+        "run_id": "f9765fba6d5e4623bc935d70fd0307c2",
+        "run_tag": "f9765fba",
+        "head": "edc3ae73afdf3e8568e7a3edff83965d6f336e28",
+        "calls": 3,
+        "facts": 20,
+        "obligations": 90,
+        "deliveries": {
+          "narration": 64,
+          "spoken": 23,
+          "inner_monologue": 3,
+          "visual": 0
+        },
+        "terminal": "stage1_lock_invalid_repair_exhausted",
+        "semantic_findings_current_protocol": null,
+        "mechanical_lock_units": null,
+        "cross_shot_compiled_units": null,
+        "diagnostic_cross_shot_records": null,
+        "formal_consumable_cross_shot_units": 0,
+        "voice_estimate_sec": 842.38,
+        "unrepresentable_groups": 3,
+        "sample_keys": [
+          "minimal_18s"
+        ],
+        "evidence_ref": "audit §2.2, §3.4, §7.2, §9.2"
+      },
+      "T5": {
+        "run_id": "1bf42c15abc343a7b96b3580c7f2253e",
+        "run_tag": "1bf42c15",
+        "head": "aa5c539ad1e138c158cd8e1d2faf07259050bfab",
+        "calls": 1,
+        "facts": 13,
+        "obligations": 74,
+        "deliveries": {
+          "narration": 46,
+          "spoken": 22,
+          "inner_monologue": 2,
+          "visual": 4
+        },
+        "terminal": "BUDGET_INFEASIBLE/no_legal_candidate",
+        "semantic_findings_current_protocol": null,
+        "mechanical_lock_units": null,
+        "cross_shot_compiled_units": 0,
+        "diagnostic_cross_shot_records": 2,
+        "formal_consumable_cross_shot_units": 0,
+        "voice_estimate_sec": 710.43,
+        "units_ok_sec": 647.21,
+        "failed_sec": 63.222,
+        "reported_floor_sec": 689.19,
+        "failed_groups": [
+          {
+            "requirement_ids": [
+              "R23",
+              "R24"
+            ],
+            "original_sec": 17.73,
+            "max_single_sec": 12.83
+          },
+          {
+            "requirement_ids": [
+              "R33",
+              "R34"
+            ],
+            "original_sec": 25.97,
+            "max_single_sec": 14.53
+          },
+          {
+            "requirement_ids": [
+              "R44",
+              "R45"
+            ],
+            "original_sec": 19.52,
+            "max_single_sec": 14.62
+          }
+        ],
+        "short_candidate_total_sec": 672.661,
+        "short_candidate_stage2": {
+          "code": "stage2_episode_capacity_overflow",
+          "detail": "plan_no_dialogue_lines",
+          "first_direct_dialogue_end_sec": 197.878,
+          "packed_estimate_sec": 736.16
+        },
+        "sample_keys": [
+          "t5_three_groups",
+          "minimal_18s",
+          "semantic_counterexamples.key_consequence",
+          "semantic_counterexamples.negation",
+          "semantic_counterexamples.condition"
+        ],
+        "evidence_ref": "audit §2.2, §3, §4, §5.3, §7.2, §9.3"
+      }
+    }
+  },
+  "minimal_18s": {
+    "novel_text": "值班员把登记簿放回桌上。值班员说：“仓库登记已经全部核对完毕。”\n\n值班记录员仔细核对了东侧仓库近三个月全部出入库单据的签收日期与经手印鉴，同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单。\n\n码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置，并到值班室核对了当班交接记录里登记的潮位变化和夜间巡逻人员签字，最后把发现的松动部位与缺损零件按迎检要求逐项抄录进整改清单手册。\n\n仓管员先清点了北侧货架存放的全部备品零件箱的标签编号、封条状态与堆码层数，随后又把南侧通道尽头那排待检货箱按到库日期、承运人与去向逐件重新归类登记。",
+    "novel_chars": 280,
+    "novel_sha256": "6351a71ea2149f91920bbafa34b8f3cd95667d71fef462cdf5e965d2dc23578a",
+    "budget_sec": 18.0,
+    "stage1_base": {
+      "characters": [
+        "值班员",
+        "值班记录员",
+        "码头巡检员",
+        "仓管员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班员放回登记簿并说明仓库登记核对完毕。码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+          "source_ids": [
+            "@1",
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "值班员把登记簿放回桌上。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            },
+            {
+              "id": "R2",
+              "statement": "值班员说明仓库登记已经全部核对完毕。",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@3",
+              "anchor_id": "@3"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置",
+          "source_ids": [
+            "@5"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@5.1",
+              "anchor_id": "@5.1"
+            },
+            {
+              "id": "R6",
+              "statement": "缆绳固定位置",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@5.2",
+              "anchor_id": "@5.2"
+            }
+          ]
+        }
+      ]
+    },
+    "stage1_legal": {
+      "characters": [
+        "值班员",
+        "值班记录员",
+        "码头巡检员",
+        "仓管员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班员放回登记簿并说明仓库登记核对完毕。码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+          "source_ids": [
+            "@1",
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "值班员把登记簿放回桌上。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            },
+            {
+              "id": "R2",
+              "statement": "值班员说明仓库登记已经全部核对完毕。",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@3",
+              "anchor_id": "@3"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置",
+          "source_ids": [
+            "@5"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@5.3",
+              "anchor_id": "@5.3"
+            },
+            {
+              "id": "R6",
+              "statement": "缆绳固定位置",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@5.3",
+              "anchor_id": "@5.3"
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "base_total_sec": 29.039,
+      "base_compiled_sec": 6.95,
+      "base_failed_sec": 22.089,
+      "base_floor_sec": 21.63,
+      "base_floor_complete": true,
+      "base_units_ok_sec": 6.95,
+      "base_problem_codes": [
+        "voice_unrepresentable",
+        "BUDGET_INFEASIBLE"
+      ],
+      "base_budget_cap_sec": 18.0,
+      "legal_total_sec": 14.95,
+      "legal_floor_sec": 14.95,
+      "legal_floor_complete": true
+    }
+  },
+  "s6_complete_positive": {
+    "novel_text": "值班员把登记簿放回桌上。值班员说：“仓库登记已经全部核对完毕。”\n\n记录员核对了东侧仓库单据的签收日期。记录员复查了南门岗哨的车辆牌号与核验人员。记录员还把近三个月全部出入库凭单按日期逐张摊开，依次抄录每张单据的编号、经手人、复核结果与异常说明，随后又把当班交接记录里登记的人员名单和往来车辆逐一对照，最后把发现的所有差异汇总成一份复核明细并把每一处改动的理由都写在备注栏里。\n\n巡检员检查了三号泊位系缆桩的磨损与缆绳位置。巡检员核对了潮位变化与巡逻记录并抄录整改清单。\n\n仓管员清点了北侧货架的备品箱标签与封条。仓管员按到库日期与承运人归类了待检货箱。",
+    "novel_chars": 277,
+    "novel_sha256": "d6aa2186f8191ad3837bd99eac60721687331f7b88150accdce334de98ba5a03",
+    "budget_sec": 45.0,
+    "stage1_draft": {
+      "characters": [
+        "值班员",
+        "记录员",
+        "巡检员",
+        "仓管员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班核对、巡检与归类。",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+          "source_ids": [
+            "@1",
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "值班员把登记簿放回桌上",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            },
+            {
+              "id": "R2",
+              "statement": "仓库登记已经全部核对完毕",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@3",
+              "anchor_id": "@3"
+            }
+          ]
+        },
+        {
+          "id": "F2",
+          "event_id": "E1",
+          "claim": "记录员核对单据、复查岗哨并整理差异。",
+          "source_ids": [
+            "@4",
+            "@5",
+            "@6"
+          ],
+          "requirements": [
+            {
+              "id": "R3",
+              "statement": "记录员核对了东侧仓库单据的签收日期",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@6.1",
+              "anchor_id": "@6.1"
+            },
+            {
+              "id": "R4",
+              "statement": "记录员复查了南门岗哨的车辆牌号与核验人员",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@6.2",
+              "anchor_id": "@6.2"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "巡检员检查系缆桩并核对潮位记录后抄录清单。",
+          "source_ids": [
+            "@7",
+            "@8"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "巡检员检查了三号泊位系缆桩的磨损与缆绳位置",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@7",
+              "anchor_id": "@7"
+            },
+            {
+              "id": "R6",
+              "statement": "巡检员核对了潮位变化与巡逻记录并抄录整改清单",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@8",
+              "anchor_id": "@8"
+            }
+          ]
+        },
+        {
+          "id": "F4",
+          "event_id": "E1",
+          "claim": "仓管员清点备品标签并归类待检货箱。",
+          "source_ids": [
+            "@9",
+            "@10"
+          ],
+          "requirements": [
+            {
+              "id": "R7",
+              "statement": "仓管员清点了北侧货架的备品箱标签与封条",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@9",
+              "anchor_id": "@9"
+            },
+            {
+              "id": "R8",
+              "statement": "仓管员按到库日期与承运人归类了待检货箱",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@10",
+              "anchor_id": "@10"
+            }
+          ]
+        }
+      ]
+    },
+    "stage1_repair": {
+      "characters": [
+        "值班员",
+        "记录员",
+        "巡检员",
+        "仓管员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班核对、巡检与归类。",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+          "source_ids": [
+            "@1",
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "值班员把登记簿放回桌上",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            },
+            {
+              "id": "R2",
+              "statement": "仓库登记已经全部核对完毕",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@3",
+              "anchor_id": "@3"
+            }
+          ]
+        },
+        {
+          "id": "F2",
+          "event_id": "E1",
+          "claim": "记录员核对单据、复查岗哨并整理差异。",
+          "source_ids": [
+            "@4",
+            "@5",
+            "@6"
+          ],
+          "requirements": [
+            {
+              "id": "R3",
+              "statement": "记录员核对了东侧仓库单据的签收日期",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@4",
+              "anchor_id": "@4"
+            },
+            {
+              "id": "R4",
+              "statement": "记录员复查了南门岗哨的车辆牌号与核验人员",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@5",
+              "anchor_id": "@5"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "巡检员检查系缆桩并核对潮位记录后抄录清单。",
+          "source_ids": [
+            "@7",
+            "@8"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "巡检员检查了三号泊位系缆桩的磨损与缆绳位置",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@7",
+              "anchor_id": "@7"
+            },
+            {
+              "id": "R6",
+              "statement": "巡检员核对了潮位变化与巡逻记录并抄录整改清单",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@8",
+              "anchor_id": "@8"
+            }
+          ]
+        },
+        {
+          "id": "F4",
+          "event_id": "E1",
+          "claim": "仓管员清点备品标签并归类待检货箱。",
+          "source_ids": [
+            "@9",
+            "@10"
+          ],
+          "requirements": [
+            {
+              "id": "R7",
+              "statement": "仓管员清点了北侧货架的备品箱标签与封条",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@9",
+              "anchor_id": "@9"
+            },
+            {
+              "id": "R8",
+              "statement": "仓管员按到库日期与承运人归类了待检货箱",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@10",
+              "anchor_id": "@10"
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "draft_problem_codes": [
+        "voice_unrepresentable"
+      ],
+      "repair_total_sec": 40.05,
+      "repair_unit_count": 8,
+      "repair_compiled_requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ]
+    }
+  },
+  "t5_three_groups": {
+    "budget_sec": 35.0,
+    "novel_text": "值班员合上了桌上的交接簿。\n\n值班员先清点了北侧货架全部备品箱的标签编号与封条状态，又沿着通道查看了那排待检货箱的到库日期、承运人和去向，随后回到值班台把发现的差错逐项补记进交接簿，最终这批差错让整个班组背上了管理混乱的坏名声。\n\n记录员仔细核对了东侧库房近三个月全部出入库单据的签收日期与经手印鉴，同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单，又把遗漏的差异逐项登记在复核清单里，并在末尾注明所有差异都已经当面交代清楚。\n\n巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置，又到值班室核对了当班交接记录里的潮位变化与巡逻人员签字，随后把松动部位与缺损零件抄录进整改清单，但自始至终都没有人看清那个离开者的模样。\n\n值班员说：“交接完毕。”",
+    "novel_chars": 338,
+    "novel_sha256": "b3211135ebacee8d22ab6c2a7b5fccb5fa9c6cd9aadf89131d9e132df3d743fa",
+    "stage1_draft": {
+      "characters": [
+        "值班员",
+        "记录员",
+        "巡检员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班交接与巡检。",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F0",
+          "event_id": "E1",
+          "claim": "值班员合上了桌上的交接簿。",
+          "source_ids": [
+            "@1"
+          ],
+          "requirements": [
+            {
+              "id": "R0",
+              "statement": "值班员合上了桌上的交接簿。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            }
+          ]
+        },
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员清点货架并把差错后果记入交接簿。",
+          "source_ids": [
+            "@2"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "又沿着通道查看了那排待检货箱的到库日期、承运人和去向，随后回到值班台把发现的差错逐项补记进交接簿",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@2.2",
+              "anchor_id": "@2.2"
+            },
+            {
+              "id": "R2",
+              "statement": "随后回到值班台把发现的差错逐项补记进交接簿，最终这批差错让整个班组背上了管理混乱的坏名声。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@2.3",
+              "anchor_id": "@2.3"
+            }
+          ]
+        },
+        {
+          "id": "F2",
+          "event_id": "E1",
+          "claim": "记录员核对单据与岗哨记录并登记差异。",
+          "source_ids": [
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R3",
+              "statement": "记录员仔细核对了东侧库房近三个月全部出入库单据的签收日期与经手印鉴",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@3.1",
+              "anchor_id": "@3.1"
+            },
+            {
+              "id": "R4",
+              "statement": "同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单，又把遗漏的差异逐项登记在复核清单里",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@3.2",
+              "anchor_id": "@3.2"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "巡检员检查设施并记录异常，无人看清离开者。",
+          "source_ids": [
+            "@4"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "又到值班室核对了当班交接记录里的潮位变化与巡逻人员签字，随后把松动部位与缺损零件抄录进整改清单",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@4.2",
+              "anchor_id": "@4.2"
+            },
+            {
+              "id": "R6",
+              "statement": "自始至终都没有人看清那个离开者的模样。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@4.3",
+              "anchor_id": "@4.3"
+            }
+          ]
+        },
+        {
+          "id": "F4",
+          "event_id": "E1",
+          "claim": "值班员说明交接完毕。",
+          "source_ids": [
+            "@5",
+            "@6"
+          ],
+          "requirements": [
+            {
+              "id": "R7",
+              "statement": "交接完毕。",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@6",
+              "anchor_id": "@6"
+            }
+          ]
+        }
+      ]
+    },
+    "stage1_short_counterexample": {
+      "characters": [
+        "值班员",
+        "记录员",
+        "巡检员"
+      ],
+      "events": [
+        {
+          "id": "E1",
+          "summary": "值班交接与巡检。",
+          "kind": "推进"
+        }
+      ],
+      "fatal_victims": [],
+      "facts": [
+        {
+          "id": "F0",
+          "event_id": "E1",
+          "claim": "值班员合上了桌上的交接簿。",
+          "source_ids": [
+            "@1"
+          ],
+          "requirements": [
+            {
+              "id": "R0",
+              "statement": "值班员合上了桌上的交接簿。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@1",
+              "anchor_id": "@1"
+            }
+          ]
+        },
+        {
+          "id": "F1",
+          "event_id": "E1",
+          "claim": "值班员清点货架并把差错后果记入交接簿。",
+          "source_ids": [
+            "@2"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "statement": "又沿着通道查看了那排待检货箱的到库日期、承运人和去向，随后回到值班台把发现的差错逐项补记进交接簿",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@2.4",
+              "anchor_id": "@2.4"
+            },
+            {
+              "id": "R2",
+              "statement": "随后回到值班台把发现的差错逐项补记进交接簿，最终这批差错让整个班组背上了管理混乱的坏名声。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@2.4",
+              "anchor_id": "@2.4"
+            }
+          ]
+        },
+        {
+          "id": "F2",
+          "event_id": "E1",
+          "claim": "记录员核对单据与岗哨记录并登记差异。",
+          "source_ids": [
+            "@3"
+          ],
+          "requirements": [
+            {
+              "id": "R3",
+              "statement": "记录员仔细核对了东侧库房近三个月全部出入库单据的签收日期与经手印鉴",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@3.2",
+              "anchor_id": "@3.2"
+            },
+            {
+              "id": "R4",
+              "statement": "同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单，又把遗漏的差异逐项登记在复核清单里",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@3.2",
+              "anchor_id": "@3.2"
+            }
+          ]
+        },
+        {
+          "id": "F3",
+          "event_id": "E1",
+          "claim": "巡检员检查设施并记录异常，无人看清离开者。",
+          "source_ids": [
+            "@4"
+          ],
+          "requirements": [
+            {
+              "id": "R5",
+              "statement": "又到值班室核对了当班交接记录里的潮位变化与巡逻人员签字，随后把松动部位与缺损零件抄录进整改清单",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@4.4",
+              "anchor_id": "@4.4"
+            },
+            {
+              "id": "R6",
+              "statement": "自始至终都没有人看清那个离开者的模样。",
+              "delivery": "narration",
+              "speaker": "",
+              "source_id": "@4.4",
+              "anchor_id": "@4.4"
+            }
+          ]
+        },
+        {
+          "id": "F4",
+          "event_id": "E1",
+          "claim": "值班员说明交接完毕。",
+          "source_ids": [
+            "@5",
+            "@6"
+          ],
+          "requirements": [
+            {
+              "id": "R7",
+              "statement": "交接完毕。",
+              "delivery": "spoken",
+              "speaker": "值班员",
+              "source_id": "@6",
+              "anchor_id": "@6"
+            }
+          ]
+        }
+      ]
+    },
+    "groups": [
+      {
+        "group_id": "overlap_reputation",
+        "source_run": "T5",
+        "source_requirement_ids": [
+          "R23",
+          "R24"
+        ],
+        "requirement_ids": [
+          "R1",
+          "R2"
+        ],
+        "selected_refs": {
+          "R1": "@2.2",
+          "R2": "@2.3"
+        },
+        "expected_merge_kind": "overlap",
+        "expected_merged_sec": 16.31,
+        "expected_max_single_sec": 11.8,
+        "short_ref": "@2.4",
+        "omitted_requirement_ids": [
+          "R1",
+          "R2"
+        ],
+        "expected_key_evidence": {
+          "R1": "到库日期、承运人和去向",
+          "R2": "管理混乱的坏名声"
+        }
+      },
+      {
+        "group_id": "comma_adjacent_review",
+        "source_run": "T5",
+        "source_requirement_ids": [
+          "R33",
+          "R34"
+        ],
+        "requirement_ids": [
+          "R3",
+          "R4"
+        ],
+        "selected_refs": {
+          "R3": "@3.1",
+          "R4": "@3.2"
+        },
+        "expected_merge_kind": "comma_adjacent",
+        "expected_merged_sec": 19.27,
+        "expected_max_single_sec": 11.63,
+        "short_ref": "@3.2",
+        "omitted_requirement_ids": [
+          "R3"
+        ],
+        "expected_key_evidence": {
+          "R3": "签收日期与经手印鉴"
+        }
+      },
+      {
+        "group_id": "overlap_unseen_conclusion",
+        "source_run": "T5",
+        "source_requirement_ids": [
+          "R44",
+          "R45"
+        ],
+        "requirement_ids": [
+          "R5",
+          "R6"
+        ],
+        "selected_refs": {
+          "R5": "@4.2",
+          "R6": "@4.3"
+        },
+        "expected_merge_kind": "overlap",
+        "expected_merged_sec": 15.64,
+        "expected_max_single_sec": 12.97,
+        "short_ref": "@4.4",
+        "omitted_requirement_ids": [
+          "R5",
+          "R6"
+        ],
+        "expected_key_evidence": {
+          "R5": "潮位变化与巡逻人员签字",
+          "R6": "自始至终都没有人看清那个离开者的模样"
+        }
+      }
+    ],
+    "expected": {
+      "draft_problem_codes": [
+        "voice_unrepresentable",
+        "voice_unrepresentable",
+        "voice_unrepresentable",
+        "BUDGET_INFEASIBLE"
+      ],
+      "draft_total_sec": 57.822,
+      "draft_compiled_sec": 6.6,
+      "draft_failed_sec": 51.222,
+      "draft_floor_sec": 43.0,
+      "draft_floor_complete": true,
+      "draft_units_ok_sec": 6.6,
+      "short_total_sec": 32.233,
+      "short_unit_count": 5
+    }
+  },
+  "semantic_counterexamples": {
+    "key_consequence": {
+      "novel_text": "值班员清点完货架后关灯离开。这次疏忽最终导致整批货物全部损毁并让商号背上了坏名声。值班员说：“货架已经清点完毕。”",
+      "novel_chars": 57,
+      "novel_sha256": "338bc55ba2a0ac29919acccc4a0169c0cd0b896f0d85eca1944dd7b10bea1ce6",
+      "bad_stage1": {
+        "characters": [
+          "值班员"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "交接与清点。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "这次疏忽最终导致整批货物全部损毁并让商号背上了坏名声。",
+            "source_ids": [
+              "@1",
+              "@2"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "这次疏忽最终导致整批货物全部损毁并让商号背上了坏名声",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@1",
+                "anchor_id": "@1"
+              }
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E1",
+            "claim": "值班员说货架已经清点完毕。",
+            "source_ids": [
+              "@3",
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R2",
+                "statement": "货架已经清点完毕",
+                "delivery": "spoken",
+                "speaker": "值班员",
+                "source_id": "@4",
+                "anchor_id": "@4"
+              }
+            ]
+          }
+        ]
+      },
+      "good_override": {
+        "fact_id": "F1",
+        "requirement_id": "R1",
+        "source_id": "@2",
+        "anchor_id": "@2"
+      },
+      "expected_omission_side": "omitted_after",
+      "expected_key_evidence": "整批货物全部损毁",
+      "expected_finding_code": "anchor_omits_key_conclusion",
+      "requested_requirement_id": "R1",
+      "control_requirement_id": "R2",
+      "unchanged_requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    "negation": {
+      "novel_text": "值班员合上登记簿并锁好抽屉。他从未允许任何人把未登记的货箱搬出仓库。值班员说：“货架已经清点完毕。”",
+      "novel_chars": 50,
+      "novel_sha256": "a1cae9e58fd23af296bbae4da3ccd64b8948bfb0f256db2b8827ec9cca28d1ab",
+      "bad_stage1": {
+        "characters": [
+          "值班员"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "交接与清点。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "他从未允许任何人把未登记的货箱搬出仓库。",
+            "source_ids": [
+              "@1",
+              "@2"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "他从未允许任何人把未登记的货箱搬出仓库",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@1",
+                "anchor_id": "@1"
+              }
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E1",
+            "claim": "值班员说货架已经清点完毕。",
+            "source_ids": [
+              "@3",
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R2",
+                "statement": "货架已经清点完毕",
+                "delivery": "spoken",
+                "speaker": "值班员",
+                "source_id": "@4",
+                "anchor_id": "@4"
+              }
+            ]
+          }
+        ]
+      },
+      "good_override": {
+        "fact_id": "F1",
+        "requirement_id": "R1",
+        "source_id": "@2",
+        "anchor_id": "@2"
+      },
+      "expected_omission_side": "omitted_after",
+      "expected_key_evidence": "从未允许",
+      "expected_finding_code": "anchor_omits_key_conclusion",
+      "requested_requirement_id": "R1",
+      "control_requirement_id": "R2",
+      "unchanged_requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    "condition": {
+      "novel_text": "只有核对完交接单并签字，值班员才允许货车驶出大门。值班员清点完货架后回到值班台。值班员说：“货架已经清点完毕。”",
+      "novel_chars": 56,
+      "novel_sha256": "380d4a9f688d8b6709f3743c0f3eb825e13cf1fab457a8dc8741cf342cf9b125",
+      "bad_stage1": {
+        "characters": [
+          "值班员"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "交接与清点。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "只有核对完交接单并签字，值班员才允许货车驶出大门。",
+            "source_ids": [
+              "@1",
+              "@2"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "只有核对完交接单并签字，值班员才允许货车驶出大门",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@2",
+                "anchor_id": "@2"
+              }
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E1",
+            "claim": "值班员说货架已经清点完毕。",
+            "source_ids": [
+              "@3",
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R2",
+                "statement": "货架已经清点完毕",
+                "delivery": "spoken",
+                "speaker": "值班员",
+                "source_id": "@4",
+                "anchor_id": "@4"
+              }
+            ]
+          }
+        ]
+      },
+      "good_override": {
+        "fact_id": "F1",
+        "requirement_id": "R1",
+        "source_id": "@1",
+        "anchor_id": "@1"
+      },
+      "expected_omission_side": "omitted_before",
+      "expected_key_evidence": "只有核对完交接单并签字",
+      "expected_finding_code": "anchor_omits_key_conclusion",
+      "requested_requirement_id": "R1",
+      "control_requirement_id": "R2",
+      "unchanged_requirement_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    "speaker": {
+      "novel_text": "甲合上账本说：“所有货箱已经核对完毕。”乙站在门边没有说话。",
+      "novel_chars": 30,
+      "novel_sha256": "4d86345304097c6aba817d712e21d7cf1e91a136e2586a73e36c9ec001c3c20b",
+      "bad_stage1": {
+        "characters": [
+          "甲",
+          "乙"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "核对货箱。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "甲称所有货箱已经核对完毕。",
+            "source_ids": [
+              "@1",
+              "@2"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "甲称所有货箱已经核对完毕",
+                "delivery": "spoken",
+                "speaker": "乙",
+                "source_id": "@2",
+                "anchor_id": "@2"
+              }
+            ]
+          }
+        ]
+      },
+      "good_override": {
+        "fact_id": "F1",
+        "requirement_id": "R1",
+        "speaker": "甲"
+      },
+      "expected_omission_side": "speaker_attribution",
+      "expected_key_evidence": "甲称所有货箱已经核对完毕",
+      "expected_finding_code": "speaker_attribution_error",
+      "requested_requirement_id": "R1",
+      "control_requirement_id": "",
+      "unchanged_requirement_ids": [
+        "R1"
+      ]
+    }
+  }
+}

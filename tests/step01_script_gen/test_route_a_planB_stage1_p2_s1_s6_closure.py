@@ -53,6 +53,7 @@ BUDGET = 680.0
 PLANB_ENV = "STEP01_ROUTE_A_PLANB_CROSS_SHOT"
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 CLOSURE_FIXTURE = FIXTURES_DIR / "step01_stage1p0_trial4_anonymous_closure.json"
+WP0_FIXTURE = FIXTURES_DIR / "step01_stage1p0_wp0_anonymous_baseline.json"
 
 
 @pytest.fixture(autouse=True)
@@ -1429,12 +1430,45 @@ def test_s6_deterministic_extension_both_schedulers_zero_stage1_envelope(monkeyp
 
 
 def test_s6_frozen_real_entry_to_stage2_offline_parity():
-    chapter, novel, menu = _chapter("primary")
+    fixture = json.loads(WP0_FIXTURE.read_text(encoding="utf-8"))
+    assert fixture["anonymous"] is True
+    chapter = fixture["s6_complete_positive"]
+    novel = chapter["novel_text"]
+    assert chapter["novel_chars"] == len(novel)
+    assert hashlib.sha256(novel.encode("utf-8")).hexdigest() == chapter["novel_sha256"]
+    _table, menu = lpt._source_menu(novel, CAP)
     draft = chapter["stage1_draft"]
     repair = chapter["stage1_repair"]
     patch = _repair_patch(draft, repair)
+
+    # WP0: the corrected S6 positive must first hit the repairable Stage 1
+    # defect, then its actual compiled text must cover every declared scope.
+    draft_diag = route.diagnose_stage1(draft, novel, menu, CAP, 45.0)
+    assert [code for code, _path, _reason in draft_diag["issues"]] == ["voice_unrepresentable"]
     prepared = route.diagnose_stage1(repair, novel, menu, CAP, 45.0)["prepared"]
     assert prepared is not None
+    compiled_by_req: dict[str, str] = {}
+    for unit in prepared.lock.units:
+        for rid in unit.requirement_ids:
+            compiled_by_req[rid] = compiled_by_req.get(rid, "") + unit.text
+    declared_ids = [
+        req["id"] for fact in repair["facts"] for req in fact["requirements"]
+    ]
+    assert sorted(compiled_by_req) == sorted(declared_ids)
+    for fact in repair["facts"]:
+        for req in fact["requirements"]:
+            assert compiler.norm_carrier_text(req["statement"]) in compiler.norm_carrier_text(
+                compiled_by_req[req["id"]]
+            ), req["id"]
+    packet = route.semantic_review_packet(prepared, novel)
+    assert not packet.get("narration_checks")
+    spoken_r2 = packet.get("spoken_checks", {}).get("R2", [])
+    assert spoken_r2 and not spoken_r2[0]["omitted_before"]
+    assert not spoken_r2[0]["omitted_after"]
+    assert prepared.lock.total_sec == pytest.approx(
+        chapter["expected"]["repair_total_sec"], abs=0.01,
+    )
+    assert len(prepared.lock.units) == chapter["expected"]["repair_unit_count"]
     stage2 = _build_stage2_with_visuals_and_fatal(prepared, menu)
 
     plans = []
