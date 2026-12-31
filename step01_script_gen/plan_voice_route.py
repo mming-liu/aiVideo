@@ -2422,7 +2422,8 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
     return result
 
 
-def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complete=True) -> dict:
+def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complete=True,
+                          *, floor_sec=None, floor_complete=False) -> dict:
     """Deterministic concrete-unit timing identity for non-regression adoption checks."""
     unit_rows = []
     compiled_sec = 0.0
@@ -2470,10 +2471,16 @@ def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complet
         rid for row in failed_rows for rid in row["requirement_ids"]
     }
     all_ids = sorted({str(rid) for rid in (obligation_ids or ()) if str(rid)})
+    has_floor = bool(
+        floor_complete and isinstance(floor_sec, (int, float))
+        and not isinstance(floor_sec, bool)
+    )
     return {
         "total_sec": round(compiled_sec + failed_sec, 3),
         "compiled_sec": round(compiled_sec, 3),
         "failed_sec": round(failed_sec, 3),
+        "floor_sec": round(float(floor_sec), 3) if has_floor else None,
+        "floor_complete": has_floor,
         "units": unit_rows,
         "failed_groups": failed_rows,
         "obligation_ids": all_ids,
@@ -2816,10 +2823,16 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         for item in fact["requirements"]
         if item.get("delivery") != VISUAL and str(item.get("id") or "")
     }
+    collected_floor = (
+        collected.get("budget_floor")
+        if isinstance(collected.get("budget_floor"), dict) else {}
+    )
     timing_metric = _voice_metric_payload(
         units, getattr(timing_error, "failed", ()) or (),
         obligation_ids=non_visual_ids,
         timing_complete=("timing" in collected_checked),
+        floor_sec=collected_floor.get("floor_sec"),
+        floor_complete=bool(collected_floor.get("floor_complete")),
     )
     timing_failed_ids: set[str] = set()
     if timing_error is not None:
@@ -2993,6 +3006,8 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             row.pop("cross_shot_spans", None)
     success_metric = _voice_metric_payload(
         lock.units, (), obligation_ids=non_visual_ids, timing_complete=True,
+        floor_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
+        floor_complete=True,
     )
     success_coverage = {
         "checked_phases": tuple(sorted(checked)),

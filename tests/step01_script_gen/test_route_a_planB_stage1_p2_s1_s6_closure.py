@@ -805,9 +805,11 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
     )
     assert watermark["per_event"][0]["remaining_sec"] < 0
     assert diag45["coverage"]["voice_metric"]["complete_obligations"] is True
+    assert diag45["coverage"]["voice_metric"]["floor_complete"] is True
+    assert diag45["coverage"]["voice_metric"]["floor_sec"] == pytest.approx(40.08, abs=0.01)
 
     # Adoption guard: same timing-domain obligations, clean compiled baseline,
-    # clone total time rises -> reject by concrete unit identity.
+    # clone total time rises under high watermark -> reject by concrete unit identity.
     base_problem = {
         "code": "voice_unrepresentable", "path": "R1",
         "target_refs": {"requirement_ids": ["R1"]}, "reason": "超限",
@@ -840,6 +842,7 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
         [base_problem], [],
         baseline_coverage=baseline_coverage,
         clone_coverage=clone_coverage,
+        budget_max=150.0,
     )
     assert rejected["adopt"] is False
     assert rejected["code"] == "local_revision_voice_budget_regressed"
@@ -853,6 +856,15 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
         "delivery": "narration", "span": [0, 10],
         "from_sec": 50.0, "to_sec": 70.0, "delta_sec": 20.0,
     }]
+
+    # Same increase inside the safe low-water zone must not be falsely rejected.
+    low_water = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage=baseline_coverage,
+        clone_coverage=clone_coverage,
+        budget_max=680.0,
+    )
+    assert low_water["adopt"] is True
 
     # Non-regression / improved clone is adopted.
     improved_rows = copy.deepcopy(baseline_coverage["voice_metric"]["units"])
@@ -881,7 +893,7 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
     assert same["adopt"] is True
 
     # Missing clone coverage (old callers) skips the guard; obligation identity
-    # change (split/merge) and unresolved failed groups also skip the guard.
+    # change (split/merge) also skips the guard.
     assert pvr.adoption_decision([base_problem], [], baseline_coverage=baseline_coverage)["adopt"] is True
     split_ids = pvr.adoption_decision(
         [base_problem], [],
@@ -892,24 +904,98 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
         },
     )
     assert split_ids["adopt"] is True
-    failed_baseline = pvr.adoption_decision(
-        [{
-            "code": "voice_unrepresentable", "path": "R1",
-            "target_refs": {"requirement_ids": ["R1"]}, "reason": "超限",
-        }], [],
-        baseline_coverage={
-            "checked_phases": ["facts", "picks", "timing"],
-            "voice_metric": _metric(100.0, failed_sec=20.0),
-        },
-        clone_coverage={
-            "checked_phases": ["facts", "picks", "timing"],
-            "voice_metric": _metric(130.0),
-        },
+
+    # A voice_unrepresentable baseline (failed_sec > 0.01) is no longer skipped
+    # wholesale: under high watermark a total rise is rejected by concrete unit
+    # identity, while the same rise in the safe low-water zone is adopted.
+    failed_base_coverage = {
+        "checked_phases": ["facts", "picks", "timing"],
+        "voice_metric": _metric(100.0, failed_sec=20.0),
+    }
+    failed_clone_coverage = {
+        "checked_phases": ["facts", "picks", "timing"],
+        "voice_metric": _metric(130.0),
+    }
+    failed_high_water = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage=failed_base_coverage,
+        clone_coverage=failed_clone_coverage,
+        budget_max=150.0,
     )
-    assert failed_baseline["adopt"] is True
+    assert failed_high_water["adopt"] is False
+    assert failed_high_water["code"] == "local_revision_voice_budget_regressed"
+    assert failed_high_water["voice_budget"]["regressed_units"] == [
+        {
+            "kind": "unit", "requirement_ids": ["R1"], "event_id": "E1",
+            "delivery": "narration", "span": [0, 10],
+            "from_sec": 50.0, "to_sec": 65.0, "delta_sec": 15.0,
+        },
+        {
+            "kind": "unit", "requirement_ids": ["R2"], "event_id": "E1",
+            "delivery": "narration", "span": [12, 22],
+            "from_sec": 50.0, "to_sec": 65.0, "delta_sec": 15.0,
+        },
+    ]
+    # Coverage budget_watermark is an equivalent budget source when kwarg omitted.
+    failed_high_from_coverage = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage={
+            **failed_base_coverage,
+            "budget_watermark": {"budget_sec": 150.0},
+        },
+        clone_coverage=failed_clone_coverage,
+    )
+    assert failed_high_from_coverage["code"] == "local_revision_voice_budget_regressed"
+    failed_low_water = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage=failed_base_coverage,
+        clone_coverage=failed_clone_coverage,
+        budget_max=680.0,
+    )
+    assert failed_low_water["adopt"] is True
+
+    # Floor-only regression: compiled total stays equal but the complete budget
+    # lower bound rises under high watermark -> reject by floor delta.
+    floor_base_coverage = {
+        "checked_phases": ["facts", "picks", "timing"],
+        "voice_metric": {
+            **_metric(100.0, failed_sec=20.0),
+            "floor_sec": 40.0, "floor_complete": True,
+        },
+    }
+    floor_clone_coverage = {
+        "checked_phases": ["facts", "picks", "timing"],
+        "voice_metric": {
+            **_metric(100.0),
+            "floor_sec": 45.0, "floor_complete": True,
+        },
+    }
+    floor_rejected = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage=floor_base_coverage,
+        clone_coverage=floor_clone_coverage,
+        budget_max=110.0,
+    )
+    assert floor_rejected["adopt"] is False
+    assert floor_rejected["code"] == "local_revision_voice_budget_regressed"
+    assert floor_rejected["voice_budget"]["delta_sec"] == 0.0
+    assert floor_rejected["voice_budget"]["baseline_floor_sec"] == 40.0
+    assert floor_rejected["voice_budget"]["clone_floor_sec"] == 45.0
+    assert floor_rejected["voice_budget"]["floor_delta_sec"] == 5.0
+    assert floor_rejected["voice_budget"]["regressed_units"] == []
+    assert "预算下界由 40.00s 上升至 45.00s" in floor_rejected["reason"]
+    assert "总估时由" not in floor_rejected["reason"]
+    floor_low_water = pvr.adoption_decision(
+        [base_problem], [],
+        baseline_coverage=floor_base_coverage,
+        clone_coverage=floor_clone_coverage,
+        budget_max=680.0,
+    )
+    assert floor_low_water["adopt"] is True
 
 
-def test_s4_adoption_total_regression_rejected_in_both_schedulers():
+def test_s4_low_water_conflict_repair_adopted_in_both_schedulers():
+    """False-reject probe: a legal low-water conflict repair must be adopted."""
     novel = (
         "值班员说：“仓库登记已经核对完毕。”\n\n"
         "值班员核对仓库登记。\n\n"
@@ -964,6 +1050,7 @@ def test_s4_adoption_total_regression_rejected_in_both_schedulers():
     assert {p["code"] for p in diag["problems"]} == {"voice_source_conflict"}
     assert diag["coverage"]["voice_metric"]["complete_obligations"] is True
     baseline_total = diag["coverage"]["voice_metric"]["total_sec"]
+    assert baseline_total < BUDGET * 0.75
 
     patch = _empty_patch(
         patch_requirements=[
@@ -983,35 +1070,194 @@ def test_s4_adoption_total_regression_rejected_in_both_schedulers():
     )["stage1"]
     clone_diag = route.diagnose_stage1(clone, novel, menu, CAP, BUDGET)
     assert clone_diag["issues"] == []
-    assert clone_diag["coverage"]["voice_metric"]["total_sec"] > baseline_total
+    clone_total = clone_diag["coverage"]["voice_metric"]["total_sec"]
+    assert clone_total > baseline_total
+    assert clone_total <= BUDGET
     decision = pvr.adoption_decision(
         diag["problems"], clone_diag["problems"],
         protected_fact_ids=["F1", "F2"], protected_req_ids=["R1", "R2"],
         affected_fact_ids=["F3"],
         baseline_coverage=diag["coverage"], clone_coverage=clone_diag["coverage"],
-        baseline_stage1=draft,
+        baseline_stage1=draft, budget_max=BUDGET,
+    )
+    assert decision["adopt"] is True
+    assert decision["code"] == ""
+    assert "voice_budget" not in decision
+
+    stage2 = _build_stage2_with_visuals_and_fatal(clone_diag["prepared"], menu)
+    outcomes = []
+    for scheduler in ("main", "legacy"):
+        svc = _StubSvc([
+            copy.deepcopy(draft), copy.deepcopy(patch), copy.deepcopy(stage2),
+        ])
+        res = _run_scheduler(
+            scheduler, novel, svc, budget_max=BUDGET,
+            semantic_reviewer=lambda packet: _review_payload(packet, []),
+        )
+        assert res["executable"] is True, (scheduler, res.get("failure"))
+        assert res["revision"]["stop_reason"] == "ok"
+        assert svc.calls == svc.responses_consumed == len(svc.requests) == 3
+        assert svc.live_calls == 0
+        assert svc.schemas == [
+            route.FACT_SCHEMA["name"], "voice_lock_local_patch",
+            route.BEAT_SCHEMA["name"],
+        ]
+        assert res["revision"]["stage_calls"]["stage1"] == 2
+        assert res["revision"]["stage_calls"]["stage2"] == 1
+        codes = set(res["acceptance"]["codes"])
+        assert "local_revision_voice_budget_regressed" not in codes
+        assert "voice_source_conflict" not in codes
+        outcomes.append((svc.schemas, sorted(codes), res["revision"]["stop_reason"]))
+    assert outcomes[0] == outcomes[1]
+
+
+def test_s4_high_water_voice_unrepresentable_regression_rejected_in_both_schedulers():
+    """True-regression probe: a voice_unrepresentable baseline is not bypassed."""
+    long_a = (
+        "值班员逐项核对东侧仓库近三个月全部出入库单据的签收日期与经手印鉴，"
+        "并逐项复查南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单。"
+    )
+    long_b = (
+        "码头巡检员沿栈桥逐一检查三号泊位系缆桩的磨损程度与缆绳固定位置，"
+        "又到值班室核对当班交接记录里登记的潮位变化和夜间巡逻人员签字，"
+        "最后把发现的松动部位与缺损零件逐项抄录进整改清单手册。"
+    )
+    novel = "\n\n".join([long_a, long_b, "值班员整理归档清单。"])
+    _table, menu = lpt._source_menu(novel, CAP)
+    budget = 21.0
+    draft = {
+        "characters": ["值班员", "码头巡检员"],
+        "events": [{
+            "id": "E1", "summary": "值班员与码头巡检员核对登记并整理清单。", "kind": "推进",
+        }],
+        "fatal_victims": [],
+        "facts": [
+            {
+                "id": "F1", "event_id": "E1",
+                "claim": "值班员核对出入库单据并复查岗哨登记。",
+                "source_ids": ["@1"],
+                "requirements": [{
+                    "id": "R1", "statement": "值班员核对出入库单据并复查岗哨登记。",
+                    "delivery": "narration", "speaker": "",
+                    "source_id": "@1", "anchor_id": "@1",
+                }],
+            },
+            {
+                "id": "F2", "event_id": "E1",
+                "claim": "值班员整理归档清单。",
+                "source_ids": ["@3"],
+                "requirements": [{
+                    "id": "R2", "statement": "值班员整理归档清单。",
+                    "delivery": "narration", "speaker": "",
+                    "source_id": "@3", "anchor_id": "@3",
+                }],
+            },
+        ],
+    }
+    diag = route.diagnose_stage1(draft, novel, menu, CAP, budget)
+    assert [p["code"] for p in diag["problems"]] == ["voice_unrepresentable"]
+    assert "BUDGET_INFEASIBLE" not in {
+        code for code, _path, _reason in diag["issues"]
+    }
+    base_metric = diag["coverage"]["voice_metric"]
+    assert base_metric["failed_sec"] > 0.01
+    assert base_metric["complete_obligations"] is True
+    assert base_metric["floor_complete"] is True
+    assert base_metric["total_sec"] < budget
+    watermark = diag["coverage"]["budget_watermark"]
+    assert watermark["ratio"] > 0.75
+    assert "voice_budget_ratio_high" in watermark["warnings"]
+    assert "voice_budget_over" not in watermark["warnings"]
+    base_sig = pvr.problem_signature(diag["problems"][0])
+
+    scope = pvr.localize_baseline_scope(draft, pvr.blocking_problems(diag["problems"]))
+    assert scope["affected_fact_ids"] == ["F1"]
+    assert scope["protected_fact_ids"] == ["F2"]
+    patch = _empty_patch(
+        patch_requirements=[_req_item(draft, "R1", source_id="@2", anchor_id="@2")],
+        update_fact_sources=[{
+            "fact_id": "F1", "add_source_ids": ["@2"], "remove_source_ids": [],
+        }],
+    )
+    applied = pvr.apply_local_patch(
+        draft, patch,
+        affected_fact_ids=scope["affected_fact_ids"],
+        protected_fact_ids=scope["protected_fact_ids"],
+        protected_req_ids=scope["protected_req_ids"],
+        allowed_ops=scope["allowed_ops"],
+        target_req_ids=scope["target_req_ids"],
+        menu=menu, novel=novel,
+        target_permissions=pvr.compute_target_permissions(diag["problems"], draft),
+        fact_permissions=pvr.compute_fact_permissions(diag["problems"], draft),
+    )
+    clone = applied["stage1"]
+    clone_diag = route.diagnose_stage1(clone, novel, menu, CAP, budget)
+    assert [p["code"] for p in clone_diag["problems"]] == ["voice_unrepresentable"]
+    assert pvr.problem_signature(clone_diag["problems"][0]) == base_sig
+    clone_metric = clone_diag["coverage"]["voice_metric"]
+    assert clone_metric["complete_obligations"] is True
+    assert clone_metric["floor_complete"] is True
+    assert clone_metric["failed_sec"] > base_metric["failed_sec"]
+    assert clone_metric["floor_sec"] > base_metric["floor_sec"]
+    assert clone_metric["total_sec"] > base_metric["total_sec"]
+    assert clone_metric["total_sec"] > budget
+
+    decision = pvr.adoption_decision(
+        diag["problems"], clone_diag["problems"],
+        protected_fact_ids=scope["protected_fact_ids"],
+        protected_req_ids=scope["protected_req_ids"],
+        affected_fact_ids=scope["affected_fact_ids"],
+        baseline_coverage=diag["coverage"], clone_coverage=clone_diag["coverage"],
+        baseline_stage1=draft, budget_max=budget,
     )
     assert decision["adopt"] is False
     assert decision["code"] == "local_revision_voice_budget_regressed"
-    assert decision["voice_budget"]["regressed_units"][0]["requirement_ids"] == ["R3"]
+    regression = decision["voice_budget"]
+    assert regression["baseline_total_sec"] == base_metric["total_sec"]
+    assert regression["clone_total_sec"] == clone_metric["total_sec"]
+    assert regression["delta_sec"] > 0
+    assert regression["baseline_floor_sec"] == base_metric["floor_sec"]
+    assert regression["clone_floor_sec"] == clone_metric["floor_sec"]
+    assert regression["floor_delta_sec"] > 0
+    base_row = base_metric["failed_groups"][0]
+    clone_row = clone_metric["failed_groups"][0]
+    assert regression["regressed_units"] == [{
+        "kind": "failed_group",
+        "requirement_ids": ["R1"],
+        "event_id": "",
+        "delivery": "",
+        "span": list(clone_row["span"]),
+        "from_sec": base_row["duration_sec"],
+        "to_sec": clone_row["duration_sec"],
+        "delta_sec": round(clone_row["duration_sec"] - base_row["duration_sec"], 3),
+    }]
 
     outcomes = []
     for scheduler in ("main", "legacy"):
         svc = _StubSvc([
-            copy.deepcopy(draft), copy.deepcopy(patch),
-            copy.deepcopy(patch), copy.deepcopy(patch),
+            copy.deepcopy(draft), copy.deepcopy(patch), copy.deepcopy(patch),
         ])
-        res = _run_scheduler(scheduler, novel, svc, budget_max=BUDGET)
+        res = _run_scheduler(scheduler, novel, svc, budget_max=budget)
         assert res["executable"] is False
         assert res["revision"]["stop_reason"] == "stagnation_identical_outcome"
         assert svc.calls == svc.responses_consumed == len(svc.requests) == 3
+        assert svc.live_calls == 0
         assert svc.schemas == [
             route.FACT_SCHEMA["name"], "voice_lock_local_patch",
             "voice_lock_local_patch",
         ]
         codes = set(res["acceptance"]["codes"])
         assert "local_revision_voice_budget_regressed" in codes
-        assert "voice_source_conflict" in codes
+        assert "voice_unrepresentable" in codes
+        assert "BUDGET_INFEASIBLE" not in codes
+        rejection_problems = [
+            p for p in (res["failure"] or {}).get("problems") or ()
+            if p.get("code") == "local_revision_voice_budget_regressed"
+        ]
+        assert rejection_problems
+        rejection_text = json.dumps(rejection_problems, ensure_ascii=False)
+        assert "预算下界由 12.70s 上升至 17.46s" in rejection_text
+        assert "R1" in rejection_text
         outcomes.append((svc.schemas, sorted(codes), res["revision"]["stop_reason"]))
     assert outcomes[0] == outcomes[1]
 

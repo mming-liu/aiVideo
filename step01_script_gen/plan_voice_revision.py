@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 
 from step01_script_gen.plan_voice_compiler import (
@@ -7144,22 +7145,60 @@ _VOICE_REGRESSION_DOMAIN_CODES = frozenset({
 })
 
 
+def _finite_seconds(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        return None
+    return seconds
+
+
+def _voice_budget_seconds(value) -> float | None:
+    seconds = _finite_seconds(value)
+    if seconds is None or seconds <= 0:
+        return None
+    return seconds
+
+
+def _coverage_voice_budget(coverage) -> float | None:
+    if not isinstance(coverage, dict):
+        return None
+    watermark = coverage.get("budget_watermark")
+    if not isinstance(watermark, dict):
+        return None
+    return _voice_budget_seconds(watermark.get("budget_sec"))
+
+
+def _voice_metric_floor(metric) -> float | None:
+    if not isinstance(metric, dict) or metric.get("floor_complete") is not True:
+        return None
+    seconds = _finite_seconds(metric.get("floor_sec"))
+    if seconds is None or seconds < 0:
+        return None
+    return seconds
+
+
 def _voice_metric_regression(
     baseline_metric, clone_metric, *, baseline_problems=(), clone_problems=(),
+    budget_max=None,
 ) -> dict | None:
-    """Identity-based total voice time non-regression guard.
+    """Identity-based voice timing/budget non-regression guard.
 
     Only compares timing-domain repair patches when both sides have a complete
-    timing measurement over the same obligation identity set: the total may
-    never rise, and the concrete unit identities that grew are reported (never
-    just a count).
+    timing measurement over the same obligation identity set.  Under budget
+    pressure (high watermark or over budget) neither the compiled total nor the
+    complete budget lower bound may rise, and the concrete unit/failed-group
+    identities that grew are always reported (never just a count).  Legitimate
+    repairs are exempt: a clone that stays inside the safe low-water zone, or
+    one that clears every ``voice_source_conflict`` while remaining within the
+    effective budget, is never rejected for a normal timing increase.
     """
-    problem_codes = {
-        str(problem.get("code") or "")
-        for problem in (*baseline_problems, *clone_problems)
-        if isinstance(problem, dict)
-    }
-    if problem_codes - _VOICE_REGRESSION_DOMAIN_CODES:
+    baseline_probs = [p for p in (baseline_problems or ()) if isinstance(p, dict)]
+    clone_probs = [p for p in (clone_problems or ()) if isinstance(p, dict)]
+    base_codes = {str(p.get("code") or "") for p in baseline_probs}
+    clone_codes = {str(p.get("code") or "") for p in clone_probs}
+    if (base_codes | clone_codes) - _VOICE_REGRESSION_DOMAIN_CODES:
         return None
     if not (isinstance(baseline_metric, dict) and isinstance(clone_metric, dict)):
         return None
@@ -7170,56 +7209,94 @@ def _voice_metric_regression(
         clone_metric.get("obligation_ids") or ()
     ):
         return None
-    try:
-        if (float(baseline_metric.get("failed_sec") or 0.0) > 0.01
-                or float(clone_metric.get("failed_sec") or 0.0) > 0.01):
-            # Resolving an unsplittable run into legal units can legitimately
-            # raise the compiled total; the guard targets regressions on an
-            # already fully compilable timing baseline.
+    base_total = _finite_seconds(baseline_metric.get("total_sec"))
+    clone_total = _finite_seconds(clone_metric.get("total_sec"))
+    if base_total is None or clone_total is None:
+        return None
+    base_floor = _voice_metric_floor(baseline_metric)
+    clone_floor = _voice_metric_floor(clone_metric)
+    total_rose = clone_total > base_total + 0.01
+    floor_rose = (
+        base_floor is not None and clone_floor is not None
+        and clone_floor > base_floor + 0.01
+    )
+    if not (total_rose or floor_rose):
+        return None
+    budget = _voice_budget_seconds(budget_max)
+    if budget is not None:
+        clone_effective = max(
+            clone_total, clone_floor if clone_floor is not None else clone_total,
+        )
+        floor_within_budget = clone_floor is None or clone_floor <= budget + 0.01
+        within_budget = clone_total <= budget + 0.01 and floor_within_budget
+        safe_low_water = (
+            within_budget
+            and clone_effective <= budget * VOICE_BUDGET_RATIO_WARN + 0.01
+        )
+        conflict_cleared = (
+            "voice_source_conflict" in base_codes
+            and "voice_source_conflict" not in clone_codes
+        )
+        if safe_low_water or (within_budget and conflict_cleared):
             return None
-        base_total = float(baseline_metric.get("total_sec") or 0.0)
-        clone_total = float(clone_metric.get("total_sec") or 0.0)
-    except (TypeError, ValueError):
-        return None
-    if clone_total <= base_total + 0.01:
-        return None
 
-    def _rows(metric):
-        rows = []
+    def _aggregated_rows(metric):
+        grouped: dict[tuple, dict] = {}
         for kind, key in (("unit", "units"), ("failed_group", "failed_groups")):
             for row in metric.get(key) or ():
                 if not isinstance(row, dict):
                     continue
                 span = row.get("span") or [0, 0]
+                try:
+                    start = int(span[0]) if len(span) > 0 else 0
+                    end = int(span[1]) if len(span) > 1 else 0
+                except (TypeError, ValueError, IndexError):
+                    start = end = 0
+                duration = _finite_seconds(row.get("duration_sec"))
+                if duration is None or duration < 0:
+                    duration = 0.0
+                req_ids = tuple(
+                    str(rid) for rid in (row.get("requirement_ids") or ())
+                )
                 ident = (
-                    tuple(str(rid) for rid in (row.get("requirement_ids") or ())),
+                    kind, req_ids,
                     str(row.get("event_id") or ""),
                     str(row.get("delivery") or ""),
-                    kind,
-                    int(span[0]) if len(span) > 0 else 0,
-                    int(span[1]) if len(span) > 1 else 0,
                 )
-                rows.append((ident, float(row.get("duration_sec") or 0.0)))
-        return rows
+                existing = grouped.get(ident)
+                if existing is None:
+                    grouped[ident] = {
+                        "kind": kind,
+                        "requirement_ids": list(req_ids),
+                        "event_id": ident[2],
+                        "delivery": ident[3],
+                        "span": [start, end],
+                        "duration": duration,
+                    }
+                else:
+                    existing["duration"] += duration
+                    if [start, end] < existing["span"]:
+                        existing["span"] = [start, end]
+        return grouped
 
-    base_map: dict[tuple, float] = {}
-    for ident, duration in _rows(baseline_metric):
-        base_map.setdefault(ident, duration)
+    base_rows = _aggregated_rows(baseline_metric)
+    clone_rows = _aggregated_rows(clone_metric)
     regressed_units: list[dict] = []
-    for ident, duration in _rows(clone_metric):
-        before = base_map.get(ident)
-        if before is not None and duration <= before + 0.01:
+    for ident in sorted(clone_rows):
+        row = clone_rows[ident]
+        before_row = base_rows.get(ident)
+        before = before_row["duration"] if before_row is not None else None
+        if before is not None and row["duration"] <= before + 0.01:
             continue
-        req_ids, event_id, delivery, kind, start, end = ident
         entry = {
-            "kind": kind,
-            "requirement_ids": list(req_ids),
-            "event_id": event_id,
-            "delivery": delivery,
-            "span": [start, end],
+            "kind": row["kind"],
+            "requirement_ids": list(row["requirement_ids"]),
+            "event_id": row["event_id"],
+            "delivery": row["delivery"],
+            "span": list(row["span"]),
             "from_sec": round(before, 3) if before is not None else None,
-            "to_sec": round(duration, 3),
-            "delta_sec": round(duration - (before or 0.0), 3),
+            "to_sec": round(row["duration"], 3),
+            "delta_sec": round(row["duration"] - (before or 0.0), 3),
         }
         if before is None:
             entry["new_unit"] = True
@@ -7228,13 +7305,18 @@ def _voice_metric_regression(
         item["kind"], tuple(item["requirement_ids"]), item["span"],
         item["event_id"], item["delivery"],
     ))
-    return {
+    result = {
         "baseline_total_sec": round(base_total, 3),
         "clone_total_sec": round(clone_total, 3),
         "delta_sec": round(clone_total - base_total, 3),
         "regressed_units": regressed_units[:12],
         "regressed_unit_count": len(regressed_units),
     }
+    if base_floor is not None and clone_floor is not None:
+        result["baseline_floor_sec"] = round(base_floor, 3)
+        result["clone_floor_sec"] = round(clone_floor, 3)
+        result["floor_delta_sec"] = round(clone_floor - base_floor, 3)
+    return result
 
 
 def adoption_decision(
@@ -7248,6 +7330,7 @@ def adoption_decision(
     clone_coverage: dict | None = None,
     baseline_verifier=None,
     baseline_stage1: dict | None = None,
+    budget_max: float | None = None,
 ) -> dict:
     """Identity-based adoption gate with four-way regression attribution.
 
@@ -7425,9 +7508,15 @@ def adoption_decision(
         clone_coverage.get("voice_metric")
         if isinstance(clone_coverage, dict) else None
     )
+    resolved_budget = (
+        _voice_budget_seconds(budget_max)
+        or _coverage_voice_budget(baseline_coverage)
+        or _coverage_voice_budget(clone_coverage)
+    )
     voice_regression = _voice_metric_regression(
         baseline_metric, clone_metric,
         baseline_problems=baseline_probs, clone_problems=clone_probs,
+        budget_max=resolved_budget,
     )
     if voice_regression is not None:
         units_preview = "；".join(
@@ -7435,14 +7524,30 @@ def adoption_decision(
             f"{item['from_sec'] if item['from_sec'] is not None else 'new'}->{item['to_sec']}s"
             for item in (voice_regression.get("regressed_units") or ())[:4]
         )
+        regression_parts = []
+        if float(voice_regression.get("delta_sec") or 0.0) > 0.01:
+            regression_parts.append(
+                f"总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
+                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s）"
+            )
+        if float(voice_regression.get("floor_delta_sec") or 0.0) > 0.01:
+            regression_parts.append(
+                f"预算下界由 {voice_regression['baseline_floor_sec']:.2f}s 上升至 "
+                f"{voice_regression['clone_floor_sec']:.2f}s"
+                f"（+{voice_regression['floor_delta_sec']:.2f}s）"
+            )
+        if not regression_parts:
+            regression_parts.append(
+                f"总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
+                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s）"
+            )
         return {
             **base,
             "adopt": False,
             "code": "local_revision_voice_budget_regressed",
             "path": "voice_units",
             "reason": (
-                f"补丁总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
-                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s），"
+                f"补丁{'；'.join(regression_parts)}，"
                 f"按具体单元身份判定为预算回归，回滚保留干净基线"
                 + (f"：{units_preview}" if units_preview else "")
             ),

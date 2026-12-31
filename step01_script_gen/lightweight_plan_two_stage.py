@@ -3780,6 +3780,7 @@ def _run_voice_route_two_stage_plan(
                         clone_coverage=clone_coverage,
                         baseline_verifier=_baseline_verify,
                         baseline_stage1=baseline_stage1,
+                        budget_max=eff_budget,
                     )
                     if (decision.get("adopt")
                             and applied.get("substantive_changes")
@@ -3879,6 +3880,7 @@ def _run_voice_route_two_stage_plan(
                                 clone_coverage=clone_coverage,
                                 baseline_verifier=_baseline_verify,
                                 baseline_stage1=baseline_stage1,
+                                budget_max=eff_budget,
                             )
                             if decision.get("adopt"):
                                 _ans_changes = pvr.detect_substantive_carrier_changes(
@@ -3993,6 +3995,7 @@ def _run_voice_route_two_stage_plan(
                             clone_coverage=_cand_cov,
                             baseline_verifier=_baseline_verify,
                             baseline_stage1=baseline_stage1,
+                            budget_max=eff_budget,
                         )
                         _retry_substantive = (
                             pvr.detect_substantive_carrier_changes(
@@ -5691,6 +5694,7 @@ def _run_two_stage_legacy_plan(
                     clone_coverage=clone_coverage,
                     baseline_verifier=_legacy_baseline_verify,
                     baseline_stage1=baseline_stage1,
+                    budget_max=eff_budget,
                 )
                 if (decision.get("adopt")
                         and applied.get("substantive_changes")
@@ -5792,6 +5796,7 @@ def _run_two_stage_legacy_plan(
                             clone_coverage=clone_coverage,
                             baseline_verifier=_legacy_baseline_verify,
                             baseline_stage1=baseline_stage1,
+                            budget_max=eff_budget,
                         )
                         if decision.get("adopt"):
                             _ans_changes = pvr.detect_substantive_carrier_changes(
@@ -5905,6 +5910,7 @@ def _run_two_stage_legacy_plan(
                         clone_coverage=_cand_cov,
                         baseline_verifier=_legacy_baseline_verify,
                         baseline_stage1=baseline_stage1,
+                        budget_max=eff_budget,
                     )
                     _legacy_retry_substantive = (
                         pvr.detect_substantive_carrier_changes(
