@@ -2,7 +2,7 @@
 transactional local Stage 1 revision (Route A v2 WP13/WP14).
 
 No services, orchestration or network imports.  Only standard library plus
-the deterministic compiler/timecode helpers are used.
+the deterministic compiler/timecode/feasibility helpers are used.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import json
 import math
 import re
 
+from step01_script_gen.plan_feasibility import norm_carrier_text
 from step01_script_gen.plan_voice_compiler import (
     VOICE_BUDGET_RATIO_WARN,
     Span,
@@ -2988,6 +2989,119 @@ def local_menu_slice(novel: str, menu: dict, affected_keys: set[str], *, cap: fl
     return "\n".join(lines)
 
 
+def _compact_candidate_record(record: dict) -> dict:
+    if not isinstance(record, dict):
+        return record
+    obligation_rows = {}
+    for rid, row in sorted((record.get("obligation_fidelity") or {}).items()):
+        if not isinstance(row, dict):
+            continue
+        obligation_rows[rid] = {
+            "fact_id": row.get("fact_id", ""),
+            "delivery": row.get("delivery", ""),
+            "speaker": row.get("speaker", ""),
+            "broadcast_text": row.get("broadcast_text", ""),
+            "statement_verbatim_covered": bool(row.get("statement_verbatim_covered")),
+            "anchor_covered": bool(row.get("anchor_covered")),
+            "covered_spans": [
+                item.get("span") for item in (row.get("covered_spans") or ())
+                if isinstance(item, dict)
+            ],
+            "omitted_spans": [
+                item for item in (row.get("omitted_spans") or ())
+                if isinstance(item, dict)
+            ],
+            "carrier_and_speaker_consistent": bool(
+                row.get("carrier_and_speaker_consistent", True)
+            ),
+            "content_complete": bool(row.get("content_complete")),
+            "requires_semantic_review": bool(row.get("requires_semantic_review")),
+        }
+    auth = (
+        record.get("authorization")
+        if isinstance(record.get("authorization"), dict) else {}
+    )
+    return {
+        "schema_version": record.get("schema_version", ""),
+        "candidate_kind": record.get("candidate_kind", ""),
+        "requirement_ids": list(record.get("requirement_ids") or ()),
+        "fact_ids": list(record.get("fact_ids") or ()),
+        "current": {
+            rid: {
+                "source_id": (view or {}).get("source_id", ""),
+                "anchor_id": (view or {}).get("anchor_id", ""),
+            }
+            for rid, view in sorted((record.get("current") or {}).items())
+            if isinstance(view, dict)
+        },
+        "candidate": {
+            rid: {
+                "source_id": (view or {}).get("source_id", ""),
+                "anchor_id": (view or {}).get("anchor_id", ""),
+            }
+            for rid, view in sorted((record.get("candidate") or {}).items())
+            if isinstance(view, dict)
+        },
+        "obligation_fidelity": obligation_rows,
+        "merged_estimate_sec": record.get("merged_estimate_sec"),
+        "identity_consistency": {
+            "all_consistent": bool(
+                (record.get("identity_consistency") or {}).get(
+                    "all_consistent", True,
+                )
+            ),
+        },
+        "content_complete": bool(record.get("content_complete")),
+        "incomplete_requirement_ids": list(
+            record.get("incomplete_requirement_ids") or ()
+        ),
+        "requires_semantic_review": bool(record.get("requires_semantic_review")),
+        "semantic_review_requirement_ids": list(
+            record.get("semantic_review_requirement_ids") or ()
+        ),
+        "authorization": {
+            "required_fields": list(auth.get("required_fields") or ()),
+            "required_ops": list(auth.get("required_ops") or ()),
+            "within_authorized_scope": bool(
+                auth.get("within_authorized_scope", True)
+            ),
+            "missing_fields": list(auth.get("missing_fields") or ()),
+            "missing_ops": list(auth.get("missing_ops") or ()),
+        },
+        "within_authorized_scope": bool(
+            record.get("within_authorized_scope", True)
+        ),
+    }
+
+
+def _compact_legal_actions_for_prompt(legal_actions):
+    """Render candidate fidelity evidence compactly for the local revision prompt."""
+    if not isinstance(legal_actions, dict):
+        return legal_actions
+    compact = {}
+    for key, value in legal_actions.items():
+        if key in ("single_candidate_catalog", "pair_candidate_catalog"):
+            continue
+        if key == "candidate_combinations":
+            compact_items = [
+                _compact_candidate_record(record)
+                for record in (value or ())
+                if isinstance(record, dict)
+                and record.get("candidate_kind") != "anchor_pair"
+            ]
+            if compact_items:
+                compact[key] = compact_items
+        elif key == "anchor_pair_candidates":
+            # Anchor-union combinations are already rendered with their
+            # incomplete obligation ids in the problem reason; the full fidelity
+            # records stay in the structured problem without duplicating the
+            # compact local-revision prompt.
+            continue
+        else:
+            compact[key] = value
+    return compact
+
+
 def build_local_revision_prompt(
     novel_text: str,
     baseline_stage1: dict,
@@ -3086,7 +3200,9 @@ def build_local_revision_prompt(
             "edit_scope": problem.get("edit_scope"),
             "dependencies": problem.get("dependencies"),
             "evidence": prompt_evidence,
-            "legal_actions": problem.get("legal_actions"),
+            "legal_actions": _compact_legal_actions_for_prompt(
+                problem.get("legal_actions")
+            ),
             "reason": problem.get("reason"),
         })
     reorder_line = "reorder_event_ids：仅在需要调整事件顺序时填完整事件 id 数组，其余填空数组。\n" if allow_reorder else ""
@@ -4966,6 +5082,16 @@ def apply_local_patch(
     substantive_changes = detect_substantive_carrier_changes(
         baseline_stage1, clone, menu=menu, novel=novel,
     )
+    fidelity_changes = [
+        {
+            "fact_id": str(change.get("fact_id") or ""),
+            "requirement_id": str(change.get("requirement_id") or ""),
+            "reasons": list(change.get("reasons") or ()),
+            "content_fidelity": copy.deepcopy(change.get("content_fidelity")),
+        }
+        for change in substantive_changes
+        if change.get("requirement_id")
+    ]
     return {
         "stage1": clone,
         "normalizations": norms,
@@ -4974,6 +5100,7 @@ def apply_local_patch(
         "protected_fact_ids": sorted(protected_facts),
         "lineage": lineage,
         "substantive_changes": substantive_changes,
+        "fidelity_changes": fidelity_changes,
         "requires_semantic_reverify": bool(
             patch["add_facts"]
             or any(entry.get("op") in ("split", "merge", "replace") for entry in lineage)
@@ -5024,6 +5151,409 @@ def _span_covers(outer_ref: str, inner_ref: str, menu) -> bool:
     if not isinstance(menu, dict) or outer_ref not in menu or inner_ref not in menu:
         return False
     return Span(*menu[outer_ref]).contains(Span(*menu[inner_ref]))
+
+
+# ---------------------------------------------------------------------------
+# WP2: per-obligation deterministic fidelity evidence and authorization scope
+# ---------------------------------------------------------------------------
+
+OBLIGATION_FIDELITY_SCHEMA = "step01.obligation_fidelity_candidate.v1"
+
+
+def _clean_span_list(spans) -> list[Span]:
+    cleaned: list[Span] = []
+    for item in spans or ():
+        if isinstance(item, Span):
+            start, end = item.start, item.end
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            start, end = item
+        else:
+            continue
+        if type(start) is int and type(end) is int and 0 <= start < end:
+            cleaned.append(Span(start, end))
+    return cleaned
+
+
+def normalize_span_ranges(spans) -> list[Span]:
+    """Sorted, merged integer intervals (deterministic, order-independent)."""
+    ordered = sorted(_clean_span_list(spans), key=lambda sp: (sp.start, sp.end))
+    merged: list[Span] = []
+    for span in ordered:
+        if merged and span.start <= merged[-1].end:
+            prev = merged[-1]
+            merged[-1] = Span(prev.start, max(prev.end, span.end))
+        else:
+            merged.append(span)
+    return merged
+
+
+def intersect_span_ranges(left, right) -> list[Span]:
+    out: list[Span] = []
+    right_norm = normalize_span_ranges(right)
+    for a in normalize_span_ranges(left):
+        for b in right_norm:
+            lo, hi = max(a.start, b.start), min(a.end, b.end)
+            if lo < hi:
+                out.append(Span(lo, hi))
+    return normalize_span_ranges(out)
+
+
+def subtract_span_ranges(outer, holes) -> list[Span]:
+    remaining = normalize_span_ranges(outer)
+    for hole in normalize_span_ranges(holes):
+        nxt: list[Span] = []
+        for span in remaining:
+            if hole.end <= span.start or span.end <= hole.start:
+                nxt.append(span)
+                continue
+            if span.start < hole.start:
+                nxt.append(Span(span.start, hole.start))
+            if hole.end < span.end:
+                nxt.append(Span(hole.end, span.end))
+        remaining = nxt
+    return normalize_span_ranges(remaining)
+
+
+def span_range_rows(spans, novel=None, *, include_text: bool = False) -> list[dict]:
+    rows = []
+    for span in normalize_span_ranges(spans):
+        row = {"span": [int(span.start), int(span.end)]}
+        if (include_text and isinstance(novel, str)
+                and 0 <= span.start < span.end <= len(novel)):
+            row["text"] = novel[span.start:span.end]
+        rows.append(row)
+    return rows
+
+
+def _span_pair_payload(span: Span | None) -> list[int] | None:
+    if span is None:
+        return None
+    return [int(span.start), int(span.end)]
+
+
+def statement_evidence_spans(novel, statement, *, limit: int = 8) -> list[Span]:
+    """Deterministic verbatim occurrences of an obligation statement in the novel.
+
+    No semantic matching, no keyword lists: exact (whitespace-trimmed) substring
+    search, optionally without one trailing sentence terminator.
+    """
+    if not isinstance(novel, str) or not novel:
+        return []
+    raw = str(statement or "").strip()
+    if not raw:
+        return []
+    needles = [raw]
+    trimmed = raw.rstrip("。！？!?；;")
+    if trimmed and trimmed != raw and len(trimmed) >= 2:
+        needles.append(trimmed)
+    out: list[Span] = []
+    for needle in needles:
+        pos = 0
+        while len(out) < limit:
+            idx = novel.find(needle, pos)
+            if idx < 0:
+                break
+            out.append(Span(idx, idx + len(needle)))
+            pos = idx + 1
+        if out:
+            break
+    return normalize_span_ranges(out)[:limit]
+
+
+def obligation_evidence_context(
+    novel, *, statement: str, delivery: str, anchor: Span | None,
+    fact_sources=(), quotes=(),
+) -> tuple[list[Span], list[Span]]:
+    """Return (context_spans, obligation_spans) for deterministic coverage math.
+
+    ``context_spans`` is the owning fact source clipped to the enclosing quote
+    for spoken/inner carriers; ``obligation_spans`` prefers the verbatim
+    statement occurrences inside that context and falls back to the anchor.
+    """
+    sources = normalize_span_ranges(fact_sources)
+    quote_spans = normalize_span_ranges(quotes)
+    if delivery in ("spoken", "inner_monologue") and anchor is not None:
+        sealed = next((q for q in quote_spans if q.contains(anchor)), None)
+        if sealed is not None:
+            clipped = []
+            for src in sources:
+                lo, hi = max(src.start, sealed.start), min(src.end, sealed.end)
+                if lo < hi:
+                    clipped.append(Span(lo, hi))
+            sources = normalize_span_ranges(clipped)
+    if not sources and anchor is not None:
+        sources = [anchor]
+    statement_spans = statement_evidence_spans(novel, statement)
+    if statement_spans:
+        in_context = [
+            sp for sp in statement_spans
+            if any(c.start <= sp.start and sp.end <= c.end for c in sources)
+        ]
+        obligation = normalize_span_ranges(in_context or statement_spans)
+    else:
+        obligation = [anchor] if anchor is not None else []
+    return sources, obligation
+
+
+def candidate_authorization(
+    *, required_fields=(), required_ops=(), allowed_ops=None,
+) -> dict:
+    """Check whether a candidate combo's required edits stay within current authorization."""
+    fields = sorted({str(f) for f in required_fields or () if str(f)})
+    ops = sorted({str(o) for o in required_ops or () if str(o)})
+    if allowed_ops is None:
+        allowed_list = None
+        allowed_set = set(_STAGE1_ONLY_OPS)
+        allowed_fields = set(_ALL_REQUIREMENT_FIELDS)
+        basis = "stage1_default_scope"
+    else:
+        allowed_set = {str(o) for o in allowed_ops if str(o)}
+        allowed_list = sorted(allowed_set)
+        allowed_fields = _default_fields_for_ops(allowed_set, restricted=True)
+        basis = "problem_allowed_ops"
+    missing_fields = sorted(set(fields) - allowed_fields)
+    full_rewrite_ops = {"rewrite_affected_facts", "replace_affected_facts"}
+    missing_ops: list[str] = []
+    for op in ops:
+        if op == "patch_requirements":
+            if not set(fields) <= allowed_fields:
+                missing_ops.append(op)
+        elif op == "update_fact_sources":
+            if op not in allowed_set and not (allowed_set & full_rewrite_ops):
+                missing_ops.append(op)
+        elif op not in allowed_set:
+            missing_ops.append(op)
+    return {
+        "required_fields": fields,
+        "required_ops": ops,
+        "allowed_ops": allowed_list,
+        "missing_fields": missing_fields,
+        "missing_ops": sorted(set(missing_ops)),
+        "within_authorized_scope": not missing_fields and not missing_ops,
+        "basis": basis,
+    }
+
+
+def requirement_fidelity_record(
+    novel, *, requirement_id: str, fact_id: str = "", statement: str = "",
+    delivery: str = "", speaker: str = "",
+    current_source_id: str = "", current_anchor_id: str = "",
+    candidate_source_id: str = "", candidate_anchor_id: str = "",
+    anchor_span: Span | None = None,
+    candidate_anchor_span: Span | None = None,
+    current_span: Span | None = None,
+    candidate_span: Span | None = None,
+    broadcast_spans=(), broadcast_text: str = "",
+    context_spans=(), obligation_spans=(),
+    carrier_and_speaker_consistent: bool = True,
+) -> dict:
+    """Per-obligation covered/omitted source intervals for one candidate choice."""
+    broadcast = normalize_span_ranges(broadcast_spans)
+    if not broadcast and candidate_span is not None:
+        broadcast = [candidate_span]
+    if not broadcast_text and isinstance(novel, str) and broadcast:
+        broadcast_text = "".join(
+            novel[sp.start:sp.end] for sp in broadcast
+            if 0 <= sp.start < sp.end <= len(novel)
+        )
+    candidates_obligation = normalize_span_ranges(obligation_spans)
+    context = normalize_span_ranges(context_spans)
+    covered_obligation = intersect_span_ranges(candidates_obligation, broadcast)
+    omitted_obligation = subtract_span_ranges(candidates_obligation, broadcast)
+    covered_context = intersect_span_ranges(context, broadcast)
+    omitted_context = subtract_span_ranges(context, broadcast)
+    norm_statement = norm_carrier_text(statement)
+    norm_broadcast = norm_carrier_text(broadcast_text)
+    statement_verbatim = bool(norm_statement) and norm_statement in norm_broadcast
+    effective_anchor_span = candidate_anchor_span or anchor_span
+    anchor_covered = bool(effective_anchor_span is not None and any(
+        sp.start <= effective_anchor_span.start
+        and effective_anchor_span.end <= sp.end
+        for sp in broadcast
+    ))
+    current_anchor_covered = bool(anchor_span is not None and any(
+        sp.start <= anchor_span.start and anchor_span.end <= sp.end
+        for sp in broadcast
+    ))
+    changed_selection = bool(candidate_source_id != current_source_id)
+    changed_anchor = bool(candidate_anchor_id != current_anchor_id)
+    content_complete = bool(
+        anchor_covered and not omitted_obligation
+        and carrier_and_speaker_consistent
+    )
+    requires_semantic_review = bool(
+        not content_complete or not statement_verbatim
+        or changed_selection or changed_anchor
+        or not carrier_and_speaker_consistent
+    )
+    return {
+        "requirement_id": requirement_id,
+        "fact_id": fact_id,
+        "delivery": delivery,
+        "speaker": speaker,
+        "current": {
+            "source_id": current_source_id,
+            "anchor_id": current_anchor_id,
+            "source_span": _span_pair_payload(current_span),
+            "anchor_span": _span_pair_payload(anchor_span),
+        },
+        "candidate": {
+            "source_id": candidate_source_id,
+            "anchor_id": candidate_anchor_id,
+            "source_span": _span_pair_payload(candidate_span),
+            "anchor_span": _span_pair_payload(candidate_anchor_span or anchor_span),
+        },
+        "broadcast_text": broadcast_text,
+        "broadcast_spans": span_range_rows(broadcast),
+        "statement_verbatim_covered": statement_verbatim,
+        "anchor_covered": anchor_covered,
+        "current_anchor_covered": current_anchor_covered,
+        "covered_spans": span_range_rows(covered_obligation, novel, include_text=True),
+        "omitted_spans": span_range_rows(omitted_obligation, novel, include_text=True),
+        "covered_context_spans": span_range_rows(covered_context),
+        "omitted_context_spans": span_range_rows(omitted_context),
+        "carrier_and_speaker_consistent": bool(carrier_and_speaker_consistent),
+        "content_complete": content_complete,
+        "requires_semantic_review": requires_semantic_review,
+    }
+
+
+def candidate_combination_record(
+    *,
+    requirement_ids, fact_ids, current, candidate,
+    broadcast_by_requirement, obligation_fidelity,
+    merged_estimate_sec, authorization=None, identity_consistency=None,
+) -> dict:
+    """Assemble one candidate combination with per-obligation fidelity summary."""
+    rids = sorted({str(r) for r in (requirement_ids or ()) if str(r)})
+    fids = sorted({str(f) for f in (fact_ids or ()) if str(f)})
+    fidelity = {
+        rid: obligation_fidelity[rid]
+        for rid in rids
+        if isinstance(obligation_fidelity, dict) and rid in obligation_fidelity
+    }
+    incomplete = sorted(
+        rid for rid, row in fidelity.items() if not row.get("content_complete")
+    )
+    semantic = sorted(
+        rid for rid, row in fidelity.items() if row.get("requires_semantic_review")
+    )
+    identity = dict(identity_consistency) if isinstance(identity_consistency, dict) else {}
+    if "all_consistent" in identity:
+        all_consistent = bool(identity.get("all_consistent"))
+    else:
+        all_consistent = all(
+            bool(entry.get("consistent", True))
+            for entry in identity.values() if isinstance(entry, dict)
+        )
+    identity["all_consistent"] = all_consistent
+    auth = authorization if isinstance(authorization, dict) else candidate_authorization()
+    content_complete = bool(fidelity) and not incomplete and all_consistent
+    return {
+        "schema_version": OBLIGATION_FIDELITY_SCHEMA,
+        "requirement_ids": rids,
+        "fact_ids": fids,
+        "current": {
+            rid: current[rid] for rid in rids
+            if isinstance(current, dict) and rid in current
+        },
+        "candidate": {
+            rid: candidate[rid] for rid in rids
+            if isinstance(candidate, dict) and rid in candidate
+        },
+        "broadcast": {
+            rid: broadcast_by_requirement[rid] for rid in rids
+            if isinstance(broadcast_by_requirement, dict) and rid in broadcast_by_requirement
+        },
+        "obligation_fidelity": fidelity,
+        "merged_estimate_sec": (
+            round(float(merged_estimate_sec), 3)
+            if isinstance(merged_estimate_sec, (int, float))
+            and not isinstance(merged_estimate_sec, bool) else None
+        ),
+        "identity_consistency": identity,
+        "content_complete": content_complete,
+        "incomplete_requirement_ids": incomplete,
+        "requires_semantic_review": bool(semantic or not content_complete),
+        "semantic_review_requirement_ids": semantic,
+        "authorization": auth,
+        "within_authorized_scope": bool(auth.get("within_authorized_scope", True)),
+    }
+
+
+def _requirement_fidelity_delta(
+    base_req: dict, cand_req: dict, *,
+    base_src: str, base_anc: str, cand_src: str, cand_anc: str,
+    menu, novel,
+) -> dict | None:
+    """Deterministic before/after statement-evidence coverage for one modified obligation."""
+    if not isinstance(menu, dict) or not isinstance(novel, str):
+        return None
+
+    def _span_of(ref: str) -> Span | None:
+        bounds = menu.get(ref) if isinstance(ref, str) else None
+        if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+            start, end = bounds
+            if (type(start) is int and type(end) is int
+                    and 0 <= start < end <= len(novel)):
+                return Span(start, end)
+        return None
+
+    base_spans = [sp for sp in (_span_of(base_src), _span_of(base_anc)) if sp is not None]
+    cand_spans = [sp for sp in (_span_of(cand_src), _span_of(cand_anc)) if sp is not None]
+    statement = str(base_req.get("statement") or "")
+    statement_spans = statement_evidence_spans(novel, statement)
+    before_covered = intersect_span_ranges(statement_spans, base_spans)
+    after_covered = intersect_span_ranges(statement_spans, cand_spans)
+    lost = subtract_span_ranges(before_covered, cand_spans)
+    before_anchor = _span_of(base_anc)
+    after_anchor = _span_of(cand_anc)
+    before_delivery = str(base_req.get("delivery") or "")
+    after_delivery = str(cand_req.get("delivery") or "")
+    before_speaker = str(base_req.get("speaker") or "")
+    after_speaker = str(cand_req.get("speaker") or "")
+
+    def _cover_text(spans: list[Span]) -> str:
+        if not spans:
+            return ""
+        return "".join(
+            novel[sp.start:sp.end] for sp in normalize_span_ranges(spans)
+            if 0 <= sp.start < sp.end <= len(novel)
+        )
+
+    content_loss = bool(lost) or bool(
+        before_covered and after_covered == []
+    )
+    return {
+        "before_statement_covered": bool(before_covered),
+        "after_statement_covered": bool(after_covered),
+        "omitted_statement_spans": span_range_rows(lost, novel, include_text=True),
+        "before_broadcast_text": _cover_text(base_spans),
+        "after_broadcast_text": _cover_text(cand_spans),
+        "before_anchor_text": (
+            novel[before_anchor.start:before_anchor.end] if before_anchor is not None else ""
+        ),
+        "after_anchor_text": (
+            novel[after_anchor.start:after_anchor.end] if after_anchor is not None else ""
+        ),
+        "before_delivery": before_delivery,
+        "after_delivery": after_delivery,
+        "before_speaker": before_speaker,
+        "after_speaker": after_speaker,
+        "delivery_changed": before_delivery != after_delivery,
+        "speaker_changed": before_speaker != after_speaker,
+        "anchor_changed": base_anc != cand_anc,
+        "selection_changed": base_src != cand_src,
+        "visual_carrier_only": after_delivery == VISUAL and before_delivery != VISUAL,
+        "content_loss": content_loss,
+        "statement_evidence_lost": bool(lost),
+        "requires_semantic_review": bool(
+            content_loss or base_anc != cand_anc or base_src != cand_src
+            or before_delivery != after_delivery
+            or before_speaker != after_speaker
+            or statement != str(cand_req.get("statement") or "")
+        ),
+    }
 
 
 def detect_substantive_carrier_changes(
@@ -5132,7 +5662,18 @@ def detect_substantive_carrier_changes(
                     covers_src = bool(cand_src) and _span_covers(cand_src, base_src, menu)
                     if not covers_src and not covers_anc:
                         reasons.append("selection_not_covered")
-            if reasons:
+            fidelity_delta = _requirement_fidelity_delta(
+                base_req, cand_req,
+                base_src=base_src, base_anc=base_anc,
+                cand_src=cand_src, cand_anc=cand_anc,
+                menu=menu, novel=novel,
+            )
+            statement_evidence_lost = bool(
+                fidelity_delta and fidelity_delta.get("statement_evidence_lost")
+            )
+            if statement_evidence_lost and "statement_evidence_not_covered" not in reasons:
+                reasons.append("statement_evidence_not_covered")
+            if reasons or statement_evidence_lost:
                 before_obj = {
                     "statement": str(base_req.get("statement") or ""),
                     "delivery": str(base_req.get("delivery") or ""),
@@ -5157,14 +5698,17 @@ def detect_substantive_carrier_changes(
                 if cand_pstatus in ("duplicate_same", "duplicate_conflict"):
                     after_obj["pick_status"] = cand_pstatus
                     after_obj["conflict_sources"] = list(cand_conflicts)
-                findings.append({
+                finding = {
                     "kind": reasons[0],
                     "reasons": reasons,
                     "fact_id": fid,
                     "requirement_id": rid,
                     "before": before_obj,
                     "after": after_obj,
-                })
+                }
+                if fidelity_delta is not None:
+                    finding["content_fidelity"] = fidelity_delta
+                findings.append(finding)
         for rid, cand_req in cand_reqs.items():
             if rid in base_reqs:
                 continue
@@ -5436,14 +5980,23 @@ def build_revision_diff_evidence(
                         before_mod["conflict_sources"] = list(base_conflicts)
                     if cand_conflicts:
                         after_mod["conflict_sources"] = list(cand_conflicts)
-                diffs.append({
+                diff_entry = {
                     "kind": "requirement_modified",
                     "fact_id": fid,
                     "requirement_id": rid,
                     "changed_fields": sorted(set(changed)),
                     "before": before_mod,
                     "after": after_mod,
-                })
+                }
+                fidelity_delta = _requirement_fidelity_delta(
+                    base_req, cand_req,
+                    base_src=base_src, base_anc=base_anc,
+                    cand_src=cand_src, cand_anc=cand_anc,
+                    menu=menu, novel=novel,
+                )
+                if fidelity_delta is not None:
+                    diff_entry["content_fidelity"] = fidelity_delta
+                diffs.append(diff_entry)
     for entry in lineage or ():
         if isinstance(entry, dict) and entry.get("op") in ("split", "merge", "replace"):
             diffs.append({

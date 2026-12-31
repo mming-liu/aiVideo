@@ -468,6 +468,570 @@ def _selection_occupants(data, menu) -> list[dict]:
     return occupants
 
 
+def _menu_span_for_ref(ref, menu, novel):
+    if (not isinstance(ref, str) or not isinstance(menu, dict)
+            or not isinstance(novel, str) or ref not in menu):
+        return None
+    bounds = menu[ref]
+    if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+        return None
+    start, end = bounds
+    if not (type(start) is int and type(end) is int
+            and 0 <= start < end <= len(novel)):
+        return None
+    return Span(start, end)
+
+
+def _unique_pick_refs(data) -> dict[str, str]:
+    grouped: dict[str, list[str]] = {}
+    if isinstance(data, dict):
+        for pick in _seq(data.get("voice_picks")):
+            if not isinstance(pick, dict):
+                continue
+            rid = str(pick.get("requirement_id") or "")
+            ref = str(pick.get("source_id") or "")
+            if rid and ref:
+                grouped.setdefault(rid, []).append(ref)
+    return {
+        rid: refs[0] for rid, refs in grouped.items()
+        if refs and len(set(refs)) == 1
+    }
+
+
+def _ref_for_span(span, menu) -> str:
+    if span is None or not isinstance(menu, dict):
+        return ""
+    matches = sorted(
+        key for key, bounds in menu.items()
+        if isinstance(bounds, (tuple, list)) and len(bounds) == 2
+        and bounds[0] == span.start and bounds[1] == span.end
+    )
+    return matches[0] if matches else ""
+
+
+def _fidelity_meta_by_rid(
+    data, raw_input, requirements, menu, novel, rids, *,
+    anchor_overrides=None, fact_sources_overrides=None,
+    anchor_ref_overrides=None,
+    delivery_overrides=None, speaker_overrides=None,
+    fact_id_overrides=None, event_id_overrides=None,
+    current_source_overrides=None,
+) -> dict[str, dict]:
+    """Deterministic per-obligation metadata + evidence spans for fidelity math."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    rids = [str(rid) for rid in rids if str(rid)]
+    quotes = [quote for quote, _ in quoted_ranges(novel)] if isinstance(novel, str) else []
+    known = set(rids)
+    meta: dict[str, dict] = {
+        rid: {
+            "fact_id": "", "event_id": "", "statement": "",
+            "delivery": "", "speaker": "", "anchor_ref": "",
+            "anchor_span": None, "fact_sources": [],
+        }
+        for rid in rids
+    }
+    sources_to_scan = (data,) if raw_input is data else (data, raw_input)
+    for source in sources_to_scan:
+        if not isinstance(source, dict):
+            continue
+        for fact in _seq(source.get("facts")):
+            if not isinstance(fact, dict):
+                continue
+            fid = str(fact.get("id") or "")
+            event_id = str(fact.get("event_id") or "")
+            fact_sources = [
+                sp for ref in _seq(fact.get("source_ids"))
+                if (sp := _menu_span_for_ref(ref, menu, novel)) is not None
+            ]
+            for req in _seq(fact.get("requirements")):
+                if not isinstance(req, dict):
+                    continue
+                rid = str(req.get("id") or "")
+                if rid not in known:
+                    continue
+                entry = meta[rid]
+                if not entry["fact_id"]:
+                    entry["fact_id"] = fid
+                if not entry["event_id"]:
+                    entry["event_id"] = event_id
+                if not entry["statement"]:
+                    entry["statement"] = str(req.get("statement") or "")
+                if not entry["delivery"]:
+                    entry["delivery"] = str(req.get("delivery") or "")
+                if not entry["speaker"]:
+                    entry["speaker"] = str(req.get("speaker") or "")
+                anchor_raw = req.get("anchor_id")
+                if (not entry["anchor_ref"] and isinstance(anchor_raw, str)
+                        and anchor_raw.strip()):
+                    entry["anchor_ref"] = anchor_raw.strip()
+                if not entry["fact_sources"]:
+                    entry["fact_sources"] = fact_sources
+    picks = _unique_pick_refs(data)
+    raw_src = _raw_source_id_map(raw_input)
+    raw_anc = _raw_anchor_id_map(raw_input)
+    for rid in rids:
+        entry = meta[rid]
+        req = requirements.get(rid) if isinstance(requirements, dict) else None
+        if req is not None:
+            if not entry["delivery"]:
+                entry["delivery"] = str(getattr(req, "delivery", "") or "")
+            if not entry["speaker"]:
+                entry["speaker"] = str(getattr(req, "speaker", "") or "")
+            if entry["anchor_span"] is None and getattr(req, "anchor", None) is not None:
+                entry["anchor_span"] = req.anchor
+        if not entry["anchor_ref"]:
+            override_anchor_ref = (
+                anchor_ref_overrides.get(rid)
+                if isinstance(anchor_ref_overrides, dict) else None
+            )
+            entry["anchor_ref"] = override_anchor_ref or raw_anc.get(rid, "")
+        if entry["anchor_span"] is None:
+            entry["anchor_span"] = _menu_span_for_ref(entry["anchor_ref"], menu, novel)
+        if entry["anchor_span"] is None and isinstance(requirements, dict):
+            req = requirements.get(rid)
+            if req is not None:
+                entry["anchor_span"] = getattr(req, "anchor", None)
+        if not entry["anchor_ref"] and entry["anchor_span"] is not None:
+            entry["anchor_ref"] = _ref_for_span(entry["anchor_span"], menu)
+        entry["current_ref"] = (
+            picks.get(rid)
+            or raw_src.get(rid, "")
+            or raw_anc.get(rid, "")
+            or entry["anchor_ref"]
+        )
+        for key, override in (
+            ("fact_id", fact_id_overrides), ("event_id", event_id_overrides),
+            ("delivery", delivery_overrides), ("speaker", speaker_overrides),
+            ("anchor_span", anchor_overrides),
+            ("fact_sources", fact_sources_overrides),
+            ("current_ref", current_source_overrides),
+        ):
+            if isinstance(override, dict) and rid in override and override[rid] is not None:
+                entry[key] = override[rid]
+        entry["current_span"] = _menu_span_for_ref(entry["current_ref"], menu, novel)
+        if entry["anchor_span"] is None and entry["anchor_ref"]:
+            entry["anchor_span"] = _menu_span_for_ref(entry["anchor_ref"], menu, novel)
+        context_spans, obligation_spans = pvr.obligation_evidence_context(
+            novel,
+            statement=entry["statement"],
+            delivery=entry["delivery"],
+            anchor=entry["anchor_span"],
+            fact_sources=entry["fact_sources"],
+            quotes=quotes,
+        )
+        entry["context_spans"] = context_spans
+        entry["obligation_spans"] = obligation_spans
+    return meta
+
+
+def _evaluate_candidate_assignment(
+    novel, menu, meta_by_rid, *,
+    candidate_sources, candidate_anchors=None, current_sources=None,
+    allowed_ops=None, required_ops_by_rid=None, runs=None,
+) -> dict:
+    """Evaluate one assignment combo with compiler-aligned timing and fidelity evidence."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    rids = sorted(str(rid) for rid in (candidate_sources or {}) if str(rid))
+    anchors = candidate_anchors if isinstance(candidate_anchors, dict) else {}
+    currents = current_sources if isinstance(current_sources, dict) else {}
+    current_map: dict[str, str] = {}
+    candidate_map: dict[str, str] = {}
+    anchor_map: dict[str, str] = {}
+    for rid in rids:
+        meta = meta_by_rid.get(rid) or {}
+        current_ref = currents.get(rid) or meta.get("current_ref") or ""
+        cand_ref = str(candidate_sources.get(rid) or "")
+        current_map[rid] = current_ref
+        candidate_map[rid] = cand_ref
+        anchor_ref = meta.get("anchor_ref") or current_ref
+        anchor_span = meta.get("anchor_span")
+        cand_span = _menu_span_for_ref(cand_ref, menu, novel)
+        if rid in anchors and anchors[rid]:
+            cand_anchor = str(anchors[rid])
+        elif anchor_span is not None and cand_span is not None and cand_span.contains(anchor_span):
+            cand_anchor = anchor_ref
+        else:
+            cand_anchor = cand_ref or anchor_ref
+        anchor_map[rid] = cand_anchor
+    run_map: dict[str, tuple] = {}
+    identity_conflict = False
+    total_sec = 0.0
+    if runs is not None:
+        for run_span, ident, ids in runs:
+            text = novel[run_span.start:run_span.end]
+            dur = float(_estimate_duration(text))
+            total_sec += dur
+            for rid in ids:
+                if str(rid) in rids:
+                    run_map[str(rid)] = (run_span, text, ident)
+    else:
+        entries = []
+        for rid in rids:
+            cand_span = _menu_span_for_ref(candidate_map[rid], menu, novel)
+            meta = meta_by_rid.get(rid) or {}
+            if cand_span is None:
+                continue
+            ident = (
+                str(meta.get("event_id") or ""),
+                str(meta.get("delivery") or ""),
+                str(meta.get("speaker") or ""),
+            )
+            entries.append((cand_span, ident, (rid,)))
+        compiled_runs = []
+        if entries:
+            try:
+                compiled_runs = _voice_runs(novel, entries)
+            except VoiceCompileError:
+                identity_conflict = True
+                compiled_runs = []
+        if compiled_runs:
+            for run_span, ident, ids in compiled_runs:
+                text = novel[run_span.start:run_span.end]
+                dur = float(_estimate_duration(text))
+                total_sec += dur
+                for rid in ids:
+                    if str(rid) in rids:
+                        run_map[str(rid)] = (run_span, text, ident)
+        else:
+            for rid in rids:
+                cand_span = _menu_span_for_ref(candidate_map[rid], menu, novel)
+                if cand_span is None:
+                    continue
+                meta = meta_by_rid.get(rid) or {}
+                ident = (
+                    str(meta.get("event_id") or ""),
+                    str(meta.get("delivery") or ""),
+                    str(meta.get("speaker") or ""),
+                )
+                text = novel[cand_span.start:cand_span.end]
+                total_sec += float(_estimate_duration(text))
+                run_map[rid] = (cand_span, text, ident)
+    rows = {}
+    current_view = {}
+    candidate_view = {}
+    broadcast_view = {}
+    identity_view = {}
+    required_fields: set[str] = set()
+    required_ops: set[str] = set()
+    all_consistent = True
+    for rid in rids:
+        meta = meta_by_rid.get(rid) or {}
+        current_ref = current_map[rid]
+        cand_ref = candidate_map[rid]
+        current_anchor = meta.get("anchor_ref") or current_ref
+        cand_anchor = anchor_map[rid]
+        current_anchor_span = meta.get("anchor_span") or _menu_span_for_ref(
+            current_anchor, menu, novel,
+        )
+        cand_anchor_span = _menu_span_for_ref(cand_anchor, menu, novel) or current_anchor_span
+        current_span = _menu_span_for_ref(current_ref, menu, novel)
+        cand_span = _menu_span_for_ref(cand_ref, menu, novel)
+        expected_ident = (
+            str(meta.get("event_id") or ""),
+            str(meta.get("delivery") or ""),
+            str(meta.get("speaker") or ""),
+        )
+        run_info = run_map.get(rid)
+        if run_info is not None:
+            run_span, run_text, run_ident = run_info
+            broadcast_spans = [run_span]
+            broadcast_text = run_text
+        else:
+            broadcast_spans = [cand_span] if cand_span is not None else []
+            broadcast_text = (
+                novel[cand_span.start:cand_span.end] if cand_span is not None else ""
+            )
+            run_ident = expected_ident
+        consistent = bool(
+            not identity_conflict and tuple(run_ident) == expected_ident
+        )
+        all_consistent = all_consistent and consistent
+        identity_view[rid] = {
+            "expected": {
+                "event_id": expected_ident[0],
+                "delivery": expected_ident[1],
+                "speaker": expected_ident[2],
+            },
+            "actual": {
+                "event_id": str(run_ident[0]),
+                "delivery": str(run_ident[1]),
+                "speaker": str(run_ident[2]),
+            },
+            "consistent": consistent,
+        }
+        row = pvr.requirement_fidelity_record(
+            novel,
+            requirement_id=rid,
+            fact_id=str(meta.get("fact_id") or ""),
+            statement=str(meta.get("statement") or ""),
+            delivery=str(meta.get("delivery") or ""),
+            speaker=str(meta.get("speaker") or ""),
+            current_source_id=current_ref,
+            current_anchor_id=current_anchor,
+            candidate_source_id=cand_ref,
+            candidate_anchor_id=cand_anchor,
+            anchor_span=current_anchor_span,
+            candidate_anchor_span=cand_anchor_span,
+            current_span=current_span,
+            candidate_span=cand_span,
+            broadcast_spans=broadcast_spans,
+            broadcast_text=broadcast_text,
+            context_spans=meta.get("context_spans") or (),
+            obligation_spans=meta.get("obligation_spans") or (),
+            carrier_and_speaker_consistent=consistent,
+        )
+        rows[rid] = row
+        current_view[rid] = {
+            "source_id": current_ref,
+            "anchor_id": current_anchor,
+            "source_span": [int(current_span.start), int(current_span.end)] if current_span else None,
+            "anchor_span": [int(current_anchor_span.start), int(current_anchor_span.end)] if current_anchor_span else None,
+        }
+        candidate_view[rid] = {
+            "source_id": cand_ref,
+            "anchor_id": cand_anchor,
+            "source_span": [int(cand_span.start), int(cand_span.end)] if cand_span else None,
+            "anchor_span": [int(cand_anchor_span.start), int(cand_anchor_span.end)] if cand_anchor_span else None,
+        }
+        broadcast_view[rid] = {
+            "text": broadcast_text,
+            "spans": pvr.span_range_rows(broadcast_spans),
+        }
+        if cand_ref != current_ref:
+            required_fields.add("source_id")
+        if cand_anchor != current_anchor:
+            required_fields.add("anchor_id")
+        fact_sources = meta.get("fact_sources") or ()
+        if cand_span is not None and fact_sources and not any(
+            fs.contains(cand_span) for fs in fact_sources
+        ):
+            required_ops.add("update_fact_sources")
+        extra_ops = (
+            required_ops_by_rid.get(rid)
+            if isinstance(required_ops_by_rid, dict) else None
+        )
+        for op in extra_ops or ():
+            required_ops.add(str(op))
+    auth = pvr.candidate_authorization(
+        required_fields=sorted(required_fields),
+        required_ops=sorted(required_ops),
+        allowed_ops=allowed_ops,
+    )
+    record = pvr.candidate_combination_record(
+        requirement_ids=rids,
+        fact_ids=[
+            str((meta_by_rid.get(rid) or {}).get("fact_id") or "")
+            for rid in rids
+        ],
+        current=current_view,
+        candidate=candidate_view,
+        broadcast_by_requirement=broadcast_view,
+        obligation_fidelity=rows,
+        merged_estimate_sec=round(total_sec, 3),
+        authorization=auth,
+        identity_consistency={
+            "by_requirement": identity_view,
+            "all_consistent": all_consistent,
+        },
+    )
+    if identity_conflict:
+        record["identity_conflict"] = True
+    return record
+
+
+def _single_candidate_combinations(
+    novel, menu, data, raw_input, requirements, ids, candidate_refs, *,
+    current_refs=None, allowed_ops=None,
+) -> list[dict]:
+    meta = _fidelity_meta_by_rid(
+        data, raw_input, requirements, menu, novel, ids,
+        current_source_overrides=(
+            current_refs if isinstance(current_refs, dict) else None
+        ),
+    )
+    records: list[dict] = []
+    for ref in candidate_refs or ():
+        if not isinstance(ref, str) or ref not in menu:
+            continue
+        candidate_sources = {
+            str(uid): ref for uid in ids if uid in requirements
+        }
+        candidate_anchors = {}
+        span = _menu_span_for_ref(ref, menu, novel)
+        for uid in candidate_sources:
+            req = requirements.get(uid)
+            anchor_span = req.anchor if req is not None else None
+            meta_uid = meta.get(uid) or {}
+            current_anchor_ref = str(
+                meta_uid.get("anchor_ref") or meta_uid.get("current_ref") or ref
+            )
+            candidate_anchors[uid] = (
+                current_anchor_ref
+                if (anchor_span is not None and span is not None
+                    and span.contains(anchor_span))
+                else ref
+            )
+        record = _evaluate_candidate_assignment(
+            novel, menu, meta,
+            candidate_sources=candidate_sources,
+            candidate_anchors=candidate_anchors,
+            current_sources={
+                uid: str((meta.get(uid) or {}).get("current_ref") or "")
+                for uid in candidate_sources
+            },
+            allowed_ops=allowed_ops,
+        )
+        record["candidate_kind"] = "single"
+        records.append(record)
+    return records
+
+
+def _pair_assignment_map(ids, left, right, requirements, menu, novel) -> dict[str, str]:
+    sorted_ids = sorted(
+        [uid for uid in ids if uid in requirements],
+        key=lambda uid: (
+            requirements[uid].anchor.start, requirements[uid].anchor.end, uid,
+        ),
+    )
+    if not sorted_ids:
+        return {}
+    left_span = _menu_span_for_ref(left, menu, novel)
+    right_span = _menu_span_for_ref(right, menu, novel)
+
+    def _covered(mapping: dict[str, str]) -> int:
+        return sum(
+            1 for uid, ref in mapping.items()
+            if (sp := _menu_span_for_ref(ref, menu, novel)) is not None
+            and sp.contains(requirements[uid].anchor)
+        )
+
+    if len(sorted_ids) == 2:
+        options = [
+            {sorted_ids[0]: left, sorted_ids[1]: right},
+            {sorted_ids[0]: right, sorted_ids[1]: left},
+        ]
+        return min(
+            options,
+            key=lambda mapping: (
+                -_covered(mapping),
+                tuple(mapping.get(uid, "") for uid in sorted_ids),
+            ),
+        )
+    mapping: dict[str, str] = {}
+    for uid in sorted_ids:
+        anchor = requirements[uid].anchor
+        if left_span is not None and left_span.contains(anchor):
+            mapping[uid] = left
+        elif right_span is not None and right_span.contains(anchor):
+            mapping[uid] = right
+        else:
+            mapping[uid] = (
+                left if left_span is not None and anchor.start <= left_span.end
+                else right
+            )
+    return mapping
+
+
+def _pair_candidate_combinations(
+    novel, menu, data, raw_input, requirements, ids, pairs, *,
+    current_refs=None, allowed_ops=None,
+) -> list[dict]:
+    if not pairs:
+        return []
+    meta = _fidelity_meta_by_rid(
+        data, raw_input, requirements, menu, novel, ids,
+        current_source_overrides=(
+            current_refs if isinstance(current_refs, dict) else None
+        ),
+    )
+    records: list[dict] = []
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) < 3:
+            continue
+        left, right, relation = str(pair[0]), str(pair[1]), str(pair[2])
+        mapping = _pair_assignment_map(ids, left, right, requirements, menu, novel)
+        candidate_sources = {
+            str(uid): mapping.get(str(uid), "")
+            for uid in ids if uid in requirements
+        }
+        record = _evaluate_candidate_assignment(
+            novel, menu, meta,
+            candidate_sources=candidate_sources,
+            current_sources={
+                uid: str((meta.get(uid) or {}).get("current_ref") or "")
+                for uid in candidate_sources
+            },
+            allowed_ops=allowed_ops,
+        )
+        record["candidate_kind"] = "legal_pair"
+        record["relation"] = relation
+        record["refs"] = [left, right]
+        record["needs_sync_hint"] = bool(pair[3]) if len(pair) > 3 else False
+        records.append(record)
+    return records
+
+
+def _enrich_anchor_pair_combinations(
+    novel, menu, data, raw_input, requirements, ids, combos, *,
+    current_refs=None, allowed_ops=None,
+) -> list[dict]:
+    if not isinstance(combos, (list, tuple)) or not combos:
+        return []
+    meta = _fidelity_meta_by_rid(
+        data, raw_input, requirements, menu, novel, ids,
+        current_source_overrides=(
+            current_refs if isinstance(current_refs, dict) else None
+        ),
+    )
+    enriched: list[dict] = []
+    for combo in combos:
+        if not isinstance(combo, dict):
+            continue
+        req_map = combo.get("requirements")
+        req_map = req_map if isinstance(req_map, dict) else {}
+        candidate_sources = {
+            str(uid): str(req_map.get(uid) or "")
+            for uid in ids if uid in requirements
+        }
+        candidate_anchors = {}
+        for uid, ref in candidate_sources.items():
+            req = requirements.get(uid)
+            anchor_span = req.anchor if req is not None else None
+            span = _menu_span_for_ref(ref, menu, novel)
+            meta_uid = meta.get(uid) or {}
+            current_anchor_ref = str(
+                meta_uid.get("anchor_ref") or meta_uid.get("current_ref") or ref
+            )
+            candidate_anchors[uid] = (
+                current_anchor_ref
+                if (anchor_span is not None and span is not None
+                    and span.contains(anchor_span))
+                else ref
+            )
+        eval_rec = _evaluate_candidate_assignment(
+            novel, menu, meta,
+            candidate_sources=candidate_sources,
+            candidate_anchors=candidate_anchors,
+            current_sources={
+                uid: str((meta.get(uid) or {}).get("current_ref") or "")
+                for uid in candidate_sources
+            },
+            allowed_ops=allowed_ops,
+        )
+        copy_combo = copy.deepcopy(combo)
+        copy_combo["fidelity"] = eval_rec
+        copy_combo["content_complete"] = eval_rec["content_complete"]
+        copy_combo["incomplete_requirement_ids"] = eval_rec["incomplete_requirement_ids"]
+        copy_combo["requires_semantic_review"] = eval_rec["requires_semantic_review"]
+        copy_combo["merged_estimate_sec"] = eval_rec["merged_estimate_sec"]
+        copy_combo["authorization"] = eval_rec["authorization"]
+        copy_combo["within_authorized_scope"] = eval_rec["within_authorized_scope"]
+        enriched.append(copy_combo)
+    return enriched
+
+
 def _joint_selection_candidates(
     data, menu, novel, cap, *,
     requirement_id: str,
@@ -479,6 +1043,7 @@ def _joint_selection_candidates(
     anchor_span: Span | None,
     anchor_ref: str = "",
     extra_refs=(),
+    allowed_ops=None,
 ) -> dict | None:
     """Classify candidate menu refs by joint carrier, obligation and range feasibility.
 
@@ -496,6 +1061,20 @@ def _joint_selection_candidates(
         anchor_span is not None and any(q.contains(anchor_span) for q in quotes)
     )
     occupants = _selection_occupants(data, menu)
+    meta_kwargs = {
+        "fact_id_overrides": {requirement_id: fact_id},
+        "event_id_overrides": {requirement_id: event_id},
+        "delivery_overrides": {requirement_id: delivery},
+        "speaker_overrides": {requirement_id: speaker},
+        "fact_sources_overrides": {requirement_id: list(sources)},
+    }
+    if anchor_span is not None:
+        meta_kwargs["anchor_overrides"] = {requirement_id: anchor_span}
+    if anchor_ref:
+        meta_kwargs["anchor_ref_overrides"] = {requirement_id: anchor_ref}
+    meta = _fidelity_meta_by_rid(
+        data, data, None, menu, novel, [requirement_id], **meta_kwargs,
+    )
 
     def _span_of(ref: str) -> Span | None:
         bounds = menu.get(ref)
@@ -595,6 +1174,73 @@ def _joint_selection_candidates(
         if cross_spans:
             entry["cross_shot_eligible"] = True
             entry["cross_shot_spans"] = cross_spans
+        current_ref = str(meta[requirement_id].get("current_ref") or "")
+        current_anchor_ref = str(
+            meta[requirement_id].get("anchor_ref") or current_ref
+        )
+        candidate_anchor_ref = (
+            current_anchor_ref
+            if anchor_span is not None and span.contains(anchor_span)
+            else ref
+        )
+        entries = [
+            (
+                occ["span"],
+                (occ["event_id"], occ["delivery"], occ["speaker"]),
+                (occ["requirement_id"],),
+            )
+            for occ in occupants
+            if occ["requirement_id"] != requirement_id
+        ]
+        entries.append((span, (event_id, delivery, speaker), (requirement_id,)))
+        merged_span = span
+        merged_ident = (event_id, delivery, speaker)
+        compiled = None
+        try:
+            compiled = _voice_runs(novel, entries)
+        except VoiceCompileError:
+            compiled = None
+        if compiled:
+            for run_span, ident, ids in compiled:
+                if requirement_id in ids:
+                    merged_span = run_span
+                    merged_ident = ident
+                    break
+        combo = _evaluate_candidate_assignment(
+            novel, menu, meta,
+            candidate_sources={requirement_id: ref},
+            candidate_anchors={requirement_id: candidate_anchor_ref},
+            current_sources={requirement_id: current_ref},
+            allowed_ops=allowed_ops,
+            runs=[(merged_span, merged_ident, (requirement_id,))] if compiled else None,
+        )
+        fidelity_row = (combo.get("obligation_fidelity") or {}).get(requirement_id) or {}
+        entry.update({
+            "requirement_id": requirement_id,
+            "fact_id": fact_id,
+            "current_source_id": current_ref,
+            "candidate_source_id": ref,
+            "current_anchor_id": current_anchor_ref,
+            "candidate_anchor_id": candidate_anchor_ref,
+            "needs_anchor_sync": bool(candidate_anchor_ref != current_anchor_ref),
+            "broadcast_text": str(fidelity_row.get("broadcast_text") or text),
+            "covered_spans": list(fidelity_row.get("covered_spans") or ()),
+            "omitted_spans": list(fidelity_row.get("omitted_spans") or ()),
+            "statement_verbatim_covered": bool(
+                fidelity_row.get("statement_verbatim_covered")
+            ),
+            "anchor_covered": bool(fidelity_row.get("anchor_covered")),
+            "content_complete": bool(combo.get("content_complete")),
+            "incomplete_requirement_ids": list(combo.get("incomplete_requirement_ids") or ()),
+            "requires_semantic_review": bool(combo.get("requires_semantic_review")),
+            "carrier_and_speaker_consistent": bool(
+                fidelity_row.get("carrier_and_speaker_consistent", True)
+            ),
+            "merged_estimate_sec": combo.get("merged_estimate_sec"),
+            "identity_consistency": combo.get("identity_consistency"),
+            "authorization": combo.get("authorization"),
+            "within_authorized_scope": bool(combo.get("within_authorized_scope", True)),
+        })
         if conflicts:
             entry["occupied_by"] = sorted(conflicts)
             entry["conflict_code"] = "voice_source_conflict"
@@ -1175,6 +1821,7 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 evidence["infeasibility_class"] = ANCHOR_UNION_INFEASIBLE_CLASS
             single_candidates = []
             pair_candidates = []
+            pairs = []
             resplit_required = code == "voice_unrepresentable"
             if (not anchor_union and menu and picked_refs
                     and merged_span is not None and ids):
@@ -1266,10 +1913,46 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 "resplit_required": resplit_required,
                 "resplit_source_ids": [],
             }
+            current_refs_for_ids = {
+                uid: picks_by_req.get(uid, "") or anchors_by_req.get(uid, "")
+                for uid in ids
+            }
+            fidelity_data = raw_data if isinstance(raw_data, dict) else data
+            single_combos = _single_candidate_combinations(
+                novel, menu, fidelity_data, raw_data, requirements_obj,
+                ids, single_candidates, current_refs=current_refs_for_ids,
+                allowed_ops=allowed_ops,
+            )
+            pair_combos = _pair_candidate_combinations(
+                novel, menu, fidelity_data, raw_data, requirements_obj,
+                ids, pairs, current_refs=current_refs_for_ids,
+                allowed_ops=allowed_ops,
+            )
+            enriched_anchor_combos = _enrich_anchor_pair_combinations(
+                novel, menu, fidelity_data, raw_data, requirements_obj,
+                ids, (anchor_catalog or {}).get("combinations") or (),
+                current_refs=current_refs_for_ids, allowed_ops=allowed_ops,
+            )
+            candidate_combinations: list[dict] = []
+            for record in single_combos:
+                candidate_combinations.append(record)
+            for record in pair_combos:
+                candidate_combinations.append(record)
+            for combo in enriched_anchor_combos:
+                anchor_record = copy.deepcopy(combo.get("fidelity") or {})
+                anchor_record["candidate_kind"] = "anchor_pair"
+                anchor_record["requirements"] = dict(combo.get("requirements") or {})
+                anchor_record["refs"] = list(combo.get("refs") or ())
+                anchor_record["total_sec"] = combo.get("total_sec")
+                candidate_combinations.append(anchor_record)
+            if candidate_combinations:
+                legal["candidate_combinations"] = candidate_combinations
+            if single_combos:
+                legal["single_candidate_catalog"] = single_combos
+            if pair_combos:
+                legal["pair_candidate_catalog"] = pair_combos
             if anchor_union:
-                legal["anchor_pair_candidates"] = list(
-                    (anchor_catalog or {}).get("combinations") or ()
-                )
+                legal["anchor_pair_candidates"] = enriched_anchor_combos
             if resplit_required or anchor_union:
                 fact_ids = []
                 for uid in ids:
@@ -1958,11 +2641,28 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                 novel, menu, requirements, source_spans_by_req, ids,
                 cap=error.cap, quotes=quotes,
             )
+            current_refs_for_ids = {
+                uid: refs.get(uid, "") for uid in ids if uid in requirements
+            }
+            enriched_combos = _enrich_anchor_pair_combinations(
+                novel, menu, data, data, requirements, ids,
+                anchor_catalog.get("combinations") or (),
+                current_refs=current_refs_for_ids,
+            )
+            anchor_catalog["combinations"] = enriched_combos
             combo_texts = []
-            for combo in anchor_catalog.get("combinations") or ():
+            incomplete_combos = False
+            for combo in enriched_combos:
                 req_map = combo.get("requirements") or {}
                 label = "+".join(f"{rid}={req_map.get(rid, '')}" for rid in ids)
-                combo_texts.append(f"{label}({combo.get('total_sec', 0):.1f}s)")
+                label += f"({combo.get('total_sec', 0):.1f}s)"
+                if combo.get("content_complete") is False:
+                    missing_ids = ",".join(
+                        combo.get("incomplete_requirement_ids") or ()
+                    )
+                    label += f"(遗漏义务原文:{missing_ids})" if missing_ids else "(遗漏义务原文)"
+                    incomplete_combos = True
+                combo_texts.append(label)
             reason += (
                 "。锚点并集不可行（anchor_union_unrepresentable）：各义务锚点单独合法但合并后"
                 "不可按合法句末拆分，改选 source_id 无法解决；请用 patch_requirements 同步调整 "
@@ -1990,6 +2690,10 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                     "；同组无合法锚点组合（各锚点在事实来源内、互不合并且各自≤单镜上限），"
                     "请拆分义务、增补 fact.source_ids 或复核锚点语义"
                 )
+            if incomplete_combos:
+                reason += (
+                    "；标注(遗漏义务原文)的组合未覆盖对应义务的原文区间，须补全遗漏分句"
+                )
         elif error.failed and len(ids) >= 2:
             group_bases = {ref.split(".", 1)[0] for ref in picked_refs}
             picked_set = set(picked_refs)
@@ -2012,7 +2716,7 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                 )
                 covers_all = covered_cnt == len(ids)
                 label = f"{key} {duration:.1f}s" + ("(覆盖全部锚点)" if covers_all else "(需同步锚点)")
-                options.append(((not covers_all, key in picked_set, -covered_cnt, start, end), label))
+                options.append(((not covers_all, key in picked_set, -covered_cnt, start, end), label, key))
             pairs = _legal_pair_candidates(
                 novel, menu, requirements, ids, span=span, group_bases=group_bases,
                 source_keys={
@@ -2021,9 +2725,31 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                 },
                 needs_quote=needs_quote, quotes=quotes, cap=error.cap,
             )
+            current_refs_for_ids = {
+                uid: refs.get(uid, "") for uid in ids if uid in requirements
+            }
             if options:
                 options.sort(key=lambda item: item[0])
-                cand_text = "、".join(label for _, label in options[:6])
+                shown = options[:6]
+                single_records = _single_candidate_combinations(
+                    novel, menu, data, data, requirements, ids,
+                    [item[2] for item in shown],
+                    current_refs=current_refs_for_ids,
+                )
+                record_by_key = {
+                    str(record.get("candidate", {}).get(rid, {}).get("source_id") or ""): record
+                    for record in single_records
+                    for rid in record.get("requirement_ids") or ()
+                }
+                option_labels = []
+                incomplete_single = False
+                for _sortkey, label, key in shown:
+                    record = record_by_key.get(key)
+                    if record is not None and record.get("content_complete") is False:
+                        label += "(遗漏义务原文)"
+                        incomplete_single = True
+                    option_labels.append(label)
+                cand_text = "、".join(option_labels)
                 if len(options) > 6:
                     cand_text += f"等共{len(options)}项"
                 parent_refs = sorted((b for b in group_bases if b in menu), key=lambda b: menu[b])
@@ -2032,26 +2758,50 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                     f"。同组可选 {cand_text}；多项义务可共用同一合法≤{error.cap:g}s编号，"
                     f"保留对应 fact.source_ids 全部旧编号，缺少来源时只增补（{parent_hint}），按需同步 anchor_id，保留全部关键义务"
                 )
+                if incomplete_single:
+                    reason += (
+                        "；标注(遗漏义务原文)的共用编号未覆盖对应义务的原文区间，"
+                        "须补全遗漏分句后再选"
+                    )
             else:
                 reason += (
                     f"。同组无合法≤{error.cap:g}s候选，请对照完整事实来源重核义务拆分与独立声段，"
                     "并同步更新 fact.source_ids 与 anchor_id，保留全部关键义务"
                 )
             if pairs:
+                pair_records = _pair_candidate_combinations(
+                    novel, menu, data, data, requirements, ids, pairs,
+                    current_refs=current_refs_for_ids,
+                )
+                pair_complete = {
+                    tuple(record.get("refs") or ()): bool(record.get("content_complete"))
+                    for record in pair_records
+                }
+                pair_labels = []
+                incomplete_pair = False
+                for left, right, _relation, needs_sync in pairs:
+                    label = f"{left}+{right}"
+                    if needs_sync:
+                        label += "(需同步锚点)"
+                    if pair_complete.get((left, right)) is False:
+                        label += "(遗漏义务原文)"
+                        incomplete_pair = True
+                    pair_labels.append(label)
+                pair_text = "、".join(pair_labels)
                 if any(needs_sync for *_, needs_sync in pairs):
-                    pair_text = "、".join(
-                        f"{left}+{right}" + ("(需同步锚点)" if needs_sync else "")
-                        for left, right, _relation, needs_sync in pairs
-                    )
                     reason += (
                         f"。同组合法可分段双选组合：{pair_text}；各组合经编译器兼容性校验，"
                         "保留对应 fact.source_ids 全部旧编号，只追加缺少的新选编号，按需同步 anchor_id，保留全部关键义务"
                     )
                 else:
-                    pair_text = "、".join(f"{left}+{right}" for left, right, _relation, _sync in pairs)
                     reason += (
                         f"。合法可分段双选组合：{pair_text}；各组合经编译器兼容性校验，"
-                        "可按合并与合法句末规则编译并保持全部关键义务"
+                        "可按合并与合法句末规则编译并覆盖对应义务原文"
+                    )
+                if incomplete_pair:
+                    reason += (
+                        "；标注(遗漏义务原文)的组合未覆盖对应义务的原文区间，"
+                        "须补全遗漏分句后再选"
                     )
             if not options and not pairs:
                 reason += _timing_resplit_scope(ids, fact_by_req, fact_sources)
@@ -2082,10 +2832,27 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                 options.append((
                     (not covers, start, end),
                     f"{key} {duration:.2f}s" + ("需重审锚点" if not covers else "覆盖锚点"),
+                    key,
                 ))
             if options:
                 options.sort(key=lambda item: item[0])
-                reason += "。备选 " + "、".join(label for _, label in options[:2])
+                shown = options[:2]
+                current_refs_for_ids = {uid: refs.get(uid, "") for uid in ids}
+                single_records = _single_candidate_combinations(
+                    novel, menu, data, data, requirements, ids,
+                    [item[2] for item in shown],
+                    current_refs=current_refs_for_ids,
+                )
+                labels = []
+                incomplete_single = False
+                for record, (_sortkey, label, _key) in zip(single_records, shown):
+                    if record.get("content_complete") is False:
+                        label += "(遗漏义务原文)"
+                        incomplete_single = True
+                    labels.append(label)
+                reason += "。备选 " + "、".join(labels)
+                if incomplete_single:
+                    reason += "；标注(遗漏义务原文)的备选未覆盖义务原文区间，须补全遗漏分句后再选"
             elif error.failed:
                 reason += _timing_resplit_scope(ids, fact_by_req, fact_sources)
         elif not error.failed and len(ids) >= 2:
@@ -2108,10 +2875,29 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudicatio
                 options.append((
                     (not covers_all, -covered_cnt, start, end),
                     f"{key} {duration:.2f}s" + ("覆盖全部锚点" if covers_all else "需重审锚点"),
+                    key,
                 ))
             if options:
                 options.sort(key=lambda item: item[0])
-                reason += "。备选 " + "、".join(label for _, label in options[:2])
+                shown = options[:2]
+                current_refs_for_ids = {
+                    uid: refs.get(uid, "") for uid in ids if uid in requirements
+                }
+                single_records = _single_candidate_combinations(
+                    novel, menu, data, data, requirements, ids,
+                    [item[2] for item in shown],
+                    current_refs=current_refs_for_ids,
+                )
+                labels = []
+                incomplete_single = False
+                for record, (_sortkey, label, _key) in zip(single_records, shown):
+                    if record.get("content_complete") is False:
+                        label += "(遗漏义务原文)"
+                        incomplete_single = True
+                    labels.append(label)
+                reason += "。备选 " + "、".join(labels)
+                if incomplete_single:
+                    reason += "；标注(遗漏义务原文)的备选未覆盖义务原文区间，须补全遗漏分句后再选"
         if error.failed:
             issue_code = error.code
         elif adjudication.get("fast_stop_allowed") is True:
@@ -2281,6 +3067,104 @@ def _catalog_context_span(candidate_span, anchor_span, fact_sources, menu, group
     return candidate_span
 
 
+def _single_candidate_merged_run(novel, menu, meta_by_rid, rid, ref, occupants):
+    """Compiler-aligned merged run for one requirement candidate vs current occupants."""
+    meta = meta_by_rid.get(rid) or {}
+    span = _menu_span_for_ref(ref, menu, novel)
+    if span is None:
+        return None, None, True
+    expected_ident = (
+        str(meta.get("event_id") or ""),
+        str(meta.get("delivery") or ""),
+        str(meta.get("speaker") or ""),
+    )
+    entries = []
+    for occ in occupants or ():
+        if occ["requirement_id"] == rid:
+            continue
+        occ_span = occ["span"]
+        left, right = sorted((occ_span, span))
+        if right.start < left.end:
+            pass
+        else:
+            gap = novel[left.end:right.start]
+            if gap.strip(" ，,、\r\n\t　"):
+                continue
+        entries.append((
+            occ_span,
+            (occ["event_id"], occ["delivery"], occ["speaker"]),
+            (occ["requirement_id"],),
+        ))
+    if not entries:
+        return span, expected_ident, False
+    entries.append((span, expected_ident, (rid,)))
+    try:
+        runs = _voice_runs(novel, entries)
+    except VoiceCompileError:
+        return span, expected_ident, True
+    for run_span, ident, ids in runs:
+        if rid in ids:
+            return run_span, ident, False
+    return span, expected_ident, False
+
+
+def _locked_requirement_fidelity_row(
+    novel, menu, requirements, meta_by_rid, rid, *,
+    broadcast_spans=None, broadcast_text=None, current_source=None,
+    current_spans=None,
+) -> dict:
+    """Fidelity row for the current locked selection of one obligation."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    req = requirements.get(rid) if isinstance(requirements, dict) else None
+    meta = meta_by_rid.get(rid) or {}
+    delivery = str(
+        getattr(req, "delivery", "") or meta.get("delivery") or ""
+    )
+    speaker = str(getattr(req, "speaker", "") or meta.get("speaker") or "")
+    anchor_span = getattr(req, "anchor", None) if req is not None else meta.get("anchor_span")
+    anchor_ref = str(
+        meta.get("anchor_ref") or ""
+    ) or _ref_for_span(anchor_span, menu)
+    current_ref = str(current_source or meta.get("current_ref") or anchor_ref)
+    if delivery == VISUAL:
+        current_ref = anchor_ref or current_ref
+        current_span = anchor_span
+    else:
+        current_span = meta.get("current_span")
+        if current_span is None:
+            current_span = _menu_span_for_ref(current_ref, menu, novel)
+    b_spans = list(broadcast_spans) if broadcast_spans is not None else (
+        [current_span] if current_span is not None else []
+    )
+    if broadcast_text is None:
+        broadcast_text = "".join(
+            novel[sp.start:sp.end] for sp in pvr.normalize_span_ranges(b_spans)
+            if isinstance(novel, str) and 0 <= sp.start < sp.end <= len(novel)
+        )
+    return pvr.requirement_fidelity_record(
+        novel,
+        requirement_id=rid,
+        fact_id=str(meta.get("fact_id") or ""),
+        statement=str(meta.get("statement") or ""),
+        delivery=delivery,
+        speaker=speaker,
+        current_source_id=current_ref,
+        current_anchor_id=anchor_ref or current_ref,
+        candidate_source_id=current_ref,
+        candidate_anchor_id=anchor_ref or current_ref,
+        anchor_span=anchor_span,
+        candidate_anchor_span=anchor_span,
+        current_span=current_span,
+        candidate_span=current_span,
+        broadcast_spans=b_spans,
+        broadcast_text=broadcast_text,
+        context_spans=meta.get("context_spans") or (),
+        obligation_spans=meta.get("obligation_spans") or (),
+        carrier_and_speaker_consistent=True,
+    )
+
+
 def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
                              budget: float | None = None):
     """Code-first feasible selection catalog with explicit covered/omitted context."""
@@ -2308,13 +3192,61 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
         for rid, ref in mapping.items():
             if rid in requirements and ref and ref not in declared.setdefault(rid, []):
                 declared[rid].append(ref)
+    meta = _fidelity_meta_by_rid(
+        data, raw_input, requirements, menu, novel, list(requirements),
+        fact_sources_overrides={
+            rid: list(spans) for rid, spans in owners.items()
+        },
+    )
+    occupants = _selection_occupants(data, menu)
+    selected_rows: dict[str, dict] = {}
+    visual_obligations: list[dict] = []
     rows: list[dict] = []
     no_solution: list[dict] = []
     for rid, req in requirements.items():
         if req.delivery == VISUAL:
+            entry = meta.get(rid) or {}
+            visual_row = _locked_requirement_fidelity_row(
+                novel, menu, requirements, meta, rid,
+                broadcast_spans=(req.anchor,),
+                broadcast_text=novel[req.anchor.start:req.anchor.end],
+            )
+            visual_row["visual_evidence_text"] = novel[req.anchor.start:req.anchor.end]
+            visual_obligations.append(visual_row)
+            selected_rows[rid] = visual_row
             continue
         fact_sources = owners.get(rid, ())
         anchor = req.anchor
+        meta_entry = meta.get(rid) or {}
+        anchor_ref = str(
+            meta_entry.get("anchor_ref") or ""
+        ) or _ref_for_span(anchor, menu)
+        current_ref = str(
+            meta_entry.get("current_ref") or anchor_ref
+        )
+        anchor_ref = anchor_ref or current_ref
+        merged_span, merged_ident, merged_conflict = _single_candidate_merged_run(
+            novel, menu, meta, rid, current_ref, occupants,
+        )
+        if current_ref in menu and merged_span is not None:
+            selected_combo = _evaluate_candidate_assignment(
+                novel, menu, {rid: meta_entry},
+                candidate_sources={rid: current_ref},
+                candidate_anchors={rid: anchor_ref or current_ref},
+                current_sources={rid: current_ref},
+                runs=[(merged_span, merged_ident, (rid,))] if not merged_conflict else None,
+            )
+            selected_row = (selected_combo.get("obligation_fidelity") or {}).get(rid)
+            if isinstance(selected_row, dict):
+                selected_rows[rid] = selected_row
+        if rid not in selected_rows:
+            selected_rows[rid] = _locked_requirement_fidelity_row(
+                novel, menu, requirements, meta, rid,
+                broadcast_spans=(
+                    (merged_span,) if merged_span is not None else ()
+                ),
+                current_source=current_ref,
+            )
         quote_context = None
         if req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
             for quote in quotes:
@@ -2407,6 +3339,59 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
             if legal_split_spans is not None:
                 row["legal_split_spans"] = legal_split_spans
             row["estimated_sec"] = round(estimate, 2)
+            cand_anchor_ref = (
+                anchor_ref if span.contains(anchor) else key
+            )
+            m_span, m_ident, m_conflict = _single_candidate_merged_run(
+                novel, menu, meta, rid, key, occupants,
+            )
+            combo = _evaluate_candidate_assignment(
+                novel, menu, {rid: meta_entry},
+                candidate_sources={rid: key},
+                candidate_anchors={rid: cand_anchor_ref or key},
+                current_sources={rid: current_ref},
+                runs=(
+                    [(m_span, m_ident, (rid,))]
+                    if (m_span is not None and not m_conflict) else None
+                ),
+            )
+            fidelity_row = (combo.get("obligation_fidelity") or {}).get(rid) or {}
+            row.update({
+                "fact_id": str(meta_entry.get("fact_id") or ""),
+                "anchor_id": anchor_ref,
+                "anchor_span": [int(anchor.start), int(anchor.end)],
+                "current_source_id": current_ref,
+                "candidate_anchor_id": cand_anchor_ref or key,
+                "needs_anchor_sync": bool((cand_anchor_ref or key) != (anchor_ref or current_ref)),
+                "anchor_covered": bool(fidelity_row.get("anchor_covered")),
+                "current_anchor_covered": bool(fidelity_row.get("current_anchor_covered")),
+                "statement_verbatim_covered": bool(
+                    fidelity_row.get("statement_verbatim_covered")
+                ),
+                "covered_spans": list(fidelity_row.get("covered_spans") or ()),
+                "omitted_spans": list(fidelity_row.get("omitted_spans") or ()),
+                "merged_estimate_sec": combo.get("merged_estimate_sec"),
+                "carrier_and_speaker_consistent": bool(
+                    fidelity_row.get("carrier_and_speaker_consistent", True)
+                ) and not m_conflict,
+                "content_complete": bool(combo.get("content_complete")) and not m_conflict,
+                "incomplete_requirement_ids": list(
+                    combo.get("incomplete_requirement_ids") or ()
+                ),
+                "requires_semantic_review": bool(
+                    combo.get("requires_semantic_review") or m_conflict
+                ),
+                "authorization": combo.get("authorization"),
+                "within_authorized_scope": bool(
+                    combo.get("within_authorized_scope", True)
+                ),
+            })
+            if m_conflict:
+                row["identity_conflict"] = True
+                if rid not in row["incomplete_requirement_ids"]:
+                    row["incomplete_requirement_ids"] = sorted(
+                        [*row["incomplete_requirement_ids"], rid]
+                    )
             rows.append(row)
         if not feasible_count:
             no_solution.append({
@@ -2422,18 +3407,79 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
         str(row.get("requirement_id") or ""), str(row.get("source_id") or ""),
     ))
     no_solution.sort(key=lambda item: str(item.get("requirement_id") or ""))
+    visual_obligations.sort(key=lambda row: str(row.get("requirement_id") or ""))
+    content_incomplete = sorted(
+        rid for rid, row in selected_rows.items()
+        if not row.get("content_complete")
+    )
+    semantic_review_ids = sorted(
+        rid for rid, row in selected_rows.items()
+        if row.get("requires_semantic_review")
+    )
     result = {
         "rows": rows,
         "no_solution": no_solution,
         "requirement_count": len([
             rid for rid, req in requirements.items() if req.delivery != VISUAL
         ]),
+        "content_fidelity": {
+            "schema_version": "step01.obligation_fidelity_selected.v1",
+            "selected": {
+                rid: selected_rows[rid] for rid in sorted(selected_rows)
+            },
+            "visual_obligations": visual_obligations,
+            "content_complete": not content_incomplete,
+            "content_incomplete_requirement_ids": content_incomplete,
+            "requires_semantic_review_requirement_ids": semantic_review_ids,
+        },
+    }
+    result["authorization_scope"] = {
+        "allowed_ops": None,
+        "basis": "stage1_default_scope",
     }
     if budget is not None:
         result["budget_watermark"] = compute_voice_budget_watermark(
             data, novel, menu, cap, budget,
         )
     return result
+
+
+def _annotate_catalog_authorization(catalog, allowed_ops) -> None:
+    """Re-evaluate candidate catalog authorization against the problem's allowed ops."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    if not isinstance(catalog, dict) or allowed_ops is None:
+        return
+    ops = sorted({str(op) for op in allowed_ops if str(op)})
+
+    def _apply(record) -> None:
+        if not isinstance(record, dict):
+            return
+        auth = record.get("authorization")
+        if not isinstance(auth, dict):
+            return
+        updated = pvr.candidate_authorization(
+            required_fields=auth.get("required_fields") or (),
+            required_ops=auth.get("required_ops") or (),
+            allowed_ops=ops,
+        )
+        record["authorization"] = updated
+        record["within_authorized_scope"] = bool(
+            updated["within_authorized_scope"]
+        )
+
+    for row in catalog.get("rows") or ():
+        _apply(row)
+    fidelity = catalog.get("content_fidelity")
+    if isinstance(fidelity, dict):
+        for row in (fidelity.get("selected") or {}).values():
+            _apply(row)
+        for row in fidelity.get("visual_obligations") or ():
+            _apply(row)
+    catalog["authorization_scope"] = {
+        "allowed_ops": ops,
+        "basis": "problem_allowed_ops",
+    }
 
 
 def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complete=True,
@@ -2542,6 +3588,17 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
         coverage["voice_metric"] = voice_metric
     if budget_adjudication is not None:
         coverage["budget_adjudication"] = budget_adjudication
+    if isinstance(catalog, dict) and problems:
+        allowed = sorted({
+            str(op)
+            for problem in problems if isinstance(problem, dict)
+            for op in (
+                ((problem.get("legal_actions") or {}).get("allowed_ops")) or ()
+            )
+            if str(op)
+        })
+        if allowed:
+            _annotate_catalog_authorization(catalog, allowed)
     result = {
         "prepared": prepared,
         "issues": list(issues),
@@ -3220,7 +4277,7 @@ dimension 取 source_to_fact / fact_to_requirement / requirement_to_carrier；
 code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attribution_error / delivery_mode_mismatch / anchor_omits_key_conclusion / negation_polarity_error / death_evidence_missing；
 fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，该 code 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
 source_excerpt 为原文逐字依据；reason 为缺陷说明；suggestion 为正向修订依据。
-若有 selection_catalog，结合 covered/omitted_before/omitted_after 逐项核对缺口并说明遗漏代价。
+若有 selection_catalog，结合 covered/omitted_before/omitted_after 逐项核对缺口并说明遗漏代价；含 content_fidelity 时核对 content_incomplete_requirement_ids 与 omitted_spans。含 carrier_fidelity 时逐项核对 statement 与实播 text/锚点原文：visual 义务核对仅凭锚点画面能否让观众获知该抽象事实，缺失时按 delivery_mode_mismatch 或 anchor_omits_key_conclusion 报告；omitted_spans 列出被遗漏的原文区间。含 revision_diffs 的 content_fidelity 时，核对锚点或选材变更后被遗漏的旧义务原文是否仍由新载体完整承载。
 若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 与 anchor_vs_voice 供对照，声音证据以本项实播 text 为准，锚点与实播范围差异不单独构成实播遗漏。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；两类 proofs 的 voice_excerpt 逐字落在对应 voice_id 的实播 text 内）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。若包内含 extension_annotations，它们只是程序标注的可延长候选、代价与剩余预算，不是语义缺口结论；是否关键结论仍按上文判断。
 没有 narration_checks、spoken_checks 且全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
 {"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
@@ -3830,18 +4887,23 @@ def _check_proofs(payload, prepared, novel, findings):
 
 def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
+    from step01_script_gen import plan_voice_revision as pvr
+
     claims = {row["id"]: row["claim"] for row in prepared.projected["facts"]}
     event_rank = {
         str(ev.get("id") or ""): index
         for index, ev in enumerate(prepared.projected.get("events") or ())
         if isinstance(ev, dict)
     }
+    quotes = [quote for quote, _ in quoted_ranges(novel)] if isinstance(novel, str) else []
     units_by_req = {}
+    unit_spans_by_req: dict[str, list[Span]] = {}
     for u in prepared.lock.units:
         for uid in u.requirement_ids:
             units_by_req.setdefault(uid, []).append(dict(
                 voice_id=f"V{u.sequence}", delivery=u.delivery, speaker=u.speaker, text=u.text,
             ))
+            unit_spans_by_req.setdefault(uid, []).append(u.span)
     for entries in units_by_req.values():
         entries.sort(key=lambda entry: _voice_order_key(entry["voice_id"]))
     facts = []
@@ -3852,10 +4914,54 @@ def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     for f in ordered_facts:
         reqs = []
         for q in sorted(f.requirements, key=lambda item: str(item.uid)):
+            statement = claims.get(q.uid, "")
+            context_spans, obligation_spans = pvr.obligation_evidence_context(
+                novel, statement=statement, delivery=q.delivery,
+                anchor=q.anchor, fact_sources=f.sources, quotes=quotes,
+            )
+            if q.delivery == VISUAL:
+                broadcast_spans = [q.anchor]
+                broadcast_text = novel[q.anchor.start:q.anchor.end]
+            else:
+                broadcast_spans = list(unit_spans_by_req.get(q.uid) or ())
+                broadcast_text = "".join(
+                    str(entry.get("text") or "")
+                    for entry in units_by_req.get(q.uid, [])
+                )
+            fidelity = pvr.requirement_fidelity_record(
+                novel,
+                requirement_id=q.uid,
+                fact_id=f.uid,
+                statement=statement,
+                delivery=q.delivery,
+                speaker=q.speaker,
+                anchor_span=q.anchor,
+                candidate_anchor_span=q.anchor,
+                broadcast_spans=broadcast_spans,
+                broadcast_text=broadcast_text,
+                context_spans=context_spans,
+                obligation_spans=obligation_spans,
+                carrier_and_speaker_consistent=True,
+            )
+            carrier_fidelity = {
+                "delivery": q.delivery,
+                "speaker": q.speaker,
+                "broadcast_text": broadcast_text,
+                "statement_verbatim_covered": fidelity["statement_verbatim_covered"],
+                "anchor_covered": fidelity["anchor_covered"],
+                "covered_spans": fidelity["covered_spans"],
+                "omitted_spans": fidelity["omitted_spans"],
+                "omitted_context_spans": fidelity["omitted_context_spans"],
+                "content_complete": fidelity["content_complete"],
+                "requires_semantic_review": fidelity["requires_semantic_review"],
+            }
+            if q.delivery == VISUAL:
+                carrier_fidelity["visual_evidence_text"] = broadcast_text
             reqs.append(dict(
-                id=q.uid, statement=claims.get(q.uid, ""), delivery=q.delivery, speaker=q.speaker,
+                id=q.uid, statement=statement, delivery=q.delivery, speaker=q.speaker,
                 anchor_text=novel[q.anchor.start:q.anchor.end],
                 compiled_voices=units_by_req.get(q.uid, []),
+                carrier_fidelity=carrier_fidelity,
             ))
         facts.append(dict(
             id=f.uid, event_id=f.event_id, claim=f.claim,
@@ -5295,6 +6401,7 @@ def solve_selection_component(
     max_solutions: int = 20,
     ordered_unique_refs: bool = False,
     budget_max: float | None = None,
+    allowed_ops=None,
 ) -> dict:
     """Solve joint menu selection for one interaction component via real compiler authority.
 
@@ -5365,6 +6472,18 @@ def solve_selection_component(
             candidate_refs_override=candidate_refs_by_req,
         )
 
+    fidelity_meta = _fidelity_meta_by_rid(
+        data, data,
+        {
+            rid: Requirement(
+                rid, anchor_map[rid],
+                str(occupants[rid]["delivery"]),
+                str(occupants[rid]["speaker"]),
+            )
+            for rid in rids
+        },
+        menu, novel, rids,
+    )
     events = list(_seq(data.get("events")))
     req_segments = [norm_carrier_text(seg) for seg in (required_segments or ()) if norm_carrier_text(seg)]
     limit = max(1, int(max_states))
@@ -5373,6 +6492,8 @@ def solve_selection_component(
     mechanical_count = 0
     complete_count = 0
     within_budget_count = 0
+    content_complete_total = 0
+    content_incomplete_mechanical_total = 0
     mechanical_samples: list[dict] = []
     complete_solutions: list[dict] = []
     best_solution: dict | None = None
@@ -5396,6 +6517,8 @@ def solve_selection_component(
             "best_total_sec": None,
             "best_mechanical_sec": None,
             "within_budget_count": 0,
+            "content_complete_count": 0,
+            "content_incomplete_mechanical_count": 0,
             "budget_sec": float(budget_max) if budget_max is not None else None,
             "lower_bound_sec": lower_bound_sec,
             "lower_bound_basis": "min_anchor_union_span_or_runs",
@@ -5445,7 +6568,25 @@ def solve_selection_component(
             float(_estimate_duration(novel[span.start:span.end]))
             for span, _id, _ids in runs
         ), 3)
+        combo = _evaluate_candidate_assignment(
+            novel, menu, fidelity_meta,
+            candidate_sources={rid: assignment[rid] for rid in rids},
+            candidate_anchors={
+                rid: (
+                    str((fidelity_meta.get(rid) or {}).get("anchor_ref") or "")
+                    or assignment[rid]
+                )
+                for rid in rids
+            },
+            current_sources={
+                rid: str((fidelity_meta.get(rid) or {}).get("current_ref") or "")
+                for rid in rids
+            },
+            allowed_ops=allowed_ops,
+            runs=runs,
+        )
         record = {
+            "schema_version": combo["schema_version"],
             "assignment": {rid: assignment[rid] for rid in rids},
             "runs": [
                 {
@@ -5456,6 +6597,19 @@ def solve_selection_component(
                 for span, _id, ids in runs
             ],
             "total_sec": total_sec,
+            "requirement_ids": combo["requirement_ids"],
+            "fact_ids": combo["fact_ids"],
+            "current": combo["current"],
+            "candidate": combo["candidate"],
+            "broadcast": combo["broadcast"],
+            "obligation_fidelity": combo["obligation_fidelity"],
+            "merged_estimate_sec": combo["merged_estimate_sec"],
+            "identity_consistency": combo["identity_consistency"],
+            "content_complete": combo["content_complete"],
+            "incomplete_requirement_ids": combo["incomplete_requirement_ids"],
+            "requires_semantic_review": combo["requires_semantic_review"],
+            "authorization": combo["authorization"],
+            "within_authorized_scope": combo["within_authorized_scope"],
         }
         if budget_max is not None:
             record["within_budget"] = bool(total_sec <= float(budget_max) + 0.01)
@@ -5464,6 +6618,7 @@ def solve_selection_component(
     def _dfs(idx: int) -> None:
         nonlocal states_visited, exhausted_budget, mechanical_count, complete_count
         nonlocal within_budget_count, best_solution, best_key, best_mechanical_sec
+        nonlocal content_complete_total, content_incomplete_mechanical_total
         if exhausted_budget:
             return
         if idx == len(rids):
@@ -5484,6 +6639,8 @@ def solve_selection_component(
                     return
             mechanical_count += 1
             record = _solution_record(runs)
+            if not record.get("content_complete"):
+                content_incomplete_mechanical_total += 1
             total_sec = record["total_sec"]
             if best_mechanical_sec is None or total_sec < best_mechanical_sec:
                 best_mechanical_sec = total_sec
@@ -5499,6 +6656,8 @@ def solve_selection_component(
             _store_sorted(mechanical_samples, mechanical_view, max_solutions)
             if covers_segments and covers_anchors:
                 complete_count += 1
+                if record.get("content_complete"):
+                    content_complete_total += 1
                 if budget_max is not None and record.get("within_budget"):
                     within_budget_count += 1
                 record["covers_required_segments"] = True
@@ -5558,6 +6717,8 @@ def solve_selection_component(
         ),
         "best_mechanical_sec": best_mechanical_sec,
         "within_budget_count": within_budget_count,
+        "content_complete_count": content_complete_total,
+        "content_incomplete_mechanical_count": content_incomplete_mechanical_total,
         "budget_sec": float(budget_max) if budget_max is not None else None,
         "lower_bound_sec": lower_bound_sec,
         "lower_bound_basis": "min_anchor_union_span_or_runs",
@@ -5574,14 +6735,17 @@ def _derive_component_required_segments(
     menu: dict,
     novel: str,
 ) -> list[str]:
-    """Deterministically derive uncovered verbatim clauses inside owning fact sources.
+    """Deterministically derive required verbatim obligation segments.
 
-    Purely structural (zero semantic regex, zero wordlists): for each obligation
-    in ``component``, collects clauses >= 4 normalized chars from its owning fact's
-    ``source_ids`` (restricted to the enclosing quote for spoken/inner obligations
-    so speaker lead-ins never trigger false omissions) that are not already covered
-    by the component's current selected spans.
+    When the component's obligation statements occur verbatim in the novel, the
+    required segments are those statement clauses themselves so every candidate
+    must keep per-obligation evidence covered.  Otherwise (all statements are
+    paraphrases) fall back to uncovered clauses >= 4 normalized chars inside the
+    owning fact sources, restricted to the enclosing quote for spoken/inner
+    obligations so speaker lead-ins never trigger false omissions.
     """
+    from step01_script_gen import plan_voice_revision as pvr
+
     if not (isinstance(component, dict) and isinstance(data, dict)
             and isinstance(menu, dict) and isinstance(novel, str) and novel):
         return []
@@ -5596,6 +6760,51 @@ def _derive_component_required_segments(
     if not covered_spans:
         return []
     quotes = [q for q, _ in quoted_ranges(novel)]
+    statement_segments: list[str] = []
+    seen_statement_norm: set[str] = set()
+    statement_found_any = False
+    for fact in _seq(data.get("facts")):
+        if not isinstance(fact, dict):
+            continue
+        fact_source_spans = [
+            Span(*menu[ref]) for ref in _seq(fact.get("source_ids"))
+            if isinstance(ref, str) and ref in menu
+        ]
+        for req in _seq(fact.get("requirements")):
+            if not isinstance(req, dict):
+                continue
+            if str(req.get("id") or "") not in rids:
+                continue
+            statement_spans = pvr.statement_evidence_spans(
+                novel, str(req.get("statement") or ""),
+            )
+            if not statement_spans:
+                continue
+            in_sources = [
+                sp for sp in statement_spans
+                if any(src.contains(sp) for src in fact_source_spans)
+            ]
+            chosen = in_sources or statement_spans
+            if not chosen:
+                continue
+            statement_found_any = True
+            for span in pvr.normalize_span_ranges(chosen):
+                body = novel[span.start:span.end]
+                pos = 0
+                for match in _CLAUSE_SPLIT_RE.finditer(body):
+                    seg = body[pos:match.start()].strip()
+                    pos = match.end()
+                    norm_seg = norm_carrier_text(seg)
+                    if len(norm_seg) >= 4 and norm_seg not in seen_statement_norm:
+                        seen_statement_norm.add(norm_seg)
+                        statement_segments.append(seg)
+                tail = body[pos:].strip()
+                norm_tail = norm_carrier_text(tail)
+                if len(norm_tail) >= 4 and norm_tail not in seen_statement_norm:
+                    seen_statement_norm.add(norm_tail)
+                    statement_segments.append(tail)
+    if statement_found_any:
+        return statement_segments
     derived: list[str] = []
     seen_norm: set[str] = set()
     for fact in _seq(data.get("facts")):
@@ -5702,6 +6911,22 @@ def _collect_preflight_problem_refs(diag: dict) -> tuple[set[str], set[str], set
     return req_ids, fact_ids, event_ids, menu_refs
 
 
+def _component_current_covers_segments(comp: dict, req_segs, menu, novel) -> bool:
+    segments = [norm_carrier_text(seg) for seg in (req_segs or ()) if norm_carrier_text(seg)]
+    if not segments:
+        return True
+    current_refs = comp.get("current_refs") or {}
+    spans = [
+        Span(*menu[ref]) for ref in current_refs.values()
+        if isinstance(ref, str) and ref in menu
+        and isinstance(menu[ref], (tuple, list)) and len(menu[ref]) == 2
+    ]
+    if not spans:
+        return False
+    joined = norm_carrier_text("".join(novel[sp.start:sp.end] for sp in spans))
+    return all(segment in joined for segment in segments)
+
+
 def _component_has_diagnosed_refs(
     comp: dict, req_ids: set[str], fact_ids: set[str],
     event_ids: set[str], menu_groups: set[str],
@@ -5726,6 +6951,7 @@ def _solve_preflight_components(
     only_needed: bool = False,
     max_states: int = 5000,
     budget_max: float | None = None,
+    allowed_ops=None,
 ) -> tuple[list[dict], dict]:
     """Solve Stage 1 interaction components with the real compiler authority.
 
@@ -5764,15 +6990,20 @@ def _solve_preflight_components(
                     break
         if req_segs is None:
             req_segs = _derive_component_required_segments(comp, data, menu, novel)
-        if only_needed and not req_segs and not _component_has_diagnosed_refs(
-            comp, req_ids, fact_ids, event_ids, menu_groups,
-        ):
+        if (only_needed
+                and not _component_has_diagnosed_refs(
+                    comp, req_ids, fact_ids, event_ids, menu_groups,
+                )
+                and _component_current_covers_segments(
+                    comp, req_segs, menu, novel,
+                )):
             continue
         result = solve_selection_component(
             comp, data, menu, novel, cap,
             required_segments=req_segs or (),
             max_states=max_states,
             budget_max=budget_max,
+            allowed_ops=allowed_ops,
         )
         st = result.get("status", "")
         if st in counts:
@@ -5809,6 +7040,7 @@ def preflight_stage1(
     max_states: int = 5000,
     only_needed: bool = False,
     diagnostics: dict | None = None,
+    allowed_ops=None,
 ) -> dict:
     """Unified deterministic Stage 1 preflight: diagnostics + component joint solver.
 
@@ -5832,12 +7064,24 @@ def preflight_stage1(
         known_characters=known_characters,
         allow_legacy_fatal=allow_legacy_fatal,
     )
+    if allowed_ops is None:
+        derived_ops = sorted({
+            str(op)
+            for problem in (diag.get("problems") or ())
+            if isinstance(problem, dict)
+            for op in (
+                ((problem.get("legal_actions") or {}).get("allowed_ops")) or ()
+            )
+            if str(op)
+        })
+        allowed_ops = derived_ops or None
     solved, summary = _solve_preflight_components(
         data, novel, menu, cap, diag,
         required_segments_by_component=required_segments_by_component,
         only_needed=only_needed,
         max_states=max_states,
         budget_max=budget,
+        allowed_ops=allowed_ops,
     )
     coverage = dict(diag.get("coverage") or {})
     coverage["component_summary"] = summary
