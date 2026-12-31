@@ -57,6 +57,7 @@ from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 
 TWO_STAGE_ENV = "LIGHTWEIGHT_PLAN_TWO_STAGE"
 STAGE1_CALL_LIMIT = 3
+SEMANTIC_REVISION_CALL_LIMIT = 1
 REVIEW_CALL_LIMIT = 2
 REVIEW_PROTOCOL_RETRY_LIMIT = 1
 STAGE2_CALL_LIMIT = 2
@@ -3231,6 +3232,8 @@ def _run_voice_route_two_stage_plan(
     round_no = 0
     calls = 0
     stage1_used = 0
+    semantic_revision_used = 0
+    stage1_semantic_revision_pending = False
     review_used = 0
     review_protocol_used = 0
     protocol_retry_used = 0
@@ -3280,9 +3283,17 @@ def _run_voice_route_two_stage_plan(
 
     def _stage_calls() -> dict:
         return {
-            "stage1": stage1_used,
+            "stage1": stage1_used + semantic_revision_used,
             "semantic_review": review_used + review_protocol_used,
             "stage2": stage2_used,
+        }
+
+    def _stage1_envelope() -> dict:
+        return {
+            "mechanical_used": stage1_used,
+            "mechanical_limit": STAGE1_CALL_LIMIT,
+            "semantic_revision_used": semantic_revision_used,
+            "semantic_revision_limit": SEMANTIC_REVISION_CALL_LIMIT,
         }
 
     def _review_envelope() -> dict:
@@ -3304,6 +3315,7 @@ def _run_voice_route_two_stage_plan(
         res["revision"]["convergence"] = convergence
         res["revision"]["stage_calls"] = _stage_calls()
         res["revision"]["review_envelope"] = _review_envelope()
+        res["revision"]["stage1_envelope"] = _stage1_envelope()
         if stop_evidence:
             res["revision"]["stop_evidence"] = dict(stop_evidence)
         result = _fail(
@@ -3458,13 +3470,41 @@ def _run_voice_route_two_stage_plan(
                     "规划截止时刻已到（Stage 1 第 %d 次尝试前，已尝试 %d 次）" % (stage1_try + 1, calls),
                     stage1_problems,
                 )
-            if stage1_used >= STAGE1_CALL_LIMIT:
+            stage1_call_mode = (
+                "semantic_revision" if stage1_semantic_revision_pending else "mechanical"
+            )
+            if stage1_call_mode == "semantic_revision":
+                if (semantic_revision_used >= SEMANTIC_REVISION_CALL_LIMIT
+                        or review_used >= REVIEW_CALL_LIMIT):
+                    return _finish_fail(
+                        "stage1_lock_invalid",
+                        "语义复核后修订包络耗尽（semantic_revision_used=%d/%d，review_used=%d/%d）" % (
+                            semantic_revision_used, SEMANTIC_REVISION_CALL_LIMIT,
+                            review_used, REVIEW_CALL_LIMIT,
+                        ),
+                        stage1_problems,
+                        stop_reason="planning_budget_insufficient",
+                        stop_evidence={
+                            "stage_calls": _stage_calls(),
+                            "limit": SEMANTIC_REVISION_CALL_LIMIT,
+                            "review_envelope": _review_envelope(),
+                            "stage1_envelope": _stage1_envelope(),
+                        },
+                    )
+            elif (stage1_used + semantic_revision_used) >= STAGE1_CALL_LIMIT:
                 return _finish_fail(
                     "stage1_lock_invalid",
-                    "Stage 1 调用包络耗尽（stage1_used=%d/%d）" % (stage1_used, STAGE1_CALL_LIMIT),
+                    "Stage 1 调用包络耗尽（mechanical_used=%d/%d，semantic_revision_used=%d/%d）" % (
+                        stage1_used, STAGE1_CALL_LIMIT,
+                        semantic_revision_used, SEMANTIC_REVISION_CALL_LIMIT,
+                    ),
                     stage1_problems,
                     stop_reason="planning_budget_insufficient",
-                    stop_evidence={"stage_calls": _stage_calls(), "limit": STAGE1_CALL_LIMIT},
+                    stop_evidence={
+                        "stage_calls": _stage_calls(),
+                        "limit": STAGE1_CALL_LIMIT,
+                        "stage1_envelope": _stage1_envelope(),
+                    },
                 )
             min_needed = 1 + (1 if llm_review_on else 0) + 1
             failed_precheck = _budget_precheck("stage1_lock", min_needed, stage1_problems)
@@ -3472,7 +3512,11 @@ def _run_voice_route_two_stage_plan(
                 return failed_precheck
 
             stage1_try += 1
-            stage1_used += 1
+            if stage1_call_mode == "semantic_revision":
+                semantic_revision_used += 1
+                stage1_semantic_revision_pending = False
+            else:
+                stage1_used += 1
             use_local = bool(
                 isinstance(baseline_stage1, dict) and stage1_problems
                 and pvr.can_use_local_revision(baseline_stage1, stage1_problems)
@@ -3965,13 +4009,14 @@ def _run_voice_route_two_stage_plan(
                         stop_reason = "stagnation_identical_outcome"
                         stop_evidence = state_evidence
                         detail_extra = "；局部修订未产生进展且同基线同问题同结果重复出现，立即停机"
-                    elif stage1_used >= STAGE1_CALL_LIMIT:
+                    elif (stage1_used + semantic_revision_used) >= STAGE1_CALL_LIMIT:
                         stop_reason = "planning_budget_insufficient"
                         stop_evidence = {
                             **state_evidence,
                             "stage_calls": _stage_calls(), "limit": STAGE1_CALL_LIMIT,
+                            "stage1_envelope": _stage1_envelope(),
                         }
-                        detail_extra = "；局部修订未产生进展且 Stage 1 调用包络耗尽"
+                        detail_extra = "；局部修订未产生进展且修订包络耗尽"
                     else:
                         stop_evidence = state_evidence
                         detail_extra = "；局部修订未产生进展，带拒绝反馈继续下一轮"
@@ -3992,10 +4037,11 @@ def _run_voice_route_two_stage_plan(
                         if local_scope is not None:
                             stop_evidence["rewritable_req_ratio"] = local_scope.get("rewritable_req_ratio")
                         detail_extra = "；同基线同问题同结果重复出现，立即停机"
-                    elif stage1_used >= STAGE1_CALL_LIMIT:
+                    elif (stage1_used + semantic_revision_used) >= STAGE1_CALL_LIMIT:
                         stop_reason = "planning_budget_insufficient"
                         stop_evidence = {
                             "stage_calls": _stage_calls(), "limit": STAGE1_CALL_LIMIT,
+                            "stage1_envelope": _stage1_envelope(),
                         }
                         if _local_decision_attr is not None:
                             stop_evidence["attribution"] = _local_decision_attr
@@ -4071,7 +4117,7 @@ def _run_voice_route_two_stage_plan(
                 locked = None
                 locked_data = None
                 prepared = None
-                can_retry_roster = stage1_used < STAGE1_CALL_LIMIT
+                can_retry_roster = (stage1_used + semantic_revision_used) < STAGE1_CALL_LIMIT
                 next_action = "retry_stage1" if can_retry_roster else "stop"
                 codes = sorted(_code_set(stage1_problems))
                 attempt_row = {
@@ -4100,6 +4146,7 @@ def _run_voice_route_two_stage_plan(
                         stop_evidence={
                             "stage_calls": _stage_calls(),
                             "limit": STAGE1_CALL_LIMIT,
+                            "stage1_envelope": _stage1_envelope(),
                             "missing_speakers": [
                                 {
                                     "requirement_id": str(p.get("path") or ""),
@@ -4130,6 +4177,7 @@ def _run_voice_route_two_stage_plan(
                                 "stage_calls": _stage_calls(),
                                 "limit": REVIEW_CALL_LIMIT,
                                 "review_envelope": _review_envelope(),
+                                "stage1_envelope": _stage1_envelope(),
                             },
                         )
                     raw_findings = semantic_reviewer(packet)
@@ -4176,6 +4224,7 @@ def _run_voice_route_two_stage_plan(
                                 "protocol_codes": sorted(_code_set(protocol_problems)),
                                 "stage_calls": _stage_calls(),
                                 "review_envelope": _review_envelope(),
+                                "stage1_envelope": _stage1_envelope(),
                             },
                         )
                     review_used += 1
@@ -4196,16 +4245,20 @@ def _run_voice_route_two_stage_plan(
                                 stage1_initial_baseline = copy.deepcopy(_data)
                             baseline_problems = list(rev_probs)
                             baseline_coverage = _evaluate_stage1(_data)[3]
-                        stage1_limit_reached = stage1_used >= STAGE1_CALL_LIMIT
+                        semantic_revision_available = (
+                            semantic_revision_used < SEMANTIC_REVISION_CALL_LIMIT
+                        )
                         review_limit_reached = review_used >= REVIEW_CALL_LIMIT
-                        can_continue = not stage1_limit_reached and not review_limit_reached
+                        can_continue = semantic_revision_available and not review_limit_reached
                         stop_here = not can_continue
                         next_action = "retry_stage1" if can_continue else "stop"
                         stop_reason = "planning_budget_insufficient" if stop_here else ""
                         some_evidence = {
                             "stage_calls": _stage_calls(),
+                            "limit": SEMANTIC_REVISION_CALL_LIMIT,
                             "semantic_problem_signature": _problem_signature(rev_probs),
                             "review_envelope": _review_envelope(),
+                            "stage1_envelope": _stage1_envelope(),
                         }
                         attempt_row = {
                             "stage": stage_action, "code": "illegal", "call_id": cid,
@@ -4236,6 +4289,7 @@ def _run_voice_route_two_stage_plan(
                         locked = None
                         locked_data = None
                         prepared = None
+                        stage1_semantic_revision_pending = True
                         break
                     attempts.append({
                         "stage": stage_action, "code": "ok", "call_id": cid,
@@ -4288,6 +4342,7 @@ def _run_voice_route_two_stage_plan(
                             "stage_calls": _stage_calls(),
                             "limit": REVIEW_CALL_LIMIT,
                             "review_envelope": _review_envelope(),
+                            "stage1_envelope": _stage1_envelope(),
                         },
                     )
                 failed_review_precheck = _budget_precheck("stage1_semantic_review", 2, stage1_problems)
@@ -4376,6 +4431,7 @@ def _run_voice_route_two_stage_plan(
                             "protocol_codes": sorted(_code_set(protocol_problems)),
                             "stage_calls": _stage_calls(),
                             "review_envelope": _review_envelope(),
+                            "stage1_envelope": _stage1_envelope(),
                         },
                     )
                 review_used += 1
@@ -4387,9 +4443,14 @@ def _run_voice_route_two_stage_plan(
                     ),
                     stage1=True,
                 )
-                stage1_limit_reached = stage1_used >= STAGE1_CALL_LIMIT
+                semantic_revision_available = (
+                    semantic_revision_used < SEMANTIC_REVISION_CALL_LIMIT
+                )
                 review_limit_reached = review_used >= REVIEW_CALL_LIMIT
-                can_retry_sem = bool(_rev_probs) and not stage1_limit_reached and not review_limit_reached
+                can_retry_sem = (
+                    bool(_rev_probs) and semantic_revision_available
+                    and not review_limit_reached
+                )
                 _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if can_retry_sem else "stop")
                 attempts.append({
                     "stage": "stage1_semantic_review",
@@ -4429,13 +4490,16 @@ def _run_voice_route_two_stage_plan(
                         stop_reason="planning_budget_insufficient",
                         stop_evidence={
                             "stage_calls": _stage_calls(),
+                            "limit": SEMANTIC_REVISION_CALL_LIMIT,
                             "semantic_problem_signature": _problem_signature(_rev_probs),
                             "review_envelope": _review_envelope(),
+                            "stage1_envelope": _stage1_envelope(),
                         },
                     )
                 locked = None
                 locked_data = None
                 prepared = None
+                stage1_semantic_revision_pending = True
                 break
             if locked is not None:
                 break
@@ -4687,6 +4751,7 @@ def _run_voice_route_two_stage_plan(
     res["revision"]["stop_reason"] = "ok"
     res["revision"]["stage_calls"] = _stage_calls()
     res["revision"]["review_envelope"] = _review_envelope()
+    res["revision"]["stage1_envelope"] = _stage1_envelope()
     res["revision"]["claim_pending"] = []
     res["revision"]["best_candidate"] = None
     res["revision"]["voice_oscillations"] = []
@@ -4848,6 +4913,7 @@ def _run_two_stage_legacy_plan(
         res["revision"]["convergence"] = convergence
         res["revision"]["review_envelope"] = _legacy_review_envelope()
         res["revision"]["stage_calls"] = _legacy_stage_calls()
+        res["revision"]["stage1_envelope"] = _legacy_stage1_envelope()
         result = _fail(
             res, code, detail,
             problems=list(problems or []),
@@ -4885,6 +4951,8 @@ def _run_two_stage_legacy_plan(
     locked: LockedStage1 | None = None
     attempt_no = 0
     legacy_stage1_used = 0
+    legacy_semantic_revision_used = 0
+    legacy_semantic_revision_pending = False
     legacy_stage2_used = 0
     stage1_limit = STAGE1_CALL_LIMIT if voice_route else 2
     review_used = 0
@@ -4901,9 +4969,17 @@ def _run_two_stage_legacy_plan(
             "protocol_retry_limit": REVIEW_PROTOCOL_RETRY_LIMIT,
         }
 
+    def _legacy_stage1_envelope() -> dict:
+        return {
+            "mechanical_used": legacy_stage1_used,
+            "mechanical_limit": stage1_limit,
+            "semantic_revision_used": legacy_semantic_revision_used,
+            "semantic_revision_limit": SEMANTIC_REVISION_CALL_LIMIT,
+        }
+
     def _legacy_stage_calls() -> dict:
         return {
-            "stage1": legacy_stage1_used,
+            "stage1": legacy_stage1_used + legacy_semantic_revision_used,
             "semantic_review": review_used + review_protocol_used,
             "stage2": legacy_stage2_used,
         }
@@ -5014,15 +5090,55 @@ def _run_two_stage_legacy_plan(
             and review_used < REVIEW_CALL_LIMIT
         )
 
-    while attempt_no < stage1_limit:
-        attempt_no += 1
-        legacy_stage1_used = attempt_no
+    while True:
+        legacy_stage1_call_mode = (
+            "semantic_revision" if legacy_semantic_revision_pending else "mechanical"
+        )
         if _deadline_expired():
             return _finish_fail(
                 "deadline_exhausted",
-                "规划截止时刻已到（Stage 1 第 %d 次尝试前，已尝试 %d 次）" % (attempt_no, calls),
+                "规划截止时刻已到（Stage 1 第 %d 次尝试前，已尝试 %d 次）" % (attempt_no + 1, calls),
                 stage1_problems,
             )
+        if legacy_stage1_call_mode == "semantic_revision":
+            if (legacy_semantic_revision_used >= SEMANTIC_REVISION_CALL_LIMIT
+                    or review_used >= REVIEW_CALL_LIMIT):
+                return _finish_fail(
+                    "stage1_lock_invalid",
+                    "语义复核后修订包络耗尽（semantic_revision_used=%d/%d，review_used=%d/%d）" % (
+                        legacy_semantic_revision_used, SEMANTIC_REVISION_CALL_LIMIT,
+                        review_used, REVIEW_CALL_LIMIT,
+                    ),
+                    stage1_problems,
+                    stop_reason="planning_budget_insufficient",
+                    stop_evidence={
+                        "stage_calls": _legacy_stage_calls(),
+                        "limit": SEMANTIC_REVISION_CALL_LIMIT,
+                        "review_envelope": _legacy_review_envelope(),
+                        "stage1_envelope": _legacy_stage1_envelope(),
+                    },
+                )
+        elif (legacy_stage1_used + legacy_semantic_revision_used) >= stage1_limit:
+            return _finish_fail(
+                "stage1_lock_invalid",
+                "Stage 1 调用包络耗尽（mechanical_used=%d/%d，semantic_revision_used=%d/%d）" % (
+                    legacy_stage1_used, stage1_limit,
+                    legacy_semantic_revision_used, SEMANTIC_REVISION_CALL_LIMIT,
+                ),
+                stage1_problems,
+                stop_reason="planning_budget_insufficient",
+                stop_evidence={
+                    "stage_calls": _legacy_stage_calls(),
+                    "limit": stage1_limit,
+                    "stage1_envelope": _legacy_stage1_envelope(),
+                },
+            )
+        attempt_no += 1
+        if legacy_stage1_call_mode == "semantic_revision":
+            legacy_semantic_revision_used += 1
+            legacy_semantic_revision_pending = False
+        else:
+            legacy_stage1_used += 1
         use_local = bool(
             voice_route and isinstance(baseline_stage1, dict) and stage1_problems
             and pvr.can_use_local_revision(baseline_stage1, stage1_problems)
@@ -5516,13 +5632,14 @@ def _run_two_stage_legacy_plan(
                     _lstop_reason = "stagnation_identical_outcome"
                     _lstop_evidence = state_evidence
                     _ldetail_extra = "；局部修订未产生进展且同基线同问题同结果重复出现，立即停机"
-                elif attempt_no >= stage1_limit:
+                elif (legacy_stage1_used + legacy_semantic_revision_used) >= stage1_limit:
                     _lstop_reason = "planning_budget_insufficient"
                     _lstop_evidence = {
                         **state_evidence,
-                        "stage_calls": {"stage1": attempt_no}, "limit": stage1_limit,
+                        "stage_calls": _legacy_stage_calls(), "limit": stage1_limit,
+                        "stage1_envelope": _legacy_stage1_envelope(),
                     }
-                    _ldetail_extra = "；局部修订未产生进展且 Stage 1 调用包络耗尽"
+                    _ldetail_extra = "；局部修订未产生进展且修订包络耗尽"
             else:
                 state_basis = (
                     baseline_stage1 if isinstance(baseline_stage1, dict)
@@ -5540,11 +5657,12 @@ def _run_two_stage_legacy_plan(
                     _lstop_reason = "stagnation_identical_outcome"
                     _lstop_evidence = state_evidence
                     _ldetail_extra = "；同基线同问题同结果重复出现，立即停机"
-                elif attempt_no >= stage1_limit:
+                elif (legacy_stage1_used + legacy_semantic_revision_used) >= stage1_limit:
                     _lstop_reason = "planning_budget_insufficient"
                     _lstop_evidence = {
                         **state_evidence,
-                        "stage_calls": {"stage1": attempt_no}, "limit": stage1_limit,
+                        "stage_calls": _legacy_stage_calls(), "limit": stage1_limit,
+                        "stage1_envelope": _legacy_stage1_envelope(),
                     }
                     _ldetail_extra = "；Stage 1 调用包络耗尽"
             if _lstop_reason:
@@ -5599,7 +5717,7 @@ def _run_two_stage_legacy_plan(
                 _locked_cand = None
                 prepared = None
                 _codes = sorted(_code_set(stage1_problems))
-                if attempt_no >= stage1_limit:
+                if (legacy_stage1_used + legacy_semantic_revision_used) >= stage1_limit:
                     attempts.append({
                         "stage": stage_action, "code": "illegal", "call_id": cid,
                         "problems": _codes, "action": stage_action, "next_action": "stop",
@@ -5624,6 +5742,7 @@ def _run_two_stage_legacy_plan(
                         stop_evidence={
                             "stage_calls": _legacy_stage_calls(),
                             "limit": stage1_limit,
+                            "stage1_envelope": _legacy_stage1_envelope(),
                             "missing_speakers": [
                                 {
                                     "requirement_id": str(p.get("path") or ""),
@@ -5666,6 +5785,7 @@ def _run_two_stage_legacy_plan(
                                 "stage_calls": _legacy_stage_calls(),
                                 "limit": REVIEW_CALL_LIMIT,
                                 "review_envelope": _legacy_review_envelope(),
+                                "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
                     raw_findings = semantic_reviewer(review_packet)
@@ -5712,6 +5832,7 @@ def _run_two_stage_legacy_plan(
                                 "protocol_codes": sorted(_code_set(protocol_problems)),
                                 "stage_calls": _legacy_stage_calls(),
                                 "review_envelope": _legacy_review_envelope(),
+                                "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
                     review_used += 1
@@ -5731,7 +5852,11 @@ def _run_two_stage_legacy_plan(
                                 legacy_initial_baseline = copy.deepcopy(_data)
                             baseline_problems = list(stage1_problems)
                             baseline_coverage = _legacy_evaluate(_data)[3]
-                        if attempt_no >= stage1_limit or review_used >= REVIEW_CALL_LIMIT:
+                        can_retry_sem = (
+                            legacy_semantic_revision_used < SEMANTIC_REVISION_CALL_LIMIT
+                            and review_used < REVIEW_CALL_LIMIT
+                        )
+                        if not can_retry_sem:
                             attempts.append({
                                 "stage": stage_action, "code": "illegal", "call_id": cid,
                                 "problems": sorted(_code_set(stage1_problems)),
@@ -5757,10 +5882,13 @@ def _run_two_stage_legacy_plan(
                                 stop_reason="planning_budget_insufficient",
                                 stop_evidence={
                                     "stage_calls": _legacy_stage_calls(),
+                                    "limit": SEMANTIC_REVISION_CALL_LIMIT,
                                     "semantic_problem_signature": _legacy_problem_signature(stage1_problems),
                                     "review_envelope": _legacy_review_envelope(),
+                                    "stage1_envelope": _legacy_stage1_envelope(),
                                 },
                             )
+                        legacy_semantic_revision_pending = True
                     break
             else:
                 attempts.append({
@@ -5793,6 +5921,7 @@ def _run_two_stage_legacy_plan(
                                 "stage_calls": _legacy_stage_calls(),
                                 "limit": REVIEW_CALL_LIMIT,
                                 "review_envelope": _legacy_review_envelope(),
+                                "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
                     round_no += 1
@@ -5881,6 +6010,7 @@ def _run_two_stage_legacy_plan(
                                 "protocol_codes": sorted(_code_set(protocol_problems)),
                                 "stage_calls": _legacy_stage_calls(),
                                 "review_envelope": _legacy_review_envelope(),
+                                "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
                     review_used += 1
@@ -5892,7 +6022,7 @@ def _run_two_stage_legacy_plan(
                     _rev_probs = _tag_problem_owners(_rev_probs, stage1=True)
                     can_retry_sem = (
                         bool(_rev_probs)
-                        and attempt_no < stage1_limit
+                        and legacy_semantic_revision_used < SEMANTIC_REVISION_CALL_LIMIT
                         and review_used < REVIEW_CALL_LIMIT
                     )
                     _rev_next = "stage2_fill" if not _rev_probs else ("retry_stage1" if can_retry_sem else "stop")
@@ -5933,10 +6063,13 @@ def _run_two_stage_legacy_plan(
                             stop_reason="planning_budget_insufficient",
                             stop_evidence={
                                 "stage_calls": _legacy_stage_calls(),
+                                "limit": SEMANTIC_REVISION_CALL_LIMIT,
                                 "semantic_problem_signature": _legacy_problem_signature(_rev_probs),
                                 "review_envelope": _legacy_review_envelope(),
+                                "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
+                    legacy_semantic_revision_pending = can_retry_sem
                     _legacy_sem_retry_stage1 = can_retry_sem
                     break
                 if locked is not None:
@@ -5959,7 +6092,11 @@ def _run_two_stage_legacy_plan(
                             attempt_no=attempt_no, next_action="stage2_fill",
                             plan_in=stage1_draft, record_round=stage1_round)
             break
-        _next = "retry_stage1" if attempt_no < stage1_limit else "stop"
+        _next = (
+            "retry_stage1"
+            if (legacy_stage1_used < stage1_limit or legacy_semantic_revision_pending)
+            else "stop"
+        )
         attempts.append({
             "stage": stage_action, "code": "illegal", "call_id": cid,
             "problems": sorted(_code_set(stage1_problems)),
@@ -6145,6 +6282,7 @@ def _run_two_stage_legacy_plan(
     res["revision"]["stop_reason"] = "ok"
     res["revision"]["review_envelope"] = _legacy_review_envelope()
     res["revision"]["stage_calls"] = _legacy_stage_calls()
+    res["revision"]["stage1_envelope"] = _legacy_stage1_envelope()
     res["revision"]["claim_pending"] = []
     res["revision"]["best_candidate"] = None
     res["revision"]["voice_oscillations"] = []
