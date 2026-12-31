@@ -1,0 +1,519 @@
+{
+  "schema_version": 1,
+  "title": "Anonymous Step01 trial4 closure fixture (frozen offline, no live calls)",
+  "anonymous": true,
+  "cap_sec": 15.0,
+  "budget_sec": 680.0,
+  "chapters": {
+    "primary": {
+      "novel_text": "值班员把登记簿放回桌上。值班员说：“仓库登记已经全部核对完毕。”\n\n值班记录员仔细核对了东侧仓库近三个月全部出入库单据的签收日期与经手印鉴，同时复查了南门岗哨每日换班交接时登记在册的往来车辆牌号与核验人员名单。\n\n码头巡检员沿栈桥逐一检查了三号泊位系缆桩的磨损程度与缆绳固定位置，并到值班室核对了当班交接记录里登记的潮位变化和夜间巡逻人员签字，最后把发现的松动部位与缺损零件按迎检要求逐项抄录进整改清单手册。\n\n仓管员先清点了北侧货架存放的全部备品零件箱的标签编号、封条状态与堆码层数，随后又把南侧通道尽头那排待检货箱按到库日期、承运人与去向逐件重新归类登记。",
+      "novel_sha256": "6351a71ea2149f91920bbafa34b8f3cd95667d71fef462cdf5e965d2dc23578a",
+      "novel_chars": 280,
+      "stage1_draft": {
+        "characters": [
+          "值班员",
+          "值班记录员",
+          "码头巡检员",
+          "仓管员"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "值班与巡检人员核对登记、巡检码头并清点货箱。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+            "source_ids": [
+              "@1",
+              "@3"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "值班员把登记簿放回桌上。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@1",
+                "anchor_id": "@1"
+              },
+              {
+                "id": "R2",
+                "statement": "值班员说明仓库登记已经全部核对完毕。",
+                "delivery": "spoken",
+                "speaker": "值班员",
+                "source_id": "@3",
+                "anchor_id": "@3"
+              }
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E1",
+            "claim": "值班记录员核对单据并复查岗哨登记。",
+            "source_ids": [
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R3",
+                "statement": "核对东侧仓库出入库单据签收日期与经手印鉴。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@4.1",
+                "anchor_id": "@4.1"
+              },
+              {
+                "id": "R4",
+                "statement": "复查南门岗哨换班交接车辆牌号与核验人员。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@4.2",
+                "anchor_id": "@4.2"
+              }
+            ]
+          },
+          {
+            "id": "F3",
+            "event_id": "E1",
+            "claim": "码头巡检员检查系缆桩并核对交接与潮位记录，抄录整改清单。",
+            "source_ids": [
+              "@5"
+            ],
+            "requirements": [
+              {
+                "id": "R5",
+                "statement": "检查三号泊位系缆桩磨损程度与缆绳固定位置并核对当班交接记录。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.1",
+                "anchor_id": "@5.1"
+              },
+              {
+                "id": "R6",
+                "statement": "核对潮位变化与夜间巡逻记录并把松动缺损逐项抄录整改清单。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.2",
+                "anchor_id": "@5.2"
+              }
+            ]
+          },
+          {
+            "id": "F4",
+            "event_id": "E1",
+            "claim": "仓管员清点备品零件并归类待检货箱。",
+            "source_ids": [
+              "@6"
+            ],
+            "requirements": [
+              {
+                "id": "R7",
+                "statement": "清点北侧货架备品零件箱标签编号、封条与堆码层数。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.1",
+                "anchor_id": "@6.1"
+              },
+              {
+                "id": "R8",
+                "statement": "按到库日期、承运人与去向重新归类南侧待检货箱。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.2",
+                "anchor_id": "@6.2"
+              }
+            ]
+          }
+        ]
+      },
+      "stage1_repair": {
+        "characters": [
+          "值班员",
+          "值班记录员",
+          "码头巡检员",
+          "仓管员"
+        ],
+        "events": [
+          {
+            "id": "E1",
+            "summary": "值班与巡检人员核对登记、巡检码头并清点货箱。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F1",
+            "event_id": "E1",
+            "claim": "值班员放回登记簿并说明仓库登记核对完毕。",
+            "source_ids": [
+              "@1",
+              "@3"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "statement": "值班员把登记簿放回桌上。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@1",
+                "anchor_id": "@1"
+              },
+              {
+                "id": "R2",
+                "statement": "值班员说明仓库登记已经全部核对完毕。",
+                "delivery": "spoken",
+                "speaker": "值班员",
+                "source_id": "@3",
+                "anchor_id": "@3"
+              }
+            ]
+          },
+          {
+            "id": "F2",
+            "event_id": "E1",
+            "claim": "值班记录员核对单据并复查岗哨登记。",
+            "source_ids": [
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R3",
+                "statement": "核对东侧仓库出入库单据签收日期与经手印鉴。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@4.1",
+                "anchor_id": "@4.1"
+              },
+              {
+                "id": "R4",
+                "statement": "复查南门岗哨换班交接车辆牌号与核验人员。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@4.1",
+                "anchor_id": "@4.1"
+              }
+            ]
+          },
+          {
+            "id": "F3",
+            "event_id": "E1",
+            "claim": "码头巡检员检查系缆桩并核对交接与潮位记录，抄录整改清单。",
+            "source_ids": [
+              "@5"
+            ],
+            "requirements": [
+              {
+                "id": "R5",
+                "statement": "检查三号泊位系缆桩磨损程度与缆绳固定位置并核对当班交接记录。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.3",
+                "anchor_id": "@5.3"
+              },
+              {
+                "id": "R6",
+                "statement": "核对潮位变化与夜间巡逻记录并把松动缺损逐项抄录整改清单。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.3",
+                "anchor_id": "@5.3"
+              }
+            ]
+          },
+          {
+            "id": "F4",
+            "event_id": "E1",
+            "claim": "仓管员清点备品零件并归类待检货箱。",
+            "source_ids": [
+              "@6"
+            ],
+            "requirements": [
+              {
+                "id": "R7",
+                "statement": "清点北侧货架备品零件箱标签编号、封条与堆码层数。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.1",
+                "anchor_id": "@6.1"
+              },
+              {
+                "id": "R8",
+                "statement": "按到库日期、承运人与去向重新归类南侧待检货箱。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.1",
+                "anchor_id": "@6.1"
+              }
+            ]
+          }
+        ]
+      },
+      "budget_floor_probe": {
+        "budget_sec": 11.5,
+        "expected_floor_sec": 40.08
+      }
+    },
+    "renamed": {
+      "novel_text": "收发员在门房里翻开了夜间值班流水记录册。收发员把登记册合上放回原处。收发员说：“夜间巡查表已经逐项复核完毕。”\n\n巡楼员沿着东侧楼梯逐层查看了消防通道里堆放的废旧杂物箱与应急照明灯具，并到天台上检查了排风口围栏的锈蚀痕迹、固定螺栓和防雨罩的完好程度。\n\n值班电工从配电间出来后先核对了当班巡查表里记录的三处线路检修签字，随后又把走廊尽头备用配电柜的保险丝规格和接地线连接情况逐项登记，最后按交接要求把发现的异响位置与待换零件编号抄进本班次巡查报告。\n\n库管员打开西侧储物间逐排队了既有的备用灯管、插座面板和绝缘胶带库存，然后又按照领用单上的日期、班组与型号把新到货的一箱开关面板分别上架。",
+      "novel_sha256": "fbd0badeee10db87b522acc75b111e6d08139236401ef8d48a1fa665520de579",
+      "novel_chars": 294,
+      "stage1_draft": {
+        "characters": [
+          "收发员",
+          "巡楼员",
+          "值班电工",
+          "库管员"
+        ],
+        "events": [
+          {
+            "id": "E7",
+            "summary": "收发与巡检人员核对巡查记录、检修配电并整理库房物资。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F11",
+            "event_id": "E7",
+            "claim": "收发员放回巡查登记册并说明夜间巡查表已复核完毕。",
+            "source_ids": [
+              "@2",
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R101",
+                "statement": "收发员把登记册合上放回原处。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@2",
+                "anchor_id": "@2"
+              },
+              {
+                "id": "R102",
+                "statement": "收发员说明夜间巡查表已经逐项复核完毕。",
+                "delivery": "spoken",
+                "speaker": "收发员",
+                "source_id": "@4",
+                "anchor_id": "@4"
+              }
+            ]
+          },
+          {
+            "id": "F12",
+            "event_id": "E7",
+            "claim": "巡楼员检查消防通道杂物与天台排风口围栏及防雨罩。",
+            "source_ids": [
+              "@5"
+            ],
+            "requirements": [
+              {
+                "id": "R103",
+                "statement": "查看东侧楼梯消防通道废旧杂物箱与应急照明灯具。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.1",
+                "anchor_id": "@5.1"
+              },
+              {
+                "id": "R104",
+                "statement": "检查天台排风口围栏锈蚀、固定螺栓和防雨罩。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.2",
+                "anchor_id": "@5.2"
+              }
+            ]
+          },
+          {
+            "id": "F13",
+            "event_id": "E7",
+            "claim": "值班电工核对检修签字与备用配电柜保险丝和接地线，并抄录异响与待换零件。",
+            "source_ids": [
+              "@6"
+            ],
+            "requirements": [
+              {
+                "id": "R105",
+                "statement": "核对当班巡查表三处线路检修签字并检查备用配电柜保险丝与接地线。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.1",
+                "anchor_id": "@6.1"
+              },
+              {
+                "id": "R106",
+                "statement": "登记配电柜保险丝规格和接地线连接情况并按交接要求抄录异响与待换零件。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.2",
+                "anchor_id": "@6.2"
+              }
+            ]
+          },
+          {
+            "id": "F14",
+            "event_id": "E7",
+            "claim": "库管员清点储物间备件库存并按领用单信息归类上架新到开关面板。",
+            "source_ids": [
+              "@7"
+            ],
+            "requirements": [
+              {
+                "id": "R107",
+                "statement": "清点西侧储物间备用灯管、插座面板和绝缘胶带库存。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@7.1",
+                "anchor_id": "@7.1"
+              },
+              {
+                "id": "R108",
+                "statement": "按领用单日期、班组与型号把新到开关面板分别上架。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@7.2",
+                "anchor_id": "@7.2"
+              }
+            ]
+          }
+        ]
+      },
+      "stage1_repair": {
+        "characters": [
+          "收发员",
+          "巡楼员",
+          "值班电工",
+          "库管员"
+        ],
+        "events": [
+          {
+            "id": "E7",
+            "summary": "收发与巡检人员核对巡查记录、检修配电并整理库房物资。",
+            "kind": "推进"
+          }
+        ],
+        "fatal_victims": [],
+        "facts": [
+          {
+            "id": "F11",
+            "event_id": "E7",
+            "claim": "收发员放回巡查登记册并说明夜间巡查表已复核完毕。",
+            "source_ids": [
+              "@2",
+              "@4"
+            ],
+            "requirements": [
+              {
+                "id": "R101",
+                "statement": "收发员把登记册合上放回原处。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@2",
+                "anchor_id": "@2"
+              },
+              {
+                "id": "R102",
+                "statement": "收发员说明夜间巡查表已经逐项复核完毕。",
+                "delivery": "spoken",
+                "speaker": "收发员",
+                "source_id": "@4",
+                "anchor_id": "@4"
+              }
+            ]
+          },
+          {
+            "id": "F12",
+            "event_id": "E7",
+            "claim": "巡楼员检查消防通道杂物与天台排风口围栏及防雨罩。",
+            "source_ids": [
+              "@5"
+            ],
+            "requirements": [
+              {
+                "id": "R103",
+                "statement": "查看东侧楼梯消防通道废旧杂物箱与应急照明灯具。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.2",
+                "anchor_id": "@5.2"
+              },
+              {
+                "id": "R104",
+                "statement": "检查天台排风口围栏锈蚀、固定螺栓和防雨罩。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@5.2",
+                "anchor_id": "@5.2"
+              }
+            ]
+          },
+          {
+            "id": "F13",
+            "event_id": "E7",
+            "claim": "值班电工核对检修签字与备用配电柜保险丝和接地线，并抄录异响与待换零件。",
+            "source_ids": [
+              "@6"
+            ],
+            "requirements": [
+              {
+                "id": "R105",
+                "statement": "核对当班巡查表三处线路检修签字并检查备用配电柜保险丝与接地线。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.3",
+                "anchor_id": "@6.3"
+              },
+              {
+                "id": "R106",
+                "statement": "登记配电柜保险丝规格和接地线连接情况并按交接要求抄录异响与待换零件。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@6.3",
+                "anchor_id": "@6.3"
+              }
+            ]
+          },
+          {
+            "id": "F14",
+            "event_id": "E7",
+            "claim": "库管员清点储物间备件库存并按领用单信息归类上架新到开关面板。",
+            "source_ids": [
+              "@7"
+            ],
+            "requirements": [
+              {
+                "id": "R107",
+                "statement": "清点西侧储物间备用灯管、插座面板和绝缘胶带库存。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@7.1",
+                "anchor_id": "@7.1"
+              },
+              {
+                "id": "R108",
+                "statement": "按领用单日期、班组与型号把新到开关面板分别上架。",
+                "delivery": "narration",
+                "speaker": "",
+                "source_id": "@7.1",
+                "anchor_id": "@7.1"
+              }
+            ]
+          }
+        ]
+      },
+      "budget_floor_probe": {
+        "budget_sec": 13.0,
+        "expected_floor_sec": 39.48
+      }
+    }
+  }
+}

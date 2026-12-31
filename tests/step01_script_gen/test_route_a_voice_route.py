@@ -1257,14 +1257,16 @@ def test_t3_closed_quote_filtering_for_spoken_inner_and_fail_closed_empty_candid
     assert out_of_quote_key not in e_reason
     assert "保留全部关键义务" in e_reason
 
-    # Contrast: narration allows out-of-quote <=15s candidates.
+    # Contrast: narration classifies the merged anchor union as infeasible and
+    # never surfaces an out-of-fact-source ref as an anchor candidate.
     narr_stage1 = copy.deepcopy(stage1)
     for req in narr_stage1["facts"][0]["requirements"]:
         req.update(delivery="narration", speaker="")
     with pytest.raises(route.PickErrors) as narr_exc:
         route.prepare(narr_stage1, novel, menu_with_outside, 15, 680)
     _n_code, _n_path, n_reason = narr_exc.value.issues[0]
-    assert out_of_quote_key in n_reason
+    assert "anchor_union_unrepresentable" in n_reason
+    assert out_of_quote_key not in n_reason
 
 
 def test_t4_feedback_truncation_removed_for_voice_route_and_preserved_for_legacy():

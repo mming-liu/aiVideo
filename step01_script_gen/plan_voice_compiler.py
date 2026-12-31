@@ -22,6 +22,8 @@ from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidenc
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 
 VISUAL = "visual"
+VOICE_BUDGET_RATIO_WARN = 0.75
+ANCHOR_UNION_INFEASIBLE_CLASS = "anchor_union_unrepresentable"
 PLANB_CROSS_SHOT_ENV = "STEP01_ROUTE_A_PLANB_CROSS_SHOT"
 _PAUSE_CUT_CHARS = "，；、—。！？…"
 _PAIRED_DELIMS = {
@@ -257,14 +259,24 @@ class VoiceCompileError(ValueError):
 class VoiceTimingError(VoiceCompileError):
     """Timing evidence before lock. Failed runs contribute their unsplit estimate."""
 
-    def __init__(self, failed, units, cap, budget):
+    def __init__(self, failed, units, cap, budget, budget_floor=None):
         super().__init__("voice_unrepresentable" if failed else "BUDGET_INFEASIBLE",
                          failed[0][1][0] if failed else "units")
         self.failed = failed
         self.units = units
         self.cap = cap
         self.budget = budget
+        self.budget_floor = budget_floor
         self.total = sum(u.duration_sec for u in units) + sum(seconds for _, _, seconds in failed)
+
+
+class VoiceBudgetIssueMessage(str):
+    """Structured issue text carrying deterministic whole-chapter budget floor evidence."""
+
+    def __new__(cls, value, *, budget_evidence=None):
+        obj = super().__new__(cls, value)
+        obj.budget_evidence = dict(budget_evidence or {})
+        return obj
 
 
 def _require(ok, code, path):
@@ -478,6 +490,605 @@ def menu_group_compatibility(novel: str, menu: dict[str, tuple[int, int]], *,
             "overflow_pairs": overflow_pairs,
         }
     return report
+
+
+def _normalize_anchor_items(items):
+    """Accept dict or sequence forms of (requirement_id, anchor Span, delivery)."""
+    out: list[tuple[str, Span, str]] = []
+    if isinstance(items, dict):
+        iterator = items.items()
+    else:
+        iterator = []
+        for item in items or ():
+            if isinstance(item, dict):
+                rid = str(item.get("requirement_id") or item.get("id") or "")
+                anchor = item.get("anchor")
+                if anchor is None and isinstance(item.get("anchor_id"), str):
+                    anchor = item.get("anchor_id")
+                delivery = str(item.get("delivery") or "")
+                iterator.append((rid, (anchor, delivery)))
+                continue
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                iterator.append((str(item[0]), (item[1], item[2] if len(item) > 2 else "")))
+    for rid, value in iterator:
+        if isinstance(value, (tuple, list)):
+            anchor = value[0]
+            delivery = str(value[1]) if len(value) > 1 else ""
+        else:
+            anchor = getattr(value, "anchor", value)
+            delivery = str(getattr(value, "delivery", "") or "")
+        if isinstance(anchor, dict) and "anchor" in anchor:
+            anchor = anchor["anchor"]
+            if isinstance(anchor, str):
+                continue
+        if isinstance(anchor, (tuple, list)) and len(anchor) == 2:
+            try:
+                anchor = Span(int(anchor[0]), int(anchor[1]))
+            except (TypeError, ValueError):
+                continue
+        if isinstance(anchor, Span) and isinstance(rid, str) and rid:
+            out.append((rid, anchor, delivery))
+    return out
+
+
+def _anchor_union_runs(novel: str, normalized):
+    """Merge anchor spans with the compiler run-merge rule (sorted, order-independent)."""
+    ordered = sorted(normalized, key=lambda item: (item[1].start, item[1].end, item[0], item[2]))
+    runs: list[dict] = []
+    for rid, span, delivery in ordered:
+        merged = False
+        if runs:
+            prev = runs[-1]
+            merges, kind = _spans_merge_in_run(novel, prev["span"], span)
+            if merges:
+                prev["span"] = Span(prev["span"].start, max(prev["span"].end, span.end))
+                prev["items"].append((rid, span, delivery))
+                if prev["merge_kind"] == "single":
+                    prev["merge_kind"] = kind
+                merged = True
+        if not merged:
+            runs.append({
+                "span": span,
+                "items": [(rid, span, delivery)],
+                "merge_kind": "single",
+            })
+    return runs
+
+
+def evaluate_anchor_union(novel: str, items, *, cap: float, quotes=None) -> dict:
+    """Pure deterministic check: is a group of obligation anchors jointly compilable?
+
+    Anchors that overlap or are comma-adjacent merge into one run under the real
+    compiler rule.  When two *distinct* anchors merge and the merged span cannot
+    be legally split (or carried as a verified Plan B continuous quote), changing
+    source_id can never satisfy ``voice_missing_anchor``; the defect belongs to
+    the anchor domain and is classified as ``anchor_union_unrepresentable``.
+    """
+    if not isinstance(novel, str) or not novel:
+        return {
+            "feasible": False,
+            "classification": "",
+            "runs": [],
+            "infeasible_runs": [],
+            "infeasible_requirement_ids": [],
+        }
+    normalized = _normalize_anchor_items(items)
+    if quotes is None:
+        quotes = [quote for quote, _ in quoted_inner_spans(novel)]
+    runs_info: list[dict] = []
+    infeasible_ids: list[str] = []
+    for run in _anchor_union_runs(novel, normalized):
+        span: Span = run["span"]
+        ids = sorted({str(rid) for rid, _, _ in run["items"]})
+        deliveries = [str(d) for _, _, d in run["items"]]
+        needs_quote = any(d in (DELIVERY_SPOKEN, DELIVERY_INNER) for d in deliveries)
+        seconds = round(float(_estimate_duration(novel[span.start:span.end])), 2)
+        ok, parts, _ = _evaluate_merged_span(novel, span, cap=cap)
+        quote_ok = (not needs_quote) or any(q.contains(span) for q in quotes)
+        legal = bool(ok and quote_ok)
+        cross_spans = None
+        if not legal and needs_quote and planb_cross_shot_enabled():
+            planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+            if planned:
+                legal = True
+                parts = len(planned)
+                cross_spans = [[int(left), int(right)] for left, right in planned]
+        distinct_spans = len({(s.start, s.end) for _, s, _ in run["items"]}) > 1
+        anchors_individually_legal = True
+        for _rid, item_span, item_delivery in run["items"]:
+            if not _is_valid_single_span(novel, item_span):
+                anchors_individually_legal = False
+                break
+            item_seconds = float(_estimate_duration(novel[item_span.start:item_span.end]))
+            if not (0 < item_seconds <= float(cap) + 0.01):
+                anchors_individually_legal = False
+                break
+            if (item_delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+                    and not any(q.contains(item_span) for q in quotes)):
+                anchors_individually_legal = False
+                break
+        anchor_union_infeasible = bool(
+            distinct_spans and anchors_individually_legal and not legal
+        )
+        if anchor_union_infeasible:
+            infeasible_ids.extend(ids)
+        runs_info.append({
+            "requirement_ids": ids,
+            "span": [int(span.start), int(span.end)],
+            "duration_sec": seconds,
+            "merge_kind": run["merge_kind"],
+            "legal": legal,
+            "split_parts": int(parts) if legal else 0,
+            "cross_shot_spans": cross_spans,
+            "anchors_individually_legal": anchors_individually_legal,
+            "anchor_union_infeasible": anchor_union_infeasible,
+        })
+    infeasible_runs = [r for r in runs_info if r["anchor_union_infeasible"]]
+    return {
+        "feasible": not infeasible_runs,
+        "classification": ANCHOR_UNION_INFEASIBLE_CLASS if infeasible_runs else "",
+        "runs": runs_info,
+        "infeasible_runs": infeasible_runs,
+        "infeasible_requirement_ids": sorted(set(infeasible_ids)),
+    }
+
+
+def _fact_source_spans_for_anchor(fact_sources, menu):
+    spans: list[Span] = []
+    for item in fact_sources or ():
+        if isinstance(item, Span):
+            spans.append(item)
+        elif isinstance(item, str) and isinstance(menu, dict) and item in menu:
+            bounds = menu[item]
+            if (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                    and type(bounds[0]) is int and type(bounds[1]) is int):
+                spans.append(Span(bounds[0], bounds[1]))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            if type(item[0]) is int and type(item[1]) is int:
+                spans.append(Span(item[0], item[1]))
+    return tuple(spans)
+
+
+def anchor_pair_catalog(
+    novel: str,
+    menu: dict,
+    requirements: dict,
+    fact_sources_by_req: dict,
+    ids,
+    *,
+    cap: float,
+    quotes=None,
+    max_candidates_per_req: int = 6,
+    max_combinations: int = 8,
+) -> dict:
+    """Deterministic per-obligation legal anchor candidates and non-merging combinations.
+
+    Every candidate lies inside the obligation's owning fact sources, is a
+    single legal carrier no longer than ``cap`` (and inside a closed quote for
+    spoken/inner_monologue).  Enumerated combinations pair one candidate per
+    obligation and reject any distinct spans that would merge under the compiler
+    run rule; two obligations may share an identical ref only when delivery and
+    speaker are identical so the merged unit keeps one voice identity.
+    """
+    if not (isinstance(novel, str) and novel and isinstance(menu, dict)
+            and isinstance(ids, (list, tuple, set))):
+        return {
+            "candidates": {}, "combinations": [], "has_legal": False,
+            "search_truncated": False, "max_candidates_per_req": max_candidates_per_req,
+        }
+    if quotes is None:
+        quotes = [quote for quote, _ in quoted_inner_spans(novel)]
+    ids = [str(rid) for rid in ids if str(rid)]
+    if not ids:
+        return {
+            "candidates": {}, "combinations": [], "has_legal": False,
+            "search_truncated": False, "max_candidates_per_req": max_candidates_per_req,
+        }
+    anchor_map: dict[str, Span | None] = {}
+    delivery_map: dict[str, str] = {}
+    speaker_map: dict[str, str] = {}
+    for rid in ids:
+        req = (requirements or {}).get(rid)
+        if isinstance(req, dict):
+            anchor = req.get("anchor")
+            if anchor is None:
+                ref = str(req.get("anchor_id") or "")
+                if ref in menu:
+                    anchor = Span(*menu[ref])
+            delivery = str(req.get("delivery") or "")
+            speaker = str(req.get("speaker") or "")
+        else:
+            anchor = getattr(req, "anchor", None) if req is not None else None
+            delivery = str(getattr(req, "delivery", "") or "") if req is not None else ""
+            speaker = str(getattr(req, "speaker", "") or "") if req is not None else ""
+        anchor_map[rid] = anchor if isinstance(anchor, Span) else None
+        delivery_map[rid] = delivery
+        speaker_map[rid] = speaker
+    ordered_ids = sorted(
+        ids,
+        key=lambda rid: (
+            anchor_map[rid].start if anchor_map[rid] is not None else 10**9,
+            anchor_map[rid].end if anchor_map[rid] is not None else 10**9,
+            rid,
+        ),
+    )
+    candidates_out: dict[str, list[dict]] = {}
+    pool: dict[str, list[tuple[str, Span, float]]] = {}
+    for rid in ordered_ids:
+        delivery = delivery_map.get(rid, "")
+        quoted = delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+        sources = _fact_source_spans_for_anchor(
+            (fact_sources_by_req or {}).get(rid, ()), menu,
+        )
+        current = anchor_map.get(rid)
+        ranked: list[tuple[tuple, str, Span, float]] = []
+        for key in sorted(menu, key=lambda k: (menu[k][0], menu[k][1], k) if isinstance(menu.get(k), (tuple, list)) and len(menu[k]) == 2 else (10**9, 10**9, k)):
+            bounds = menu.get(key)
+            if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+                continue
+            start, end = bounds
+            if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+                continue
+            span = Span(start, end)
+            text = novel[start:end]
+            if not norm_carrier_text(text):
+                continue
+            seconds = float(_estimate_duration(text))
+            if not (0 < seconds <= float(cap) + 0.01):
+                continue
+            if sources and not any(src.contains(span) for src in sources):
+                continue
+            if quoted and not any(q.contains(span) for q in quotes):
+                continue
+            covers_current = bool(current is not None and span.contains(current))
+            rank = (0 if covers_current else 1, round(seconds, 6), start, end, key)
+            ranked.append((rank, key, span, seconds))
+        ranked.sort(key=lambda item: item[0])
+        picked = ranked[:max_candidates_per_req]
+        pool[rid] = [(key, span, seconds) for _rank, key, span, seconds in picked]
+        candidates_out[rid] = [
+            {
+                "source_id": key,
+                "estimated_sec": round(seconds, 2),
+                "covers_current_anchor": (
+                    current is not None and span.contains(current)
+                ),
+            }
+            for _rank, key, span, seconds in picked
+        ]
+    if any(not pool.get(rid) for rid in ordered_ids):
+        return {
+            "candidates": candidates_out, "combinations": [], "has_legal": False,
+            "search_truncated": False, "max_candidates_per_req": max_candidates_per_req,
+        }
+    combinations: list[dict] = []
+    chosen: dict[str, tuple[str, Span, float]] = {}
+    truncation_limit = max(4000, max_combinations * 128)
+    truncated = False
+
+    def _compatible(rid: str, key: str, span: Span) -> bool:
+        for other_rid, (other_key, other_span, _sec) in chosen.items():
+            if span == other_span:
+                if (delivery_map.get(rid, "") != delivery_map.get(other_rid, "")
+                        or speaker_map.get(rid, "") != speaker_map.get(other_rid, "")):
+                    return False
+                continue
+            left, right = sorted((other_span, span))
+            merges, _kind = _spans_merge_in_run(novel, left, right)
+            if merges:
+                return False
+        return True
+
+    def _walk(index: int) -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        if index == len(ordered_ids):
+            refs = [chosen[rid][0] for rid in ordered_ids]
+            merged_items = [
+                (rid, chosen[rid][1], delivery_map.get(rid, ""))
+                for rid in ordered_ids
+            ]
+            merged_runs = _anchor_union_runs(novel, merged_items)
+            total = round(sum(
+                float(_estimate_duration(novel[run["span"].start:run["span"].end]))
+                for run in merged_runs
+            ), 2)
+            shared = sorted({
+                chosen[rid][0] for rid in ordered_ids
+                if sum(1 for r2 in ordered_ids if chosen[r2][0] == chosen[rid][0]) > 1
+            })
+            combinations.append({
+                "requirements": {rid: chosen[rid][0] for rid in ordered_ids},
+                "refs": refs,
+                "total_sec": total,
+                "shared_refs": shared,
+            })
+            if len(combinations) >= truncation_limit:
+                truncated = True
+            return
+        rid = ordered_ids[index]
+        for key, span, seconds in pool[rid]:
+            if not _compatible(rid, key, span):
+                continue
+            chosen[rid] = (key, span, seconds)
+            _walk(index + 1)
+            chosen.pop(rid, None)
+            if truncated:
+                return
+
+    _walk(0)
+    combinations.sort(key=lambda item: (
+        item["total_sec"],
+        tuple((rid, item["requirements"][rid]) for rid in ordered_ids),
+    ))
+    return {
+        "candidates": candidates_out,
+        "combinations": combinations[:max_combinations],
+        "has_legal": bool(combinations),
+        "search_truncated": truncated,
+        "max_candidates_per_req": max_candidates_per_req,
+    }
+
+
+def voice_budget_floor(
+    novel: str,
+    failed,
+    units,
+    *,
+    menu=None,
+    owners=None,
+    selected_refs_by_req=None,
+    cap: float | None = None,
+    budget_max: float | None = None,
+) -> dict:
+    """Deterministic optimistic whole-chapter floor when unsplittable runs exist.
+
+    ``units_ok_sec`` is the sum of already compilable unit estimates.  Each failed
+    run is optimistically replaced by a single legal <=cap candidate inside its
+    menu group/merged span; taking the longest such single gives a conservative
+    repair cost.  If any failed group has no legal single candidate, the floor is
+    incomplete and never claims whole-chapter infeasibility.
+    """
+    units_ok_sec = round(sum(float(u.duration_sec) for u in units or ()), 2)
+    groups: list[dict] = []
+    incomplete = False
+    if not isinstance(novel, str) or not novel:
+        return {
+            "floor_sec": None, "units_ok_sec": units_ok_sec, "floor_complete": False,
+            "groups": [], "budget": budget_max,
+        }
+    shot_cap = float(cap) if cap is not None else float(active_shot_cap())
+    quotes = [quote for quote, _ in quoted_inner_spans(novel)]
+    owners = owners if isinstance(owners, dict) else {}
+    selected_refs_by_req = selected_refs_by_req if isinstance(selected_refs_by_req, dict) else {}
+    for entry in failed or ():
+        if not (isinstance(entry, (tuple, list)) and len(entry) >= 3):
+            continue
+        span, ids, estimate = entry[0], list(entry[1] or ()), float(entry[2])
+        refs = []
+        for uid in ids:
+            ref = selected_refs_by_req.get(str(uid), "")
+            if isinstance(ref, str) and ref and menu and ref in menu and ref not in refs:
+                refs.append(ref)
+        if menu and not refs:
+            for key in sorted(menu, key=lambda k: (menu[k][0], menu[k][1], k)):
+                bounds = menu.get(key)
+                if (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                        and bounds[0] == span.start and bounds[1] == span.end):
+                    refs.append(key)
+                    break
+        group_bases = {str(ref).split(".", 1)[0] for ref in refs if isinstance(ref, str)}
+        needs_quote = False
+        for uid in ids:
+            owner = owners.get(str(uid))
+            req = owner[2] if (isinstance(owner, (tuple, list)) and len(owner) > 2) else None
+            if req is not None and getattr(req, "delivery", "") in (
+                DELIVERY_SPOKEN, DELIVERY_INNER,
+            ):
+                needs_quote = True
+                break
+        best_single = None
+        if isinstance(menu, dict):
+            for key in sorted(menu, key=lambda k: (
+                menu[k][0], menu[k][1], k,
+            ) if isinstance(menu.get(k), (tuple, list)) and len(menu[k]) == 2 else (10**9, 10**9, k)):
+                bounds = menu.get(key)
+                if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+                    continue
+                start, end = bounds
+                if not (type(start) is int and type(end) is int
+                        and 0 <= start < end <= len(novel)):
+                    continue
+                in_group = str(key).split(".", 1)[0] in group_bases
+                in_sub = span.start <= start < end <= span.end
+                if not (in_group or in_sub):
+                    continue
+                text = novel[start:end]
+                if not norm_carrier_text(text):
+                    continue
+                seconds = float(_estimate_duration(text))
+                if not (0 < seconds <= shot_cap + 0.01):
+                    continue
+                if needs_quote and not any(q.contains(Span(start, end)) for q in quotes):
+                    continue
+                if best_single is None or seconds > best_single:
+                    best_single = seconds
+        if best_single is None:
+            incomplete = True
+        groups.append({
+            "requirement_ids": [str(uid) for uid in ids],
+            "span": [int(span.start), int(span.end)],
+            "original_sec": round(estimate, 2),
+            "max_single_sec": round(best_single, 2) if best_single is not None else None,
+        })
+    floor_sec = None
+    if not incomplete:
+        floor_sec = round(units_ok_sec + sum(
+            float(g["max_single_sec"] or 0.0) for g in groups
+        ), 2)
+    return {
+        "floor_sec": floor_sec,
+        "units_ok_sec": units_ok_sec,
+        "floor_complete": not incomplete,
+        "groups": groups,
+        "budget": float(budget_max) if budget_max is not None else None,
+        "infeasible": bool(
+            floor_sec is not None and budget_max is not None
+            and floor_sec > float(budget_max) + 0.01
+        ),
+    }
+
+
+def compute_voice_budget_watermark(
+    data,
+    novel: str,
+    menu,
+    cap: float,
+    budget_max: float,
+    *,
+    target_sec: float | None = None,
+) -> dict:
+    """Program-computed cumulative chapter water level and per-event quota/remaining.
+
+    Observational deterministic data only: never rejects by itself and never
+    imposes obligation count caps.  Works for v2.1 inline source_id or v2.0
+    voice_picks and tolerates malformed/partial drafts.
+    """
+    budget = float(budget_max) if budget_max is not None else 0.0
+    target = float(target_sec) if target_sec is not None else None
+    empty = {
+        "budget_sec": round(budget, 2) if budget_max is not None else None,
+        "target_sec": round(target, 2) if target is not None else None,
+        "selected_total_sec": 0.0,
+        "ratio": 0.0,
+        "remaining_sec": round(budget, 2) if budget_max is not None else None,
+        "over_budget_sec": 0.0,
+        "per_event": [],
+        "warnings": [],
+    }
+    if not (isinstance(data, dict) and isinstance(novel, str) and isinstance(menu, dict)):
+        return empty
+    pick_map: dict[str, str] = {}
+    for pick in data.get("voice_picks") or ():
+        if not isinstance(pick, dict):
+            continue
+        rid = str(pick.get("requirement_id") or "")
+        ref = str(pick.get("source_id") or "")
+        if rid and ref and rid not in pick_map:
+            pick_map[rid] = ref
+    event_ids_declared: list[str] = []
+    for event in data.get("events") or ():
+        if isinstance(event, dict):
+            eid = str(event.get("id") or "")
+            if eid and eid not in event_ids_declared:
+                event_ids_declared.append(eid)
+    rows: list[dict] = []
+    event_source_spans: dict[str, list[Span]] = {}
+    event_source_seen: dict[str, set[str]] = {}
+    for fact in data.get("facts") or ():
+        if not isinstance(fact, dict):
+            continue
+        fid = str(fact.get("id") or "")
+        event_id = str(fact.get("event_id") or "")
+        if event_id:
+            bucket = event_source_spans.setdefault(event_id, [])
+            seen_bucket = event_source_seen.setdefault(event_id, set())
+            for ref in fact.get("source_ids") or ():
+                if isinstance(ref, str) and ref in menu and ref not in seen_bucket:
+                    seen_bucket.add(ref)
+                    bounds = menu[ref]
+                    if (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                            and type(bounds[0]) is int and type(bounds[1]) is int):
+                        bucket.append(Span(bounds[0], bounds[1]))
+        for req in fact.get("requirements") or ():
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            delivery = str(req.get("delivery") or "")
+            speaker = str(req.get("speaker") or "")
+            if not rid or delivery == VISUAL:
+                continue
+            source_ref = str(req.get("source_id") or "") if "source_id" in req else ""
+            if not source_ref:
+                source_ref = pick_map.get(rid, "")
+            if source_ref not in menu:
+                continue
+            bounds = menu[source_ref]
+            if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                    and type(bounds[0]) is int and type(bounds[1]) is int
+                    and 0 <= bounds[0] < bounds[1] <= len(novel)):
+                continue
+            rows.append({
+                "requirement_id": rid, "fact_id": fid, "event_id": event_id,
+                "delivery": delivery, "speaker": speaker,
+                "span": Span(bounds[0], bounds[1]),
+            })
+
+    def _merged_total(items):
+        grouped: dict[tuple, list[Span]] = {}
+        for item in items:
+            ident = (item["event_id"], item["delivery"], item["speaker"])
+            grouped.setdefault(ident, []).append(item["span"])
+        total = 0.0
+        for ident in sorted(grouped):
+            spans = sorted(grouped[ident])
+            runs: list[Span] = []
+            for span in spans:
+                if runs:
+                    prev = runs[-1]
+                    merges, _kind = _spans_merge_in_run(novel, prev, span)
+                    if merges:
+                        runs[-1] = Span(prev.start, max(prev.end, span.end))
+                        continue
+                runs.append(span)
+            total += sum(float(_estimate_duration(novel[s.start:s.end])) for s in runs)
+        return total
+
+    total_sec = round(_merged_total(rows), 2)
+    ratio = round(total_sec / budget, 4) if budget > 0 else 0.0
+    event_ids = sorted(set(event_ids_declared) | set(event_source_spans))
+    source_est: dict[str, float] = {}
+    for eid in event_ids:
+        spans = sorted(set(event_source_spans.get(eid) or []))
+        merged: list[Span] = []
+        for span in spans:
+            if merged and span.start <= merged[-1].end:
+                prev = merged.pop()
+                span = Span(prev.start, max(prev.end, span.end))
+            merged.append(span)
+        source_est[eid] = round(sum(
+            float(_estimate_duration(novel[s.start:s.end])) for s in merged
+        ), 2)
+    total_source = sum(source_est.values())
+    per_event: list[dict] = []
+    for eid in event_ids:
+        if total_source > 0:
+            quota = round(budget * source_est[eid] / total_source, 2)
+        else:
+            quota = round(budget / len(event_ids), 2) if event_ids else 0.0
+        selected = round(_merged_total([r for r in rows if r["event_id"] == eid]), 2)
+        per_event.append({
+            "event_id": eid,
+            "quota_sec": quota,
+            "selected_sec": selected,
+            "remaining_sec": round(quota - selected, 2),
+        })
+    warnings: list[str] = []
+    if budget > 0 and ratio > VOICE_BUDGET_RATIO_WARN:
+        warnings.append("voice_budget_ratio_high")
+    if budget > 0 and total_sec > budget + 0.01:
+        warnings.append("voice_budget_over")
+    return {
+        "budget_sec": round(budget, 2) if budget_max is not None else None,
+        "target_sec": round(target, 2) if target is not None else None,
+        "selected_total_sec": total_sec,
+        "ratio": ratio,
+        "remaining_sec": round(budget - total_sec, 2) if budget_max is not None else None,
+        "over_budget_sec": round(max(0.0, total_sec - budget), 2) if budget_max is not None else 0.0,
+        "per_event": per_event,
+        "warnings": warnings,
+    }
 
 
 def _voice_runs(novel, selected):
@@ -704,6 +1315,8 @@ def collect_voice_compile_issues(
     characters,
     budget_max: float,
     shot_cap: float | None = None,
+    menu: dict | None = None,
+    selected_refs_by_req: dict | None = None,
 ) -> dict:
     """Pure non-short-circuit diagnostics mirroring the atomic compiler phases.
 
@@ -734,6 +1347,7 @@ def collect_voice_compile_issues(
             "timing_error": None,
             "units": (),
             "owners": {},
+            "budget_floor": None,
         }
     if shot_cap is not None:
         cap = min(cap, shot_cap)
@@ -825,9 +1439,43 @@ def collect_voice_compile_issues(
                 delivery, speaker, seconds, linked, (),
             ))
     total = sum(u.duration_sec for u in units)
+    budget_floor = None
+    if failed:
+        budget_floor = voice_budget_floor(
+            novel, failed, units, menu=menu, owners=owners,
+            selected_refs_by_req=selected_refs_by_req, cap=cap, budget_max=budget_max,
+        )
+        if budget_floor.get("infeasible"):
+            floor_evidence = {
+                "floor_sec": budget_floor["floor_sec"],
+                "budget": float(budget_max),
+                "units_ok_sec": budget_floor["units_ok_sec"],
+                "groups": list(budget_floor.get("groups") or ()),
+                "floor_complete": bool(budget_floor.get("floor_complete")),
+            }
+            timing_issues.append((
+                "BUDGET_INFEASIBLE", "units",
+                VoiceBudgetIssueMessage(
+                    f"BUDGET_INFEASIBLE at units（全章下界 {budget_floor['floor_sec']:.2f}s / 预算 "
+                    f"{budget_max:g}s；可编译单元 {budget_floor['units_ok_sec']:.2f}s；"
+                    "含不可拆段乐观替换下界）",
+                    budget_evidence=floor_evidence,
+                ),
+            ))
+    else:
+        budget_floor = {
+            "floor_sec": round(total, 2),
+            "units_ok_sec": round(total, 2),
+            "floor_complete": True,
+            "groups": [],
+            "budget": float(budget_max),
+            "infeasible": bool(total > budget_max + 0.01),
+        }
     timing_error = None
     if failed or total > budget_max + 0.01:
-        timing_error = VoiceTimingError(failed, units, cap, budget_max)
+        timing_error = VoiceTimingError(
+            failed, units, cap, budget_max, budget_floor=budget_floor,
+        )
         if not failed:
             timing_issues.append((
                 "BUDGET_INFEASIBLE", "units",
@@ -843,4 +1491,5 @@ def collect_voice_compile_issues(
         "timing_error": timing_error,
         "units": tuple(units),
         "owners": owners,
+        "budget_floor": budget_floor,
     }

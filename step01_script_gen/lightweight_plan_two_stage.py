@@ -2265,9 +2265,13 @@ def _replan_block(replan_feedback) -> str:
             + "\n".join(lines))
 
 
-def _selection_catalog_block(novel_text: str, menu, cap: float) -> str:
+def _selection_catalog_block(novel_text: str, menu, cap: float, *,
+                             budget_max: float | None = None,
+                             target_sec: float | None = None) -> str:
     """Pre-model source capability catalog for the first Stage 1 draft request."""
-    catalog = vr2.source_capability_catalog(novel_text, menu, cap)
+    catalog = vr2.source_capability_catalog(
+        novel_text, menu, cap, budget_max=budget_max, target_sec=target_sec,
+    )
     return (
         "\n首稿选材能力目录（selection_catalog，程序预计算，不依赖模型输出）：\n"
         + json.dumps({"selection_catalog": catalog}, ensure_ascii=False, separators=(",", ":"))
@@ -2399,7 +2403,8 @@ def _stage2_feedback_groups(problems: list[dict], *, max_reason_len: int = 160,
     return lines
 
 
-def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=False) -> str:
+def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=False,
+                    program_scale: dict | None = None) -> str:
     problems = [p for p in problems or () if isinstance(p, dict)]
     if not problems:
         return ""
@@ -2442,13 +2447,38 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
                 target_items = ",".join(
                     f"{k}={','.join(str(x) for x in (v or ()))}" for k, v in target.items() if v
                 )
+                evidence_view = p.get("evidence") if isinstance(p.get("evidence"), dict) else {}
+                infeasibility_class = (
+                    evidence_view.get("infeasibility_class")
+                    or legal.get("infeasibility_class") or ""
+                )
+                anchor_pairs = (
+                    legal.get("anchor_pair_candidates")
+                    or evidence_view.get("anchor_pair_candidates") or ()
+                )
+                anchor_pair_text = ""
+                if anchor_pairs:
+                    anchor_pair_text = " anchor_pairs=" + json.dumps(
+                        [
+                            item.get("requirements") if isinstance(item, dict) else item
+                            for item in list(anchor_pairs)[:4]
+                        ],
+                        ensure_ascii=False, separators=(",", ":"),
+                    )
                 lines.append(
                     f"- [{p.get('category')}/{p.get('owner')}] {p.get('code')} "
                     f"refs={ref_items or '-'} target={target_items or '-'} "
                     f"granularity={scope_view.get('granularity') or '-'} "
                     f"ops={','.join(legal.get('allowed_ops') or ()) or '-'} "
                     f"protected_facts={','.join(protected.get('protected_fact_ids') or ()) or '-'}"
+                    + (f" infeasibility_class={infeasibility_class}" if infeasibility_class else "")
+                    + anchor_pair_text
                 )
+        if isinstance(program_scale, dict) and program_scale:
+            lines.append(
+                "程序计算预算水位与按 event 配额/余量（仅观测，不设义务数上限）："
+                + json.dumps(program_scale, ensure_ascii=False, separators=(",", ":"))
+            )
         return "\n".join(lines)
     if stage1:
         lines.append("事实尚未锁定。依据原文和下列路径修正问题，保留有效内容与全部关键信息，输出完整 Stage 1 JSON。")
@@ -2476,6 +2506,11 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
             continue
         reason = str(p.get("reason") or p.get("detail") or code)
         lines.append(f"- [{code}] {p.get('path') or ''}：{reason if semantic else reason[:220]}")
+    if isinstance(program_scale, dict) and program_scale:
+        lines.append(
+            "程序计算预算水位与按 event 配额/余量（仅观测，不设义务数上限）："
+            + json.dumps(program_scale, ensure_ascii=False, separators=(",", ":"))
+        )
     return "\n".join(lines)
 
 
@@ -3392,14 +3427,17 @@ def _run_voice_route_two_stage_plan(
     stage1_eval_cache: dict = {}
     stage1_diag_cache: dict = {}
     stage1_gate_cache: dict = {}
+    stage1_budget_watermark: dict | None = None
 
     def _stage1_cache_key(candidate):
         return _voice_stage1_cache_key(candidate, eff_cap, eff_budget, _canonical_chars)
 
     def _evaluate_stage1(candidate):
+        nonlocal stage1_budget_watermark
         cache_key = _stage1_cache_key(candidate)
         if cache_key is not None and cache_key in stage1_eval_cache:
             cached = stage1_eval_cache[cache_key]
+            stage1_budget_watermark = dict(cached[3].get("budget_watermark") or {}) or None
             return cached[0], cached[1], list(cached[2]), dict(cached[3])
         diag = vr2.diagnose_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
@@ -3408,6 +3446,9 @@ def _run_voice_route_two_stage_plan(
         cand_prepared = diag["prepared"]
         problems = list(diag["problems"])
         coverage = dict(diag["coverage"])
+        if isinstance(diag.get("budget_watermark"), dict):
+            coverage["budget_watermark"] = diag["budget_watermark"]
+        stage1_budget_watermark = dict(coverage.get("budget_watermark") or {}) or None
         locked_cand = None
         if cand_prepared is not None and not problems:
             try:
@@ -3521,7 +3562,10 @@ def _run_voice_route_two_stage_plan(
     context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
                + _replan_block(replan_feedback))
     stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
-                   + context + _selection_catalog_block(novel_text, menu, eff_cap)
+                   + context + _selection_catalog_block(
+                       novel_text, menu, eff_cap,
+                       budget_max=eff_budget, target_sec=target_sec,
+                   )
                    + "\n原文表\n" + table)
     sem_review_on = vr2.semantic_review_enabled(semantic_reviewer)
     review_is_callable = callable(semantic_reviewer) and semantic_reviewer is not False
@@ -3647,6 +3691,7 @@ def _run_voice_route_two_stage_plan(
             else:
                 user_prompt = stage1_base + _feedback_block(
                     stage1_problems, stage1=True, draft=stage1_draft, voice_route=True,
+                    program_scale=stage1_budget_watermark,
                 )
                 request_schema = vr2.FACT_SCHEMA
             stage_action = "stage1_lock"
@@ -3732,6 +3777,7 @@ def _run_voice_route_two_stage_plan(
                         protected_req_ids=local_scope["protected_req_ids"],
                         affected_fact_ids=local_scope["affected_fact_ids"],
                         baseline_coverage=baseline_coverage,
+                        clone_coverage=clone_coverage,
                         baseline_verifier=_baseline_verify,
                         baseline_stage1=baseline_stage1,
                     )
@@ -3830,6 +3876,7 @@ def _run_voice_route_two_stage_plan(
                                 protected_req_ids=local_scope["protected_req_ids"],
                                 affected_fact_ids=local_scope["affected_fact_ids"],
                                 baseline_coverage=baseline_coverage,
+                                clone_coverage=clone_coverage,
                                 baseline_verifier=_baseline_verify,
                                 baseline_stage1=baseline_stage1,
                             )
@@ -3943,6 +3990,7 @@ def _run_voice_route_two_stage_plan(
                             protected_req_ids=retry_scope["protected_req_ids"],
                             affected_fact_ids=retry_scope["affected_fact_ids"],
                             baseline_coverage=baseline_coverage,
+                            clone_coverage=_cand_cov,
                             baseline_verifier=_baseline_verify,
                             baseline_stage1=baseline_stage1,
                         )
@@ -5241,7 +5289,10 @@ def _run_two_stage_legacy_plan(
         context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
                    + _replan_block(replan_feedback))
         stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
-                       + context + _selection_catalog_block(novel_text, menu, eff_cap)
+                       + context + _selection_catalog_block(
+                           novel_text, menu, eff_cap,
+                           budget_max=eff_budget, target_sec=target_sec,
+                       )
                        + "\n原文表\n" + table)
     else:
         stage1_base = _build_stage1_prompt(
@@ -5324,14 +5375,17 @@ def _run_two_stage_legacy_plan(
     legacy_stage1_eval_cache: dict = {}
     legacy_stage1_diag_cache: dict = {}
     legacy_stage1_gate_cache: dict = {}
+    legacy_stage1_budget_watermark: dict | None = None
 
     def _legacy_stage1_cache_key(candidate):
         return _voice_stage1_cache_key(candidate, eff_cap, eff_budget, _canonical_chars)
 
     def _legacy_evaluate(candidate):
+        nonlocal legacy_stage1_budget_watermark
         cache_key = _legacy_stage1_cache_key(candidate)
         if cache_key is not None and cache_key in legacy_stage1_eval_cache:
             cached = legacy_stage1_eval_cache[cache_key]
+            legacy_stage1_budget_watermark = dict(cached[3].get("budget_watermark") or {}) or None
             return cached[0], cached[1], list(cached[2]), dict(cached[3])
         diag = vr2.diagnose_stage1(
             candidate, novel_text, menu, eff_cap, eff_budget,
@@ -5340,6 +5394,9 @@ def _run_two_stage_legacy_plan(
         cand_prepared = diag["prepared"]
         problems = list(diag["problems"])
         coverage = dict(diag["coverage"])
+        if isinstance(diag.get("budget_watermark"), dict):
+            coverage["budget_watermark"] = diag["budget_watermark"]
+        legacy_stage1_budget_watermark = dict(coverage.get("budget_watermark") or {}) or None
         locked_cand = None
         if cand_prepared is not None and not problems:
             try:
@@ -5547,6 +5604,7 @@ def _run_two_stage_legacy_plan(
         else:
             user_prompt = stage1_base + _feedback_block(
                 stage1_problems, stage1=True, draft=stage1_draft, voice_route=voice_route,
+                program_scale=legacy_stage1_budget_watermark,
             )
             request_schema = vr2.FACT_SCHEMA if voice_route else STAGE1_SCHEMA
         stage_action = "stage1_lock"
@@ -5630,6 +5688,7 @@ def _run_two_stage_legacy_plan(
                     protected_req_ids=local_scope["protected_req_ids"],
                     affected_fact_ids=local_scope["affected_fact_ids"],
                     baseline_coverage=baseline_coverage,
+                    clone_coverage=clone_coverage,
                     baseline_verifier=_legacy_baseline_verify,
                     baseline_stage1=baseline_stage1,
                 )
@@ -5730,6 +5789,7 @@ def _run_two_stage_legacy_plan(
                             protected_req_ids=local_scope["protected_req_ids"],
                             affected_fact_ids=local_scope["affected_fact_ids"],
                             baseline_coverage=baseline_coverage,
+                            clone_coverage=clone_coverage,
                             baseline_verifier=_legacy_baseline_verify,
                             baseline_stage1=baseline_stage1,
                         )
@@ -5842,6 +5902,7 @@ def _run_two_stage_legacy_plan(
                         protected_req_ids=retry_scope["protected_req_ids"],
                         affected_fact_ids=retry_scope["affected_fact_ids"],
                         baseline_coverage=baseline_coverage,
+                        clone_coverage=_cand_cov,
                         baseline_verifier=_legacy_baseline_verify,
                         baseline_stage1=baseline_stage1,
                     )
@@ -5956,7 +6017,21 @@ def _run_two_stage_legacy_plan(
             _lstop_reason = ""
             _lstop_evidence: dict = {}
             _ldetail_extra = ""
-            if _legacy_unprotectable_baseline:
+            _early_codes = _code_set(stage1_problems)
+            if (voice_route
+                    and ("BUDGET_INFEASIBLE" in _early_codes
+                         or _planb_no_solution_problems(stage1_problems))):
+                _lstop_reason = "no_legal_candidate"
+                _lstop_evidence = {
+                    "reason": (
+                        "确定性诊断确认无可行解（BUDGET_INFEASIBLE）"
+                        if "BUDGET_INFEASIBLE" in _early_codes
+                        else "确定性诊断确认无可行解（voice_unrepresentable）"
+                    ),
+                    "problem_signature": _legacy_problem_signature(stage1_problems),
+                }
+                _ldetail_extra = "；确定性诊断确认无可行解"
+            elif _legacy_unprotectable_baseline:
                 _lstop_reason = "baseline_unprotectable"
                 _lstop_evidence = {
                     "reason": "Stage 1 首稿无法可靠建立事件/事实/义务身份，拒绝退化为无保护整稿重写",

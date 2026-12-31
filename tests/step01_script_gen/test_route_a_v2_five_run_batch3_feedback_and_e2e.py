@@ -546,11 +546,20 @@ def test_batch3_structured_feedback_renderer_and_no_regex_reverse_parse():
     assert "fix_requirement_speaker" in invalid["legal_actions"]["allowed_ops"]
     assert "update_characters" in invalid["reason"]
     timing = next(p for p in diag["problems"] if p["code"] == "voice_unrepresentable")
-    assert timing["legal_actions"]["single_candidates"] == ["@106.1", "@106.2", "@106.3"]
+    # S2: overlapping anchors that are each individually legal are an anchor-union
+    # infeasible group; feedback owns anchor pairs instead of selection swaps.
+    assert timing["evidence"]["infeasibility_class"] == "anchor_union_unrepresentable"
+    assert timing["legal_actions"]["single_candidates"] == []
+    assert timing["legal_actions"]["legal_pair_candidates"] == []
+    combos = timing["legal_actions"]["anchor_pair_candidates"]
+    assert combos and all(
+        set(combo["requirements"]) == {"R42", "R43"} for combo in combos
+    )
+    assert all(ref in menu for combo in combos for ref in combo["refs"])
+    assert "anchor_union_unrepresentable" in timing["reason"]
     assert timing["legal_actions"]["resplit_source_ids"]
     fact_f7 = next(f for f in baseline["facts"] if f["id"] == "F7")
     assert set(timing["legal_actions"]["resplit_source_ids"]) <= set(fact_f7["source_ids"])
-    assert "@106.3" in timing["reason"]
     # enrich_problem must not reverse-parse pair candidates from free text.
     spoof = pvr.enrich_problem(
         {

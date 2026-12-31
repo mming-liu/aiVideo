@@ -12,8 +12,10 @@ import json
 import re
 
 from step01_script_gen.plan_voice_compiler import (
+    VOICE_BUDGET_RATIO_WARN,
     Span,
     VISUAL,
+    compute_voice_budget_watermark,
     menu_group_compatibility,
     plan_continuous_quote_spans,
     planb_cross_shot_enabled,
@@ -32,7 +34,6 @@ PROBLEM_CATEGORIES = (
 PROBLEM_OWNERS = ("stage1", "stage2", "semantic_review", "engineering_stop")
 
 SOFT_FACT_BAND = (3, 12)
-VOICE_BUDGET_RATIO_WARN = 0.75
 
 _SCHEMA_FORMAT_CODES = frozenset({
     "voice_contract_fields", "voice_contract_array", "voice_contract_value",
@@ -3062,6 +3063,14 @@ def build_local_revision_prompt(
     for problem in problems or ():
         if not isinstance(problem, dict):
             continue
+        prompt_evidence = problem.get("evidence")
+        if isinstance(prompt_evidence, dict):
+            # Prompt copy drops derived duplicates already rendered in ``reason``
+            # (actual/expected/source_excerpt); structured problems keep them.
+            prompt_evidence = {
+                key: value for key, value in prompt_evidence.items()
+                if key not in ("actual", "expected", "source_excerpt")
+            }
         problem_view.append({
             "category": problem.get("category"),
             "code": problem.get("code"),
@@ -3070,7 +3079,7 @@ def build_local_revision_prompt(
             "target_refs": problem.get("target_refs"),
             "edit_scope": problem.get("edit_scope"),
             "dependencies": problem.get("dependencies"),
-            "evidence": problem.get("evidence"),
+            "evidence": prompt_evidence,
             "legal_actions": problem.get("legal_actions"),
             "reason": problem.get("reason"),
         })
@@ -3167,6 +3176,14 @@ def build_local_revision_prompt(
             "保持原发声方式与说话人。requirement_transitions 填 op=split，"
             "from_ids 列原义务 ID，to_ids 列拆后两个不同 ID，reason 说明分工。"
         ))
+    anchor_union_present = any(
+        isinstance(p, dict)
+        and isinstance(p.get("evidence"), dict)
+        and p["evidence"].get("infeasibility_class") == "anchor_union_unrepresentable"
+        for p in problem_view
+    )
+    if anchor_union_present:
+        facts_section_title = "受影响事实（核对原来源与锚点，优先最小修订）"
     if (contract_version == "v2.1" and "pick_legal_pair" in allowed_op_set
             and any((p.get("legal_actions") or {}).get("legal_pair_candidates")
                     for p in problem_view)):
@@ -3181,6 +3198,24 @@ def build_local_revision_prompt(
             "add_source_ids 只填缺少的新选编号，remove_source_ids 填 []；无需增补则省去该项。"
             "仅做上述调整时 replace_facts、requirement_transitions、replace_voice_picks 均填 []。"
         ))
+    watermark = compute_voice_budget_watermark(
+        baseline_stage1, novel_text, menu, cap, budget,
+    )
+    compact_watermark = {
+        "budget": watermark.get("budget_sec"),
+        "selected": watermark.get("selected_total_sec"),
+        "remaining": watermark.get("remaining_sec"),
+        "ratio": watermark.get("ratio"),
+        "per_event": [
+            [
+                item.get("event_id"), item.get("quota_sec"),
+                item.get("selected_sec"), item.get("remaining_sec"),
+            ]
+            for item in (watermark.get("per_event") or ())
+        ],
+    }
+    if watermark.get("warnings"):
+        compact_watermark["warnings"] = list(watermark.get("warnings") or ())
     lines = [
         STAGE1_LOCAL_PATCH_PROMPT,
         reorder_line.rstrip(),
@@ -3189,7 +3224,11 @@ def build_local_revision_prompt(
         add_facts_line,
         target_line,
         *extra_lines,
-        f"单镜 {float(cap):g} 秒，全章声音上限 {float(budget):g} 秒。",
+        (
+            f"单镜 {float(cap):g} 秒，全章声音上限 {float(budget):g} 秒。"
+            "当前预算水位与按event配额/余量（程序计算，仅观测）："
+            + json.dumps(compact_watermark, ensure_ascii=False, separators=(",", ":"))
+        ),
         context,
         "只读冻结摘要（受保护事实只供语义参照）",
         json.dumps(frozen, ensure_ascii=False, separators=(",", ":")),
@@ -4402,6 +4441,102 @@ def apply_local_patch(
             if ref not in sources:
                 sources.append(ref)
 
+    # S5: program-maintained derived fact sources.  When a patch changes an
+    # obligation's source_id to another legal menu ref, append that ref to the
+    # owning fact's source_ids in the same transaction (monotonic, never removes
+    # existing sources), then verify the effective anchor still lies inside the
+    # fact sources.  The model manages semantics; code maintains cross-field
+    # reference bookkeeping.
+    baseline_req_by_fact: dict[str, dict[str, dict]] = {}
+    for base_fact_id, base_fact in facts_by_id.items():
+        baseline_req_by_fact[base_fact_id] = {
+            str(q.get("id") or ""): q for q in _seq(base_fact.get("requirements"))
+            if isinstance(q, dict) and str(q.get("id") or "")
+        }
+    baseline_pick_sources: dict[str, str] = {}
+    for pick in _seq(baseline_stage1.get("voice_picks")):
+        if isinstance(pick, dict):
+            rid = str(pick.get("requirement_id") or "")
+            ref = str(pick.get("source_id") or "")
+            if rid and ref:
+                baseline_pick_sources.setdefault(rid, ref)
+
+    def _append_fact_source(clone_fact, fid: str, rid: str, ref: str, reason: str) -> None:
+        if not (isinstance(ref, str) and ref.strip()):
+            return
+        if menu is not None and ref not in menu:
+            return
+        sources = clone_fact.setdefault("source_ids", [])
+        if ref in sources:
+            return
+        sources.append(ref)
+        norms.append({
+            "path": f"facts[{fid}].source_ids",
+            "action": "append_requirement_source",
+            "fact_id": fid,
+            "requirement_id": rid,
+            "source_id": ref,
+            "reason": reason,
+        })
+
+    def _fact_anchor_contained(clone_fact, req_obj) -> bool:
+        anchor_ref = str(req_obj.get("anchor_id") or "")
+        if not anchor_ref:
+            source_ref = str(req_obj.get("source_id") or "")
+            anchor_ref = source_ref
+        if not anchor_ref:
+            return True
+        sources = [str(ref) for ref in (clone_fact.get("source_ids") or ()) if str(ref)]
+        if menu is not None:
+            if anchor_ref not in menu:
+                # Invalid menu reference is diagnosed separately (structured
+                # stage1_source_ref_invalid), not as an anchor_outside_fact guard.
+                return True
+            anchor_span = Span(*menu[anchor_ref])
+            return any(
+                ref in menu and Span(*menu[ref]).contains(anchor_span)
+                for ref in sources
+            )
+        return anchor_ref in sources
+
+    if contract_version == "v2.1":
+        new_to_old = {new_id: old_id for old_id, new_id in old_to_new.items()}
+        old_rid_from_fact = {
+            (fid, new_id): old_id
+            for (fid, old_id), new_id in old_to_new_by_fact.items()
+        }
+        for clone_fact in clone.get("facts") or ():
+            if not isinstance(clone_fact, dict):
+                continue
+            fid = str(clone_fact.get("id") or "")
+            base_reqs = baseline_req_by_fact.get(fid) or {}
+            for clone_req in _seq(clone_fact.get("requirements")):
+                if not isinstance(clone_req, dict):
+                    continue
+                rid = str(clone_req.get("id") or "")
+                if not rid:
+                    continue
+                old_rid = new_to_old.get(
+                    rid,
+                    old_rid_from_fact.get((fid, rid), rid),
+                )
+                base_req = base_reqs.get(old_rid) or {}
+                old_source = str(base_req.get("source_id") or "")
+                new_source = str(clone_req.get("source_id") or "")
+                if not new_source or new_source == old_source:
+                    continue
+                _append_fact_source(
+                    clone_fact, fid, rid, new_source, "requirement_source_changed",
+                )
+                if not _fact_anchor_contained(clone_fact, clone_req):
+                    anchor_ref = str(clone_req.get("anchor_id") or "") or new_source
+                    raise LocalRevisionError(
+                        "local_revision_out_of_scope",
+                        f"facts[{fid}].requirements[{rid}].anchor_id",
+                        f"义务 {rid} 的 anchor_id={anchor_ref} 不在事实 {fid} 补全后的来源范围内"
+                        "（anchor_outside_fact），须选择事实来源内且与 source_id 同事务一致的锚点",
+                    )
+
     # Characters: additive only; existing roster entries are never removed.
     for name in patch["update_characters"]:
         if not name.strip():
@@ -4611,6 +4746,37 @@ def apply_local_patch(
         if remove_ids:
             clone_picks = [p for p in clone_picks if p["requirement_id"] not in remove_ids]
         clone["voice_picks"] = clone_picks
+        clone_req_owner = {
+            str(q.get("id") or ""): str(f.get("id") or "")
+            for f in clone.get("facts") or () if isinstance(f, dict)
+            for q in _seq(f.get("requirements")) if isinstance(q, dict) and str(q.get("id") or "")
+        }
+        for pick in patch["replace_voice_picks"]:
+            orig_rid = str(pick.get("requirement_id") or "")
+            rid = old_to_new.get(orig_rid, orig_rid)
+            fid = clone_req_owner.get(rid) or clone_req_owner.get(orig_rid)
+            clone_fact = clone_facts_by_id.get(fid)
+            ref = str(pick.get("source_id") or "")
+            old_source = str(baseline_pick_sources.get(orig_rid) or "")
+            if (not isinstance(clone_fact, dict) or not ref or ref == old_source
+                    or str(fid) in protected_facts):
+                continue
+            _append_fact_source(
+                clone_fact, str(fid), rid, ref, "voice_pick_source_changed",
+            )
+            clone_req = next(
+                (q for q in _seq(clone_fact.get("requirements"))
+                 if isinstance(q, dict) and str(q.get("id") or "") == rid),
+                None,
+            )
+            if clone_req is not None and not _fact_anchor_contained(clone_fact, clone_req):
+                anchor_ref = str(clone_req.get("anchor_id") or "") or ref
+                raise LocalRevisionError(
+                    "local_revision_out_of_scope",
+                    f"facts[{fid}].requirements[{rid}].anchor_id",
+                    f"义务 {rid} 的 anchor_id={anchor_ref} 不在事实 {fid} 补全后的来源范围内"
+                    "（anchor_outside_fact），须选择事实来源内且与 source_id 同事务一致的锚点",
+                )
 
     # Field-level content protection for every surviving original requirement.
     split_target_ids: set[str] = set()
@@ -6973,6 +7139,104 @@ def _masked_by_resolved_conflict(
     return False
 
 
+_VOICE_REGRESSION_DOMAIN_CODES = frozenset({
+    "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_source_conflict",
+})
+
+
+def _voice_metric_regression(
+    baseline_metric, clone_metric, *, baseline_problems=(), clone_problems=(),
+) -> dict | None:
+    """Identity-based total voice time non-regression guard.
+
+    Only compares timing-domain repair patches when both sides have a complete
+    timing measurement over the same obligation identity set: the total may
+    never rise, and the concrete unit identities that grew are reported (never
+    just a count).
+    """
+    problem_codes = {
+        str(problem.get("code") or "")
+        for problem in (*baseline_problems, *clone_problems)
+        if isinstance(problem, dict)
+    }
+    if problem_codes - _VOICE_REGRESSION_DOMAIN_CODES:
+        return None
+    if not (isinstance(baseline_metric, dict) and isinstance(clone_metric, dict)):
+        return None
+    if not (baseline_metric.get("complete_obligations")
+            and clone_metric.get("complete_obligations")):
+        return None
+    if sorted(baseline_metric.get("obligation_ids") or ()) != sorted(
+        clone_metric.get("obligation_ids") or ()
+    ):
+        return None
+    try:
+        if (float(baseline_metric.get("failed_sec") or 0.0) > 0.01
+                or float(clone_metric.get("failed_sec") or 0.0) > 0.01):
+            # Resolving an unsplittable run into legal units can legitimately
+            # raise the compiled total; the guard targets regressions on an
+            # already fully compilable timing baseline.
+            return None
+        base_total = float(baseline_metric.get("total_sec") or 0.0)
+        clone_total = float(clone_metric.get("total_sec") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if clone_total <= base_total + 0.01:
+        return None
+
+    def _rows(metric):
+        rows = []
+        for kind, key in (("unit", "units"), ("failed_group", "failed_groups")):
+            for row in metric.get(key) or ():
+                if not isinstance(row, dict):
+                    continue
+                span = row.get("span") or [0, 0]
+                ident = (
+                    tuple(str(rid) for rid in (row.get("requirement_ids") or ())),
+                    str(row.get("event_id") or ""),
+                    str(row.get("delivery") or ""),
+                    kind,
+                    int(span[0]) if len(span) > 0 else 0,
+                    int(span[1]) if len(span) > 1 else 0,
+                )
+                rows.append((ident, float(row.get("duration_sec") or 0.0)))
+        return rows
+
+    base_map: dict[tuple, float] = {}
+    for ident, duration in _rows(baseline_metric):
+        base_map.setdefault(ident, duration)
+    regressed_units: list[dict] = []
+    for ident, duration in _rows(clone_metric):
+        before = base_map.get(ident)
+        if before is not None and duration <= before + 0.01:
+            continue
+        req_ids, event_id, delivery, kind, start, end = ident
+        entry = {
+            "kind": kind,
+            "requirement_ids": list(req_ids),
+            "event_id": event_id,
+            "delivery": delivery,
+            "span": [start, end],
+            "from_sec": round(before, 3) if before is not None else None,
+            "to_sec": round(duration, 3),
+            "delta_sec": round(duration - (before or 0.0), 3),
+        }
+        if before is None:
+            entry["new_unit"] = True
+        regressed_units.append(entry)
+    regressed_units.sort(key=lambda item: (
+        item["kind"], tuple(item["requirement_ids"]), item["span"],
+        item["event_id"], item["delivery"],
+    ))
+    return {
+        "baseline_total_sec": round(base_total, 3),
+        "clone_total_sec": round(clone_total, 3),
+        "delta_sec": round(clone_total - base_total, 3),
+        "regressed_units": regressed_units[:12],
+        "regressed_unit_count": len(regressed_units),
+    }
+
+
 def adoption_decision(
     baseline_problems: list[dict],
     clone_problems: list[dict],
@@ -6981,6 +7245,7 @@ def adoption_decision(
     protected_req_ids=(),
     affected_fact_ids=(),
     baseline_coverage: dict | None = None,
+    clone_coverage: dict | None = None,
     baseline_verifier=None,
     baseline_stage1: dict | None = None,
 ) -> dict:
@@ -7151,6 +7416,37 @@ def adoption_decision(
             "code": "local_revision_new_blocker",
             "path": "",
             "reason": f"副本在受影响范围引入新阻断问题 {sorted(newly_introduced_sigs)}，回滚保留干净基线",
+        }
+    baseline_metric = (
+        baseline_coverage.get("voice_metric")
+        if isinstance(baseline_coverage, dict) else None
+    )
+    clone_metric = (
+        clone_coverage.get("voice_metric")
+        if isinstance(clone_coverage, dict) else None
+    )
+    voice_regression = _voice_metric_regression(
+        baseline_metric, clone_metric,
+        baseline_problems=baseline_probs, clone_problems=clone_probs,
+    )
+    if voice_regression is not None:
+        units_preview = "；".join(
+            f"{'、'.join(item['requirement_ids']) or item['kind']}:"
+            f"{item['from_sec'] if item['from_sec'] is not None else 'new'}->{item['to_sec']}s"
+            for item in (voice_regression.get("regressed_units") or ())[:4]
+        )
+        return {
+            **base,
+            "adopt": False,
+            "code": "local_revision_voice_budget_regressed",
+            "path": "voice_units",
+            "reason": (
+                f"补丁总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
+                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s），"
+                f"按具体单元身份判定为预算回归，回滚保留干净基线"
+                + (f"：{units_preview}" if units_preview else "")
+            ),
+            "voice_budget": voice_regression,
         }
     if not clone_probs:
         return {**base, "adopt": True, "code": "", "path": "", "reason": "副本确定性全清"}

@@ -3955,17 +3955,29 @@ def test_pair_feedback_additive_patch():
     protected["requirements"][0].update(source_id=tail, anchor_id=tail)
     problems = route.diagnose_stage1(base, novel, menu, CAP, BUDGET)["problems"]
     assert [p["code"] for p in problems] == ["voice_unrepresentable"]
-    pairs = problems[0]["legal_actions"]["legal_pair_candidates"]
-    new = next(b for a, b in pairs if a == left and b not in fact["source_ids"])
+    problem = problems[0]
+    # S2: these anchors are individually legal but their union is not; the
+    # feedback owns legal anchor combinations instead of selection-only pairs.
+    assert problem["evidence"]["infeasibility_class"] == "anchor_union_unrepresentable"
+    assert problem["legal_actions"]["single_candidates"] == []
+    assert problem["legal_actions"]["legal_pair_candidates"] == []
+    pairs = problem["legal_actions"]["anchor_pair_candidates"]
+    assert pairs
+    combo = next(
+        c for c in pairs
+        if c.get("shared_refs") and c["requirements"].get(target["id"]) != target["anchor_id"]
+    )
+    new = combo["requirements"][target["id"]]
+    assert new in menu and new != target["anchor_id"]
     scope = pvr.localize_baseline_scope(base, problems)
     prompt = pvr.build_local_revision_prompt(
         novel, base, problems, scope, menu=menu, cap=CAP, budget=BUDGET, allowed_ops=scope["allowed_ops"],
     )
-    assert "pick_legal_pair 仅调整选材时" in prompt and "remove_source_ids 填 []" in prompt
+    assert "anchor_union_unrepresentable" in prompt
+    assert "patch_requirements" in prompt
     assert "受影响事实（可替换）" not in prompt
     patch = _empty_patch(
         patch_requirements=[_req_item(base, target["id"], source_id=new, anchor_id=new)],
-        update_fact_sources=[dict(fact_id=fact["id"], add_source_ids=[new], remove_source_ids=[])],
     )
 
     def apply(candidate):
@@ -3977,12 +3989,18 @@ def test_pair_feedback_additive_patch():
         )["stage1"]
 
     expected = copy.deepcopy(base)
-    expected["facts"][0]["source_ids"].append(new)
+    if new not in expected["facts"][0]["source_ids"]:
+        expected["facts"][0]["source_ids"].append(new)
     expected["facts"][0]["requirements"][1].update(source_id=new, anchor_id=new)
     assert apply(patch) == expected
-    for change in ({"remove_source_ids": [old]}, {"fact_id": protected["id"]}):
-        bad = copy.deepcopy(patch)
-        bad["update_fact_sources"][0].update(change)
+    for bad in (
+        _empty_patch(update_fact_sources=[{
+            "fact_id": fact["id"], "add_source_ids": [], "remove_source_ids": [old],
+        }]),
+        _empty_patch(update_fact_sources=[{
+            "fact_id": protected["id"], "add_source_ids": [new], "remove_source_ids": [],
+        }]),
+    ):
         with pytest.raises(pvr.LocalRevisionError) as err:
             apply(bad)
         assert err.value.code in {"local_revision_out_of_scope", "local_revision_protected_mutated"}

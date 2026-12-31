@@ -13,8 +13,10 @@ from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_te
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
+    ANCHOR_UNION_INFEASIBLE_CLASS, VOICE_BUDGET_RATIO_WARN,
     _spans_merge_in_run, _voice_runs,
-    collect_voice_compile_issues, compile_voice_units,
+    anchor_pair_catalog, collect_voice_compile_issues, compile_voice_units,
+    compute_voice_budget_watermark, evaluate_anchor_union,
     evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
     quoted_inner_spans, source_union, validate_cross_shot_spans,
 )
@@ -348,12 +350,16 @@ def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quo
     return False, None
 
 
-def source_capability_catalog(novel: str, menu, cap: float) -> dict:
+def source_capability_catalog(novel: str, menu, cap: float, *,
+                              budget_max: float | None = None,
+                              target_sec: float | None = None) -> dict:
     """Model-independent per-menu source capabilities for first-draft selection.
 
     Every row carries carrier applicability from the existing delivery enum,
     closed-quote range, duration estimate and conditional cross-shot eligibility
     (only when Plan B is enabled and the compiler continuous-quote plan validates).
+    When ``budget_max`` is given, the catalog also exposes the program-computed
+    whole-chapter water level so the first draft receives cumulative scale facts.
     """
     quotes = [quote for quote, _ in quoted_ranges(novel)] if isinstance(novel, str) else []
     cross_enabled = bool(planb_cross_shot_enabled())
@@ -393,11 +399,32 @@ def source_capability_catalog(novel: str, menu, cap: float) -> dict:
             if cross_spans:
                 row["cross_shot_spans"] = cross_spans
             rows.append(row)
-    return {
+    result = {
         "cap_sec": float(cap),
         "cross_shot_enabled": cross_enabled,
         "rows": rows,
     }
+    if budget_max is not None:
+        budget = float(budget_max)
+        chapter_source = (
+            round(float(_estimate_duration(novel)), 2)
+            if isinstance(novel, str) and novel else 0.0
+        )
+        ratio = round(chapter_source / budget, 4) if budget > 0 else 0.0
+        warnings = []
+        if budget > 0 and ratio > VOICE_BUDGET_RATIO_WARN:
+            warnings.append("chapter_source_ratio_high")
+        if budget > 0 and chapter_source > budget + 0.01:
+            warnings.append("chapter_source_over_budget")
+        result["budget"] = {
+            "budget_sec": round(budget, 2),
+            "target_sec": round(float(target_sec), 2) if target_sec is not None else None,
+            "chapter_source_sec": chapter_source,
+            "source_to_budget_ratio": ratio,
+            "warnings": warnings,
+            "per_event": [],
+        }
+    return result
 
 
 def _selection_occupants(data, menu) -> list[dict]:
@@ -765,6 +792,8 @@ class _StructuredIssueMessage(str):
         dimension: str = "",
         field: str = "",
         order_relation: str = "",
+        budget_evidence: dict | None = None,
+        infeasibility_class: str = "",
     ):
         obj = super().__new__(cls, value)
         obj.requirement_id = str(requirement_id or "")
@@ -778,6 +807,8 @@ class _StructuredIssueMessage(str):
         obj.dimension = str(dimension or "")
         obj.field = str(field or "")
         obj.order_relation = str(order_relation or "")
+        obj.budget_evidence = dict(budget_evidence or {})
+        obj.infeasibility_class = str(infeasibility_class or "")
         return obj
 
 
@@ -1102,10 +1133,43 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 "merged_sec": merged_sec,
                 "cap_sec": cap,
             }
+            budget_evidence = getattr(reason, "budget_evidence", None)
+            if isinstance(budget_evidence, dict) and budget_evidence:
+                evidence.update(budget_evidence)
+            anchor_items = [
+                (uid, req.anchor, req.delivery)
+                for uid, req in requirements_obj.items() if uid in ids
+            ]
+            anchor_analysis = (
+                evaluate_anchor_union(novel, anchor_items, cap=cap, quotes=quotes)
+                if len(anchor_items) >= 2 and len(anchor_items) == len(ids) else None
+            )
+            anchor_union = bool(
+                anchor_analysis
+                and anchor_analysis.get("classification") == ANCHOR_UNION_INFEASIBLE_CLASS
+            )
+            anchor_catalog = None
+            if anchor_union and menu and isinstance(novel, str):
+                source_spans_by_req = {}
+                for uid in ids:
+                    fact, _req = req_lookup.get(uid, (None, None))
+                    refs_for_fact = _seq((fact or {}).get("source_ids"))
+                    source_spans_by_req[uid] = [
+                        Span(*menu[ref]) for ref in refs_for_fact
+                        if isinstance(ref, str) and ref in menu
+                        and isinstance(menu[ref], (tuple, list)) and len(menu[ref]) == 2
+                        and type(menu[ref][0]) is int and type(menu[ref][1]) is int
+                    ]
+                anchor_catalog = anchor_pair_catalog(
+                    novel, menu, requirements_obj, source_spans_by_req, ids,
+                    cap=cap, quotes=quotes,
+                )
+                evidence["infeasibility_class"] = ANCHOR_UNION_INFEASIBLE_CLASS
             single_candidates = []
             pair_candidates = []
             resplit_required = code == "voice_unrepresentable"
-            if menu and picked_refs and merged_span is not None and ids:
+            if (not anchor_union and menu and picked_refs
+                    and merged_span is not None and ids):
                 needs_quote = any(
                     (req_lookup.get(uid, (None, {}))[1].get("delivery") in (DELIVERY_SPOKEN, DELIVERY_INNER))
                     for uid in ids
@@ -1133,7 +1197,8 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                 for left, right, _rel, _sync in pairs:
                     if [left, right] not in pair_candidates:
                         pair_candidates.append([left, right])
-            if (planb_cross_shot_enabled() and code == "voice_unrepresentable"
+            if (not anchor_union and planb_cross_shot_enabled()
+                    and code == "voice_unrepresentable"
                     and not single_candidates and not pair_candidates):
                 req_deliveries = {
                     str((req_lookup.get(uid, (None, {}))[1] or {}).get("delivery") or "")
@@ -1179,14 +1244,25 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                     evidence["no_solution"] = True
                     evidence["no_solution_code"] = "voice_unrepresentable"
                     evidence["gap_requirement_ids"] = ids
+            if anchor_union:
+                allowed_ops = [
+                    "patch_requirements", "update_fact_sources",
+                    "resplit_affected_requirements",
+                ]
+            else:
+                allowed_ops = list(pvr.MINIMAL_OPS_BY_CODE.get(code, []))
             legal = {
-                "allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE.get(code, [])),
+                "allowed_ops": allowed_ops,
                 "single_candidates": single_candidates,
                 "legal_pair_candidates": pair_candidates,
                 "resplit_required": resplit_required,
                 "resplit_source_ids": [],
             }
-            if resplit_required:
+            if anchor_union:
+                legal["anchor_pair_candidates"] = list(
+                    (anchor_catalog or {}).get("combinations") or ()
+                )
+            if resplit_required or anchor_union:
                 fact_ids = []
                 for uid in ids:
                     fact, _req = req_lookup.get(uid, (None, None))
@@ -1204,7 +1280,17 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
                                 and ref not in legal["resplit_source_ids"]):
                             legal["resplit_source_ids"].append(ref)
                 legal["resplit_source_ids"] = legal["resplit_source_ids"][:8]
-            target_refs = {"requirement_ids": ids, "menu_refs": picked_refs}
+            if anchor_union:
+                anchor_ref_list = [
+                    anchors_by_req.get(uid, "") for uid in ids
+                    if anchors_by_req.get(uid, "")
+                ]
+                target_refs = {
+                    "requirement_ids": ids,
+                    "menu_refs": list(dict.fromkeys(anchor_ref_list)),
+                }
+            else:
+                target_refs = {"requirement_ids": ids, "menu_refs": picked_refs}
         elif code in (
             "voice_missing_anchor", "voice_quote_missing", "voice_cross_quote_conflict",
             "voice_owner_mismatch", "voice_outside_fact", "voice_requirement_missing",
@@ -1786,7 +1872,7 @@ def _legal_pair_candidates(novel, menu, requirements, ids, *, span, group_bases,
     return [(left, right, relation, True) for left, right, relation in fallback[:4]]
 
 
-def _timing_issues(error, data, novel, menu, requirements):
+def _timing_issues(error, data, novel, menu, requirements, *, budget_floor=None):
     refs = {p["requirement_id"]: p["source_id"] for p in data["voice_picks"]}
     anchors = {q["id"]: q["anchor_id"] for f in data["facts"] for q in f["requirements"]}
     fact_by_req = {
@@ -1794,11 +1880,26 @@ def _timing_issues(error, data, novel, menu, requirements):
         for f in data["facts"] for q in f["requirements"]
     }
     fact_sources = {f["id"]: list(f.get("source_ids") or []) for f in data["facts"]}
+    facts_by_id = {f["id"]: f for f in data["facts"] if isinstance(f, dict)}
     quotes = [q_span for q_span, _ in quoted_ranges(novel)]
     total = f"全章声音估时 {error.total:.2f}s / 预算 {error.budget:g}s"
     if error.failed:
         total += "（含不可拆段原长）"
     issues = []
+
+    def _anchor_union_for(ids) -> dict | None:
+        items = []
+        for uid in ids:
+            req = requirements.get(uid)
+            if req is not None and req.delivery != VISUAL:
+                items.append((uid, req.anchor, req.delivery))
+        if len(items) < 2 or len(items) != len(ids):
+            return None
+        analysis = evaluate_anchor_union(novel, items, cap=error.cap, quotes=quotes)
+        if analysis.get("classification") != ANCHOR_UNION_INFEASIBLE_CLASS:
+            return None
+        return analysis
+
     runs = error.failed or [(u.span, u.requirement_ids, u.duration_sec)
                             for u in sorted(error.units, key=lambda u: -u.duration_sec)[:4]]
     for span, ids, seconds in runs:
@@ -1809,6 +1910,7 @@ def _timing_issues(error, data, novel, menu, requirements):
         )
         picked_refs = list(dict.fromkeys(refs[uid] for uid in ids if uid in refs and refs[uid] in menu))
         picked_refs.sort(key=lambda k: menu[k])
+        anchor_analysis = _anchor_union_for(ids) if error.failed else None
         if error.failed and len(ids) >= 2 and len(picked_refs) >= 2:
             parts = [
                 f"{ref}({float(_estimate_duration(novel[menu[ref][0]:menu[ref][1]])):.1f}s)"
@@ -1835,7 +1937,51 @@ def _timing_issues(error, data, novel, menu, requirements):
             reason = f"[{span.start}:{span.end}] {seconds:.2f}s 已按合法单元计时"
         if not issues:
             reason = total + "。" + reason
-        if error.failed and len(ids) >= 2:
+        if anchor_analysis is not None:
+            source_spans_by_req = {}
+            for uid in ids:
+                fact_obj = facts_by_id.get(fact_by_req.get(uid, "")) or {}
+                source_spans_by_req[uid] = tuple(
+                    Span(*menu[ref]) for ref in (fact_obj.get("source_ids") or ())
+                    if isinstance(ref, str) and ref in menu
+                )
+            anchor_catalog = anchor_pair_catalog(
+                novel, menu, requirements, source_spans_by_req, ids,
+                cap=error.cap, quotes=quotes,
+            )
+            combo_texts = []
+            for combo in anchor_catalog.get("combinations") or ():
+                req_map = combo.get("requirements") or {}
+                label = "+".join(f"{rid}={req_map.get(rid, '')}" for rid in ids)
+                combo_texts.append(f"{label}({combo.get('total_sec', 0):.1f}s)")
+            reason += (
+                "。锚点并集不可行（anchor_union_unrepresentable）：各义务锚点单独合法但合并后"
+                "不可按合法句末拆分，改选 source_id 无法解决；请用 patch_requirements 同步调整 "
+                "anchor_id 与覆盖新锚点的 source_id，或 resplit_affected_requirements 拆分义务，"
+                "保留全部关键义务"
+            )
+            parent_bases = {ref.split(".", 1)[0] for ref in picked_refs if isinstance(ref, str)}
+            parent_refs = sorted(
+                (ref for ref in parent_bases if ref in menu), key=lambda ref: menu[ref],
+            )
+            parent_hint = (
+                f"含父编号 {'/'.join(parent_refs)} 或新选编号" if parent_refs else "含新选编号"
+            )
+            if combo_texts:
+                combo_suffix = "、".join(combo_texts[:4])
+                if len(combo_texts) > 4:
+                    combo_suffix += f"等共{len(combo_texts)}项"
+                reason += (
+                    "；同组可选锚点组合：" + combo_suffix
+                    + "；各锚点均须落在所属事实来源内（保留对应 fact.source_ids 全部旧编号，"
+                    + parent_hint + "）"
+                )
+            else:
+                reason += (
+                    "；同组无合法锚点组合（各锚点在事实来源内、互不合并且各自≤单镜上限），"
+                    "请拆分义务、增补 fact.source_ids 或复核锚点语义"
+                )
+        elif error.failed and len(ids) >= 2:
             group_bases = {ref.split(".", 1)[0] for ref in picked_refs}
             picked_set = set(picked_refs)
             options = []
@@ -1958,6 +2104,28 @@ def _timing_issues(error, data, novel, menu, requirements):
                 options.sort(key=lambda item: item[0])
                 reason += "。备选 " + "、".join(label for _, label in options[:2])
         issues.append((error.code, path, reason))
+    if (error.failed and isinstance(budget_floor, dict)
+            and budget_floor.get("floor_complete")
+            and budget_floor.get("floor_sec") is not None
+            and float(budget_floor["floor_sec"]) > float(error.budget) + 0.01):
+        floor_sec = round(float(budget_floor["floor_sec"]), 2)
+        units_ok_sec = round(float(budget_floor.get("units_ok_sec") or 0.0), 2)
+        evidence = {
+            "floor_sec": floor_sec,
+            "budget": float(error.budget),
+            "units_ok_sec": units_ok_sec,
+            "groups": list(budget_floor.get("groups") or ()),
+            "floor_complete": True,
+        }
+        issues.append((
+            "BUDGET_INFEASIBLE", "units",
+            _StructuredIssueMessage(
+                f"BUDGET_INFEASIBLE at units（全章下界 {floor_sec:.2f}s / 预算 "
+                f"{error.budget:g}s；可编译单元 {units_ok_sec:.2f}s；含不可拆段乐观替换下界，"
+                "确定性预算不可行）",
+                budget_evidence=evidence,
+            ),
+        ))
     return issues
 
 
@@ -2099,7 +2267,8 @@ def _catalog_context_span(candidate_span, anchor_span, fact_sources, menu, group
     return candidate_span
 
 
-def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
+def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
+                             budget: float | None = None):
     """Code-first feasible selection catalog with explicit covered/omitted context."""
     if not (planb_cross_shot_enabled() and isinstance(menu, dict)
             and isinstance(novel, str) and isinstance(data, dict)):
@@ -2239,17 +2408,82 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
         str(row.get("requirement_id") or ""), str(row.get("source_id") or ""),
     ))
     no_solution.sort(key=lambda item: str(item.get("requirement_id") or ""))
-    return {
+    result = {
         "rows": rows,
         "no_solution": no_solution,
         "requirement_count": len([
             rid for rid, req in requirements.items() if req.delivery != VISUAL
         ]),
     }
+    if budget is not None:
+        result["budget_watermark"] = compute_voice_budget_watermark(
+            data, novel, menu, cap, budget,
+        )
+    return result
+
+
+def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complete=True) -> dict:
+    """Deterministic concrete-unit timing identity for non-regression adoption checks."""
+    unit_rows = []
+    compiled_sec = 0.0
+    for unit in units or ():
+        try:
+            duration = float(getattr(unit, "duration_sec", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        compiled_sec += duration
+        span = getattr(unit, "span", None)
+        unit_rows.append({
+            "event_id": str(getattr(unit, "event_id", "") or ""),
+            "delivery": str(getattr(unit, "delivery", "") or ""),
+            "speaker": str(getattr(unit, "speaker", "") or ""),
+            "span": [int(span.start), int(span.end)] if span is not None else [0, 0],
+            "duration_sec": round(duration, 3),
+            "requirement_ids": sorted(
+                str(rid) for rid in (getattr(unit, "requirement_ids", ()) or ()) if str(rid)
+            ),
+            "cross_shot": bool(getattr(unit, "cross_shot_spans", None)),
+        })
+    unit_rows.sort(key=lambda row: (
+        row["span"][0], row["span"][1], row["event_id"], row["delivery"],
+        row["speaker"], tuple(row["requirement_ids"]),
+    ))
+    failed_rows = []
+    failed_sec = 0.0
+    for entry in failed or ():
+        try:
+            span, ids, seconds = entry[0], list(entry[1] or ()), float(entry[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        failed_sec += seconds
+        failed_rows.append({
+            "requirement_ids": sorted(str(rid) for rid in ids if str(rid)),
+            "span": [int(span.start), int(span.end)],
+            "duration_sec": round(seconds, 3),
+        })
+    failed_rows.sort(key=lambda row: (
+        row["span"][0], row["span"][1], tuple(row["requirement_ids"]),
+    ))
+    covered = {
+        rid for row in unit_rows for rid in row["requirement_ids"]
+    } | {
+        rid for row in failed_rows for rid in row["requirement_ids"]
+    }
+    all_ids = sorted({str(rid) for rid in (obligation_ids or ()) if str(rid)})
+    return {
+        "total_sec": round(compiled_sec + failed_sec, 3),
+        "compiled_sec": round(compiled_sec, 3),
+        "failed_sec": round(failed_sec, 3),
+        "units": unit_rows,
+        "failed_groups": failed_rows,
+        "obligation_ids": all_ids,
+        "complete_obligations": bool(all_ids) and set(all_ids) <= covered and bool(timing_complete),
+    }
 
 
 def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
-                     timing_failed=(), raw_data=None, catalog=None):
+                     timing_failed=(), raw_data=None, catalog=None,
+                     budget_watermark=None, voice_metric=None):
     problems = _structured_problems(
         issues, data if isinstance(data, dict) else None, menu, novel, cap,
         raw_source_ids=_raw_source_id_map(raw_data),
@@ -2258,18 +2492,27 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
     checked_set = frozenset(checked)
     unchecked_set = frozenset(x for x in unchecked if isinstance(x, str) and x)
     timing_failed_set = frozenset(x for x in timing_failed if isinstance(x, str) and x)
+    coverage = {
+        "checked_phases": tuple(sorted(checked_set)),
+        "unchecked_req_ids": tuple(sorted(unchecked_set)),
+        "timing_failed_req_ids": tuple(sorted(timing_failed_set)),
+    }
+    if budget_watermark is not None:
+        coverage["budget_watermark"] = budget_watermark
+    if voice_metric is not None:
+        coverage["voice_metric"] = voice_metric
     result = {
         "prepared": prepared,
         "issues": list(issues),
         "problems": problems,
         "checked_phases": checked_set,
         "unchecked_req_ids": unchecked_set,
-        "coverage": {
-            "checked_phases": tuple(sorted(checked_set)),
-            "unchecked_req_ids": tuple(sorted(unchecked_set)),
-            "timing_failed_req_ids": tuple(sorted(timing_failed_set)),
-        },
+        "coverage": coverage,
     }
+    if budget_watermark is not None:
+        result["budget_watermark"] = budget_watermark
+    if voice_metric is not None:
+        result["voice_metric"] = voice_metric
     if catalog is not None:
         result["selection_catalog"] = catalog
     return result
@@ -2301,6 +2544,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     unchecked: set[str] = set(empty_source_rids)
     visual_bad_source_refs: set[tuple[str, str]] = set()
     checked = {"shape", "facts", "picks"}
+    budget_watermark = compute_voice_budget_watermark(data, novel, menu, cap, budget)
 
     if contract_version == "v2.1":
         for fact in raw_input.get("facts") or ():
@@ -2505,7 +2749,9 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         data, requirements, menu, novel, cap, pick_facts, declared_req_ids,
         raw_anchors=_raw_anchor_id_map(raw_input),
     ))
-    catalog = _build_selection_catalog(data, raw_input, requirements, menu, novel, cap)
+    catalog = _build_selection_catalog(
+        data, raw_input, requirements, menu, novel, cap, budget=budget,
+    )
 
     collect_picks = []
     grouped_picks: dict[str, list[str]] = {}
@@ -2527,10 +2773,15 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             Span(*menu[ref]), req.delivery if req else "", req.speaker if req else "", (uid,),
         ))
 
+    selected_refs_by_req = {
+        uid: refs_list[0] for uid, refs_list in grouped_picks.items()
+        if len(set(refs_list)) == 1 and refs_list
+    }
     collected = collect_voice_compile_issues(
         novel, source_revision=hashlib.sha256(novel.encode()).hexdigest(),
         facts=tuple(typed_facts), picks=tuple(collect_picks),
         characters=characters, budget_max=budget, shot_cap=cap,
+        menu=menu, selected_refs_by_req=selected_refs_by_req,
     )
     unchecked |= set(collected.get("unchecked_req_ids") or ())
     collected_checked = set(collected.get("checked_phases") or ())
@@ -2552,7 +2803,10 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         issues.append((code, ipath, reason))
     timing_error = collected.get("timing_error")
     if timing_error is not None:
-        issues.extend(_timing_issues(timing_error, data, novel, menu, requirements))
+        issues.extend(_timing_issues(
+            timing_error, data, novel, menu, requirements,
+            budget_floor=collected.get("budget_floor"),
+        ))
 
     units = tuple(collected.get("units") or ())
     unit_req_ids = {uid for u in units for uid in (u.requirement_ids or ())}
@@ -2562,6 +2816,11 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         for item in fact["requirements"]
         if item.get("delivery") != VISUAL and str(item.get("id") or "")
     }
+    timing_metric = _voice_metric_payload(
+        units, getattr(timing_error, "failed", ()) or (),
+        obligation_ids=non_visual_ids,
+        timing_complete=("timing" in collected_checked),
+    )
     timing_failed_ids: set[str] = set()
     if timing_error is not None:
         for failed_run in getattr(timing_error, "failed", ()) or ():
@@ -2659,6 +2918,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         return _diagnose_result(
             None, issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
+            budget_watermark=budget_watermark, voice_metric=timing_metric,
         )
 
     picks = []
@@ -2672,16 +2932,21 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             picks=tuple(picks), characters=characters, budget_max=budget, shot_cap=cap,
         )
     except VoiceTimingError as exc:
-        timing_issues = _timing_issues(exc, data, novel, menu, requirements)
+        timing_issues = _timing_issues(
+            exc, data, novel, menu, requirements,
+            budget_floor=collected.get("budget_floor"),
+        )
         return _diagnose_result(
             None, timing_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
+            budget_watermark=budget_watermark, voice_metric=timing_metric,
         )
     except VoiceCompileError as exc:
         issue = (exc.code, exc.path, str(exc))
         return _diagnose_result(
             None, [issue], data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
+            budget_watermark=budget_watermark, voice_metric=timing_metric,
         )
     # Final full order verification on the atomic compiled units (fail closed).
     checked.add("post_order")
@@ -2690,6 +2955,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         return _diagnose_result(
             None, final_order_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
+            budget_watermark=budget_watermark, voice_metric=timing_metric,
         )
     quotes = [quote for quote, _ in quoted_ranges(novel)]
     alignment_changes = _derive_anchor_alignment_plan(lock, tuple(picks), novel, quotes)
@@ -2725,6 +2991,16 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     for row in snapshot.get("units") or ():
         if isinstance(row, dict) and row.get("cross_shot_spans") is None:
             row.pop("cross_shot_spans", None)
+    success_metric = _voice_metric_payload(
+        lock.units, (), obligation_ids=non_visual_ids, timing_complete=True,
+    )
+    success_coverage = {
+        "checked_phases": tuple(sorted(checked)),
+        "unchecked_req_ids": tuple(sorted(unchecked)),
+        "timing_failed_req_ids": tuple(sorted(timing_failed_ids)),
+        "budget_watermark": budget_watermark,
+        "voice_metric": success_metric,
+    }
     result = {
         "prepared": Prepared(
             lock, projected, snapshot, catalog, tuple(alignment_records),
@@ -2734,11 +3010,9 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         "anchor_alignments": list(alignment_records),
         "checked_phases": frozenset(checked),
         "unchecked_req_ids": frozenset(unchecked),
-        "coverage": {
-            "checked_phases": tuple(sorted(checked)),
-            "unchecked_req_ids": tuple(sorted(unchecked)),
-            "timing_failed_req_ids": tuple(sorted(timing_failed_ids)),
-        },
+        "budget_watermark": budget_watermark,
+        "voice_metric": success_metric,
+        "coverage": success_coverage,
     }
     if catalog is not None:
         result["selection_catalog"] = catalog
@@ -4801,7 +5075,14 @@ def _component_candidate_pool(
     component_group_bases: set[str],
     candidate_refs_override: dict[str, list[str]] | None = None,
 ) -> list[str]:
-    """Deterministic per-obligation candidate refs sorted shortest-cost first."""
+    """Deterministic per-obligation candidate refs sorted shortest-cost first.
+
+    Every candidate must contain the obligation's current anchor (the compiler
+    rejects ``voice_missing_anchor``), so the solver can never propose a
+    selection-only solution that silently drops anchor content.
+    """
+    anchor_ref = str(req.get("anchor_id") or "") or occ["source_id"]
+    anchor_span = Span(*menu[anchor_ref]) if anchor_ref in menu else occ["span"]
     if candidate_refs_override and rid in candidate_refs_override:
         raw_pool = [r for r in candidate_refs_override[rid] if isinstance(r, str) and r in menu]
     else:
@@ -4809,8 +5090,6 @@ def _component_candidate_pool(
             Span(*menu[ref]) for ref in _seq(fact.get("source_ids"))
             if isinstance(ref, str) and ref in menu
         ]
-        anchor_ref = str(req.get("anchor_id") or "") or occ["source_id"]
-        anchor_span = Span(*menu[anchor_ref]) if anchor_ref in menu else occ["span"]
         jc = _joint_selection_candidates(
             data, menu, novel, cap,
             requirement_id=rid,
@@ -4849,6 +5128,8 @@ def _component_candidate_pool(
         seen.add(ref)
         start, end = menu[ref]
         span = Span(start, end)
+        if not span.contains(anchor_span):
+            continue
         ok, _ = _voice_feasibility(novel, span, occ["delivery"], cap, quotes=quotes)
         if not ok:
             continue
@@ -4870,14 +5151,16 @@ def solve_selection_component(
     max_states: int = 5000,
     max_solutions: int = 20,
     ordered_unique_refs: bool = False,
+    budget_max: float | None = None,
 ) -> dict:
     """Solve joint menu selection for one interaction component via real compiler authority.
 
     Uses ``_voice_runs``, ``_voice_feasibility`` (including Plan B cross-shot), and
-    ``check_voice_event_order`` as the sole mechanical authority.  Separates
-    ``mechanical_count`` from ``complete_count``, distinguishes
-    ``search_budget_exhausted`` from ``proven_infeasible``, and never recommends
-    semantically incomplete mechanical combinations.
+    ``check_voice_event_order`` as the sole mechanical authority.  Candidate pools
+    preserve each obligation's current anchor, every solution reports the
+    compiler-aligned total duration, the globally minimal-total complete solution
+    is selected deterministically, and ``search_budget_exhausted`` always keeps a
+    deterministic anchor-union lower bound instead of staying silent.
     """
     raw_picks = _effective_voice_picks_for_solver(data)
     norm_data = data
@@ -4901,9 +5184,36 @@ def solve_selection_component(
                 fact_by_req[rid] = fact
                 req_by_id[rid] = req
 
-    rids = [r for r in component.get("requirement_ids") or () if r in occupants]
+    raw_rids = [r for r in component.get("requirement_ids") or () if r in occupants]
+    anchor_map: dict[str, Span] = {}
+    anchor_items: list[tuple[str, Span, str]] = []
+    for rid in raw_rids:
+        occ = occupants[rid]
+        req = req_by_id.get(rid) or {}
+        anchor_ref = str(req.get("anchor_id") or "") or occ["source_id"]
+        anchor_span = Span(*menu[anchor_ref]) if anchor_ref in menu else occ["span"]
+        anchor_map[rid] = anchor_span
+        anchor_items.append((rid, anchor_span, str(occ["delivery"])))
+    quote_spans = [q for q, _ in quoted_ranges(novel)]
+    anchor_union = evaluate_anchor_union(
+        novel, anchor_items, cap=cap, quotes=quote_spans,
+    ) if anchor_items else {"runs": [], "classification": "", "feasible": True}
+    anchor_runs = anchor_union.get("runs") or []
+    lower_bound_sec = None
+    if anchor_runs:
+        sum_runs = sum(float(run.get("duration_sec") or 0.0) for run in anchor_runs)
+        union_start = min(int(run["span"][0]) for run in anchor_runs)
+        union_end = max(int(run["span"][1]) for run in anchor_runs)
+        union_span_sec = float(_estimate_duration(novel[union_start:union_end]))
+        # A covering selection must contain all anchor text; the cheaper of the
+        # merged-anchor runs sum and the combined anchor span estimate is a
+        # deterministic lower bound (rate tiers can make a longer span shorter).
+        lower_bound_sec = round(min(sum_runs, union_span_sec), 3)
+    rids = sorted(raw_rids, key=lambda rid: (
+        anchor_map[rid].start, anchor_map[rid].end, rid,
+    ))
     group_bases = set(component.get("group_bases") or ())
-    quotes = [q for q, _ in quoted_ranges(novel)]
+    quotes = quote_spans
     pools: dict[str, list[str]] = {}
     for rid in rids:
         pools[rid] = _component_candidate_pool(
@@ -4919,14 +5229,18 @@ def solve_selection_component(
     exhausted_budget = False
     mechanical_count = 0
     complete_count = 0
+    within_budget_count = 0
     mechanical_samples: list[dict] = []
     complete_solutions: list[dict] = []
+    best_solution: dict | None = None
+    best_key: tuple | None = None
+    best_mechanical_sec: float | None = None
 
-    if not rids or any(not pools[rid] for rid in rids):
+    def _base_payload(status: str) -> dict:
         return {
             "component_id": component.get("component_id", ""),
-            "requirement_ids": rids,
-            "status": COMPONENT_STATUS_PROVEN_INFEASIBLE,
+            "requirement_ids": list(rids),
+            "status": status,
             "mechanical_count": 0,
             "complete_count": 0,
             "states_visited": 0,
@@ -4935,9 +5249,32 @@ def solve_selection_component(
             "complete_solutions": [],
             "recommended_solutions": [],
             "mechanical_samples": [],
+            "best_solution": None,
+            "best_total_sec": None,
+            "best_mechanical_sec": None,
+            "within_budget_count": 0,
+            "budget_sec": float(budget_max) if budget_max is not None else None,
+            "lower_bound_sec": lower_bound_sec,
+            "lower_bound_basis": "min_anchor_union_span_or_runs",
+            "anchor_union": anchor_union,
         }
 
+    if not rids or any(not pools[rid] for rid in rids):
+        return _base_payload(COMPONENT_STATUS_PROVEN_INFEASIBLE)
+
     assignment: dict[str, str] = {}
+
+    def _solution_sort_key(sol: dict) -> tuple:
+        return (
+            float(sol.get("total_sec") or 0.0),
+            tuple((rid, sol["assignment"].get(rid, "")) for rid in rids),
+        )
+
+    def _store_sorted(target: list[dict], solution: dict, cap_n: int) -> None:
+        target.append(solution)
+        target.sort(key=_solution_sort_key)
+        if len(target) > cap_n:
+            del target[cap_n:]
 
     def _eval_partial(depth: int) -> tuple[bool, list | None]:
         selected = []
@@ -4960,8 +5297,30 @@ def solve_selection_component(
                 return False, None
         return True, runs
 
+    def _solution_record(runs) -> dict:
+        total_sec = round(sum(
+            float(_estimate_duration(novel[span.start:span.end]))
+            for span, _id, _ids in runs
+        ), 3)
+        record = {
+            "assignment": {rid: assignment[rid] for rid in rids},
+            "runs": [
+                {
+                    "span": [span.start, span.end],
+                    "requirement_ids": list(ids),
+                    "duration_sec": round(float(_estimate_duration(novel[span.start:span.end])), 2),
+                }
+                for span, _id, ids in runs
+            ],
+            "total_sec": total_sec,
+        }
+        if budget_max is not None:
+            record["within_budget"] = bool(total_sec <= float(budget_max) + 0.01)
+        return record
+
     def _dfs(idx: int) -> None:
         nonlocal states_visited, exhausted_budget, mechanical_count, complete_count
+        nonlocal within_budget_count, best_solution, best_key, best_mechanical_sec
         if exhausted_budget:
             return
         if idx == len(rids):
@@ -4981,36 +5340,31 @@ def solve_selection_component(
                 if check_voice_event_order(events, pseudo_units):
                     return
             mechanical_count += 1
+            record = _solution_record(runs)
+            total_sec = record["total_sec"]
+            if best_mechanical_sec is None or total_sec < best_mechanical_sec:
+                best_mechanical_sec = total_sec
             compiled_texts = [novel[span.start:span.end] for span, _id, _ids in runs]
             joined_norm = norm_carrier_text("".join(compiled_texts))
             covers_segments = all(seg in joined_norm for seg in req_segments)
-            if len(mechanical_samples) < max_solutions:
-                mechanical_samples.append({
-                    "assignment": dict(assignment),
-                    "runs": [
-                        {
-                            "span": [span.start, span.end],
-                            "requirement_ids": list(ids),
-                            "duration_sec": round(float(_estimate_duration(novel[span.start:span.end])), 2),
-                        }
-                        for span, _id, ids in runs
-                    ],
-                    "covers_required_segments": covers_segments,
-                })
-            if covers_segments:
+            covers_anchors = all(
+                Span(*menu[assignment[rid]]).contains(anchor_map[rid]) for rid in rids
+            )
+            mechanical_view = dict(record)
+            mechanical_view["covers_required_segments"] = covers_segments
+            mechanical_view["covers_all_anchors"] = covers_anchors
+            _store_sorted(mechanical_samples, mechanical_view, max_solutions)
+            if covers_segments and covers_anchors:
                 complete_count += 1
-                if len(complete_solutions) < max_solutions:
-                    complete_solutions.append({
-                        "assignment": dict(assignment),
-                        "runs": [
-                            {
-                                "span": [span.start, span.end],
-                                "requirement_ids": list(ids),
-                                "duration_sec": round(float(_estimate_duration(novel[span.start:span.end])), 2),
-                            }
-                            for span, _id, ids in runs
-                        ],
-                    })
+                if budget_max is not None and record.get("within_budget"):
+                    within_budget_count += 1
+                record["covers_required_segments"] = True
+                record["covers_all_anchors"] = True
+                _store_sorted(complete_solutions, record, max_solutions)
+                key = _solution_sort_key(record)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_solution = record
             return
 
         rid = rids[idx]
@@ -5043,7 +5397,7 @@ def solve_selection_component(
 
     return {
         "component_id": component.get("component_id", ""),
-        "requirement_ids": rids,
+        "requirement_ids": list(rids),
         "status": status,
         "mechanical_count": mechanical_count,
         "complete_count": complete_count,
@@ -5051,8 +5405,20 @@ def solve_selection_component(
         "exhausted_budget": exhausted_budget,
         "candidate_pools": pools,
         "complete_solutions": complete_solutions,
-        "recommended_solutions": list(complete_solutions) if complete_count > 0 else [],
+        "recommended_solutions": (
+            [best_solution] if (complete_count > 0 and best_solution is not None) else []
+        ),
         "mechanical_samples": mechanical_samples,
+        "best_solution": best_solution,
+        "best_total_sec": (
+            float(best_solution["total_sec"]) if best_solution is not None else None
+        ),
+        "best_mechanical_sec": best_mechanical_sec,
+        "within_budget_count": within_budget_count,
+        "budget_sec": float(budget_max) if budget_max is not None else None,
+        "lower_bound_sec": lower_bound_sec,
+        "lower_bound_basis": "min_anchor_union_span_or_runs",
+        "anchor_union": anchor_union,
     }
 
 
@@ -5216,6 +5582,7 @@ def _solve_preflight_components(
     required_segments_by_component: dict[str, list[str]] | None = None,
     only_needed: bool = False,
     max_states: int = 5000,
+    budget_max: float | None = None,
 ) -> tuple[list[dict], dict]:
     """Solve Stage 1 interaction components with the real compiler authority.
 
@@ -5262,6 +5629,7 @@ def _solve_preflight_components(
             comp, data, menu, novel, cap,
             required_segments=req_segs or (),
             max_states=max_states,
+            budget_max=budget_max,
         )
         st = result.get("status", "")
         if st in counts:
@@ -5326,6 +5694,7 @@ def preflight_stage1(
         required_segments_by_component=required_segments_by_component,
         only_needed=only_needed,
         max_states=max_states,
+        budget_max=budget,
     )
     coverage = dict(diag.get("coverage") or {})
     coverage["component_summary"] = summary

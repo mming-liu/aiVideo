@@ -1017,8 +1017,9 @@ def test_batch2_blocker3_voice_unrepresentable_minimal_actions_and_no_hard_stop(
     baseline = _payload(_run(fixture, "4951ab5a"))
     diag = _diag(baseline, novel, menu)
     blocking, scope, ops, targets = _scope_for(baseline, diag["problems"])
+    # S2: anchor-union infeasible groups are anchor-domain repairs (no selection swap).
     assert set(ops) == {
-        "share_single_menu_ref", "pick_legal_pair", "resplit_affected_requirements",
+        "patch_requirements", "update_fact_sources", "resplit_affected_requirements",
     }
     kwargs = dict(
         affected_fact_ids=scope["affected_fact_ids"],

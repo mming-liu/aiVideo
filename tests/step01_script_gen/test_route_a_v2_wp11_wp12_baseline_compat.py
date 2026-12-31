@@ -324,7 +324,11 @@ def test_wp11_bucket_b_diagnostics_and_menu_compatibility_contracts():
     with pytest.raises(route.PickErrors) as exc_r3:
         route.prepare(_payload(run3, 0), novel, menu, CAP, BUDGET)
     reason3 = exc_r3.value.issues[0][2]
-    assert "同组可选" in reason3 and "@28.3" in reason3
+    # S2: overlapping legal anchors -> anchor-union feedback with anchor pairs
+    # constrained to the owning fact source range (no selection-swap options).
+    assert "anchor_union_unrepresentable" in reason3
+    assert "同组可选锚点组合" in reason3
+    assert "@28.1" in reason3 and "@28.2" in reason3
     assert "fact.source_ids" in reason3 and "anchor_id" in reason3
     assert "保留全部关键义务" in reason3
     replayed_cases += 1
@@ -333,14 +337,11 @@ def test_wp11_bucket_b_diagnostics_and_menu_compatibility_contracts():
     with pytest.raises(route.PickErrors) as exc_r5:
         route.prepare(_payload(run5, 3), novel, menu, CAP, BUDGET)
     reason5 = exc_r5.value.issues[0][2]
-    assert "同组可选" in reason5 and "@44.4" in reason5 and "等共9项" in reason5
+    assert "anchor_union_unrepresentable" in reason5
+    assert "同组可选锚点组合" in reason5 and "等共8项" in reason5
+    assert "@44.1" in reason5 and "@44.8" in reason5
     assert "fact.source_ids" in reason5 and "anchor_id" in reason5
-    pair_text5 = reason5.split("合法可分段双选组合：", 1)[1].split("；", 1)[0]
-    assert "@44.1+@44.6(需同步锚点)" in pair_text5
-    assert "@44.1+@44.7(需同步锚点)" in pair_text5
-    assert "@44.2+@44.7(需同步锚点)" in pair_text5
-    assert "@44.3+@44.5" not in pair_text5
-    assert "fact.source_ids" in reason5
+    assert "合法可分段双选组合" not in reason5
     replayed_cases += 1
 
     prepared4 = route.prepare(_payload(_run(fixture, "run4"), 1), novel, menu, CAP, BUDGET)
