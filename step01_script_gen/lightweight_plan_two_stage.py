@@ -5662,7 +5662,11 @@ def _run_two_stage_legacy_plan(
                             "语义复核调用包络耗尽（review_used=%d/%d）" % (review_used, REVIEW_CALL_LIMIT),
                             stage1_problems or [],
                             stop_reason="planning_budget_insufficient",
-                            stop_evidence={"stage_calls": _legacy_stage_calls(), "limit": REVIEW_CALL_LIMIT},
+                            stop_evidence={
+                                "stage_calls": _legacy_stage_calls(),
+                                "limit": REVIEW_CALL_LIMIT,
+                                "review_envelope": _legacy_review_envelope(),
+                            },
                         )
                     raw_findings = semantic_reviewer(review_packet)
                     outcome = vr2.evaluate_semantic_review_payload(

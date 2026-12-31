@@ -4,10 +4,13 @@ Anonymous same-mechanism counterexamples for:
 1. Protocol-error review retries use a separate bounded counter and never consume
    the substantive review/revision envelope (closed loop review -> revision ->
    re-review stays reachable; protocol overflow and review exhaustion fail closed).
-2. Deterministic roster-closure precheck before semantic review: a spoken
-   obligation whose statement attributes speech to a speaker missing from
-   ``characters`` goes through deterministic feedback / local revision without
-   burning the semantic-review envelope.
+2. Deterministic roster-closure precheck before semantic review uses structured
+   ``speaker`` fields only: a spoken/inner_monologue obligation whose structured
+   speaker is missing from ``characters`` goes through deterministic feedback /
+   local revision without burning the semantic-review envelope.  Free-text
+   ``statement`` attribution is never heuristically parsed; a statement-level
+   attribution mismatch goes to semantic review (``speaker_attribution_error``)
+   and is corrected by the bounded revision + re-review loop.
 3. Semantic findings enter revision feedback item by item (obligation id + code)
    and a revision must be re-reviewed before Stage 1 can lock.
 """
@@ -51,7 +54,8 @@ def _ref(novel, menu, text):
     return next(k for k, (s, e) in menu.items() if novel[s:e] == text)
 
 
-def _fixture(*, characters=None, statement_speaker="记录员", source_speaker="记录员"):
+def _fixture(*, characters=None, statement_speaker="记录员", source_speaker="记录员",
+             speaker_field="记录员"):
     novel = (
         ACTION1 + source_speaker + "说：“" + SPEECH1 + "”"
         + ACTION2 + "记录员说：“" + SPEECH2 + "”"
@@ -84,7 +88,7 @@ def _fixture(*, characters=None, statement_speaker="记录员", source_speaker="
                         "id": "R2",
                         "statement": f"{statement_speaker}说：“{SPEECH1}”",
                         "anchor_id": refs["speech1"], "delivery": "spoken",
-                        "speaker": "记录员", "source_id": refs["speech1"],
+                        "speaker": speaker_field, "source_id": refs["speech1"],
                     },
                 ],
             },
@@ -175,95 +179,125 @@ def _run_both(novel, answers, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 1. Deterministic roster-closure check (statement-attributed speakers)
+# 1. Deterministic roster-closure check (structured speaker fields only)
 # ---------------------------------------------------------------------------
 
-def test_roster_closure_problems_detect_missing_speakers_and_feedback_ids():
-    novel = (
-        "记录员推开库房门，把清点表摊在木桌上逐项核对货箱编号。"
-        "复核员对众人说：“今夜必须核对全部货箱编号。”"
-        "守夜人们哄笑说：“既然无事，我等便退下了。”"
-        "来人对众人说：“请立刻把异常编号抄进值班日志。”"
-    )
-    data = {
-        "characters": ["记录员"],
+def _roster_data(characters, requirements):
+    return {
+        "characters": list(characters),
         "events": [{"id": "E1", "summary": "核对货箱编号。", "kind": "推进"}],
         "fatal_victims": [],
-        "facts": [
-            {
-                "id": "F1", "event_id": "E1", "claim": "核对货箱编号。",
-                "source_ids": [],
-                "requirements": [
-                    {
-                        "id": "R1", "delivery": "spoken", "speaker": "记录员",
-                        "statement": "记录员说：“今夜必须核对全部货箱编号。”",
-                    },
-                    {
-                        "id": "R2", "delivery": "spoken", "speaker": "记录员",
-                        "statement": "复核员对众人说：“今夜必须核对全部货箱编号。”",
-                    },
-                    {
-                        "id": "R3", "delivery": "spoken", "speaker": "记录员",
-                        "statement": "守夜人们哄笑说：“既然无事，我等便退下了。”",
-                    },
-                    {
-                        "id": "R4", "delivery": "spoken", "speaker": "记录员",
-                        "statement": "来人对众人说：“请立刻把异常编号抄进值班日志。”",
-                    },
-                    {
-                        "id": "R5", "delivery": "visual", "speaker": "",
-                        "statement": "复核员对众人说：“画面动作。”",
-                    },
-                ],
-            },
-        ],
+        "facts": [{
+            "id": "F1", "event_id": "E1", "claim": "核对货箱编号。",
+            "source_ids": [],
+            "requirements": list(requirements),
+        }],
     }
+
+
+def _roster_req(rid, speaker, statement, *, delivery="spoken"):
+    return {
+        "id": rid, "delivery": delivery, "speaker": speaker, "statement": statement,
+    }
+
+
+def test_roster_closure_problems_use_structured_speaker_exactly():
+    # The free-text attribution heuristic is gone entirely.
+    assert not hasattr(route, "statement_attributed_speaker")
+    data = _roster_data(
+        ["记录员"],
+        [
+            _roster_req("R1", "记录员", "记录员说：“今夜必须核对全部货箱编号。”"),
+            # Statement starts with a roster name, but the structured speaker
+            # is a different, undeclared person: no prefix skip.
+            _roster_req("R2", "复核员", "记录员说：“今夜必须核对全部货箱编号。”"),
+            # Plural role form and generic-looking statements are never parsed.
+            _roster_req("R3", "守夜人", "守夜人们齐声喊道：“关门！”"),
+            # Two-character substring must not close a different speaker.
+            _roster_req("R4", "记录", "记录员说：“今夜必须核对全部货箱编号。”"),
+            _roster_req("R5", "记录员甲", "记录员说：“今夜必须核对全部货箱编号。”"),
+            # inner_monologue obeys the same structured membership contract.
+            _roster_req("R6", "复核员", "复核员内心道：“明日再查。”",
+                        delivery="inner_monologue"),
+            # Statement-only attribution mismatch with an in-roster structured
+            # speaker stays undecided for semantic review (no invalid_speaker).
+            _roster_req("R7", "记录员", "复核员对众人说：“今夜必须核对全部货箱编号。”"),
+            _roster_req("R8", "记录员", "这番话说：“明天出发。”"),
+            _roster_req("R9", "记录员", "门外传来喊道：“救命！”"),
+            # Non-speaking carriers keep empty speaker and are out of scope.
+            _roster_req("R10", "", "记录员推开库房门。", delivery="visual"),
+            _roster_req("R11", "", "记录员推开库房门。", delivery="narration"),
+        ],
+    )
     problems = route.roster_closure_problems(data)
     by_path = {p["path"]: p for p in problems}
-    assert set(by_path) == {"R2", "R3"}
-    assert by_path["R2"]["code"] == "invalid_speaker"
-    assert by_path["R2"]["evidence"]["missing_speaker"] == "复核员"
-    assert "R2" in by_path["R2"]["reason"] and "复核员" in by_path["R2"]["reason"]
-    assert by_path["R2"]["target_refs"]["requirement_ids"] == ["R2"]
-    assert by_path["R2"]["legal_actions"]["allowed_ops"] == [
-        "update_characters", "fix_requirement_speaker",
-    ]
-    # Plural role form is reported without the plural suffix.
-    assert by_path["R3"]["evidence"]["missing_speaker"] == "守夜人"
-    assert "R3" in by_path["R3"]["reason"] and "守夜人" in by_path["R3"]["reason"]
-    # Generic references (来人) and roster-declared speakers stay undecided/closed.
-    assert "R4" not in by_path and "R1" not in by_path and "R5" not in by_path
+    assert set(by_path) == {"R2", "R3", "R4", "R5", "R6"}
+    for rid, missing in (
+        ("R2", "复核员"), ("R3", "守夜人"), ("R4", "记录"),
+        ("R5", "记录员甲"), ("R6", "复核员"),
+    ):
+        problem = by_path[rid]
+        assert problem["code"] == "invalid_speaker"
+        assert problem["evidence"]["missing_speaker"] == missing
+        assert problem["evidence"]["attribution_source"] == "requirement_speaker"
+        assert problem["evidence"]["requirement_id"] == rid
+        assert problem["evidence"]["fact_id"] == "F1"
+        assert problem["evidence"]["current_characters"] == ["记录员"]
+        assert rid in problem["reason"] and missing in problem["reason"]
+        assert problem["target_refs"]["requirement_ids"] == [rid]
+        assert problem["legal_actions"]["allowed_ops"] == [
+            "update_characters", "fix_requirement_speaker",
+        ]
+    for rid in ("R1", "R7", "R8", "R9", "R10", "R11"):
+        assert rid not in by_path
 
-    # Positive control: declaring the attributed speakers closes the roster.
+    # Positive control: exact structured membership closes the roster.
     closed = copy.deepcopy(data)
-    closed["characters"] = ["记录员", "复核员", "守夜人"]
+    closed["characters"] = ["记录员", "复核员", "守夜人", "记录", "记录员甲"]
     assert route.roster_closure_problems(closed) == []
 
-    # Field-level invalid_speaker is already handled by diagnose_stage1 and is
-    # not duplicated by the roster-closure precheck.
-    field_bad = copy.deepcopy(data)
-    field_bad["facts"][0]["requirements"] = [{
-        "id": "R9", "delivery": "spoken", "speaker": "复核员",
-        "statement": "复核员对众人说：“今夜必须核对全部货箱编号。”",
-    }]
-    assert route.roster_closure_problems(field_bad) == []
+
+def test_roster_closure_flags_empty_structured_speaker():
+    data = _roster_data(["记录员"], [
+        _roster_req("R1", "", "记录员说：“今夜必须核对全部货箱编号。”"),
+    ])
+    problems = route.roster_closure_problems(data)
+    assert [p["path"] for p in problems] == ["R1"]
+    assert problems[0]["code"] == "invalid_speaker"
+    assert problems[0]["evidence"]["missing_speaker"] == ""
+    assert "为空" in problems[0]["reason"]
 
 
-def test_roster_closure_routes_to_local_revision_without_semantic_review_call(monkeypatch):
-    novel, _menu_map, draft, refs = _fixture(
-        characters=["记录员", "助手"], statement_speaker="复核员", source_speaker="复核员",
+@pytest.mark.parametrize("characters, speaker, statement", [
+    # Previously false-positive statements must never be attributed heuristically.
+    (["值班员"], "值班员", "这番话说：“明天出发。”"),
+    (["值班员"], "值班员", "门外传来喊道：“救命！”"),
+    (["值班员"], "值班员", "守夜人们齐声喊道：“关门！”"),
+    # Previously false-negative forms: prefix skip and 2-char substring closure
+    # are never applied to free text; these stay for semantic review.
+    (["值班员"], "值班员", "值班员的随从对众人喊道：“快走！”"),
+    (["记录员甲"], "记录员甲", "记录员对众人说：“快走！”"),
+])
+def test_free_text_attribution_counterexamples_defer_to_semantic_review(
+    characters, speaker, statement,
+):
+    data = _roster_data(characters, [_roster_req("R1", speaker, statement)])
+    assert route.roster_closure_problems(data) == []
+
+
+def test_structured_missing_speaker_routes_to_local_revision_without_semantic_review_call(
+    monkeypatch,
+):
+    novel, _menu_map, draft, _refs = _fixture(
+        characters=["记录员", "助手"], statement_speaker="复核员",
+        source_speaker="复核员", speaker_field="复核员",
     )
+    assert [p["path"] for p in route.roster_closure_problems(draft)] == ["R2"]
     menu = _menu(novel)
-    stage2 = _stage2(novel, menu, draft)
-    patch = _empty_patch(
-        update_characters=["复核员"],
-        patch_requirements=[{
-            "fact_id": "F1", "requirement_id": "R2",
-            "statement": draft["facts"][0]["requirements"][1]["statement"],
-            "delivery": "spoken", "speaker": "复核员",
-            "source_id": refs["speech1"], "anchor_id": refs["speech1"],
-        }],
-    )
+    fixed = copy.deepcopy(draft)
+    fixed["characters"].append("复核员")
+    stage2 = _stage2(novel, menu, fixed)
+    patch = _empty_patch(update_characters=["复核员"])
     answers = [copy.deepcopy(draft), patch, {"findings": []}, copy.deepcopy(stage2)]
     for sched, res, svc in _run_both(novel, answers, monkeypatch):
         assert res["executable"] is True, (sched, res.get("failure"))
@@ -276,7 +310,8 @@ def test_roster_closure_routes_to_local_revision_without_semantic_review_call(mo
             route.SEMANTIC_REVIEW_SCHEMA["name"],
             route.BEAT_SCHEMA["name"],
         ], (sched, svc.schemas)
-        # The deterministic roster gap is fed back before any semantic review call.
+        # The deterministic structured roster gap is fed back before any
+        # semantic review call consumes the review envelope.
         first_conv = res["revision"]["convergence"][0]
         assert first_conv["stage"] == "stage1_lock", (sched, first_conv)
         assert first_conv["problem_codes"] == ["invalid_speaker"], (sched, first_conv)
@@ -293,20 +328,96 @@ def test_roster_closure_routes_to_local_revision_without_semantic_review_call(mo
 
 def test_roster_closure_exhaustion_fails_closed_without_semantic_review(monkeypatch):
     novel, _menu_map, draft, _refs = _fixture(
-        characters=["记录员", "助手"], statement_speaker="复核员", source_speaker="复核员",
+        characters=["记录员", "助手"], statement_speaker="复核员",
+        source_speaker="复核员", speaker_field="复核员",
     )
     for sched, res, svc in _run_both(novel, [copy.deepcopy(draft)] * 3, monkeypatch):
         assert res["executable"] is False, sched
         assert res["plan"] is None, sched
         assert res["failure"]["code"] == "stage1_lock_invalid", sched
-        assert len(svc.requests) == 3, (sched, svc.schemas)
-        assert svc.schemas[0] == route.FACT_SCHEMA["name"], (sched, svc.schemas)
+        assert res["revision"]["stop_reason"] == "stagnation_identical_outcome", sched
+        assert svc.schemas == [
+            route.FACT_SCHEMA["name"], "voice_lock_local_patch",
+        ], (sched, svc.schemas)
         assert route.SEMANTIC_REVIEW_SCHEMA["name"] not in svc.schemas, (sched, svc.schemas)
         assert res["revision"]["stage_calls"] == {
-            "stage1": 3, "semantic_review": 0, "stage2": 0,
+            "stage1": 2, "semantic_review": 0, "stage2": 0,
         }, (sched, res["revision"]["stage_calls"])
         assert res["revision"]["review_envelope"]["substantive_used"] == 0, sched
         assert res["revision"]["review_envelope"]["protocol_used"] == 0, sched
+
+
+def test_statement_attribution_mismatch_corrected_by_semantic_review_revision_loop(monkeypatch):
+    # Trial-1 mechanism: every structured speaker is already in the roster and
+    # only the free-text statement (and source text) attributes the line to
+    # someone else. The deterministic precheck must not block it; semantic
+    # review raises speaker_attribution_error, the revision adds the speaker and
+    # patches the obligation, and the second substantive review closes the loop.
+    novel, _menu_map, draft, refs = _fixture(
+        characters=["记录员", "助手"], statement_speaker="复核员",
+        source_speaker="复核员", speaker_field="记录员",
+    )
+    assert route.roster_closure_problems(draft) == []
+    menu = _menu(novel)
+    stage2 = _stage2(novel, menu, draft)
+    finding = _finding(
+        "requirement_to_carrier", "speaker_attribution_error", "F1", "R2", SPEECH1,
+        reason="原文发声归属为复核员，锁定义务 speaker 标为记录员",
+        suggestion="按原文将 R2 的 speaker 改为复核员并将复核员补入 characters",
+    )
+    patch = _empty_patch(
+        update_characters=["复核员"],
+        patch_requirements=[{
+            "fact_id": "F1", "requirement_id": "R2",
+            "statement": draft["facts"][0]["requirements"][1]["statement"],
+            "delivery": "spoken", "speaker": "复核员",
+            "source_id": refs["speech1"], "anchor_id": refs["speech1"],
+        }],
+    )
+    answers = [
+        copy.deepcopy(draft),
+        {"findings": [finding]},
+        patch,
+        {"findings": []},
+        copy.deepcopy(stage2),
+    ]
+    for sched, res, svc in _run_both(novel, answers, monkeypatch):
+        assert res["executable"] is True, (sched, res.get("failure"))
+        assert svc.schemas == [
+            route.FACT_SCHEMA["name"],
+            route.SEMANTIC_REVIEW_SCHEMA["name"],
+            "voice_lock_local_patch",
+            route.SEMANTIC_REVIEW_SCHEMA["name"],
+            route.BEAT_SCHEMA["name"],
+        ], (sched, svc.schemas)
+        assert res["revision"]["stage_calls"] == {
+            "stage1": 2, "semantic_review": 2, "stage2": 1,
+        }, (sched, res["revision"]["stage_calls"])
+        assert res["revision"]["review_envelope"] == {
+            "substantive_used": 2,
+            "substantive_limit": lpt.REVIEW_CALL_LIMIT,
+            "protocol_used": 0,
+            "protocol_retry_used": 0,
+            "protocol_retry_limit": lpt.REVIEW_PROTOCOL_RETRY_LIMIT,
+        }, sched
+        conv = [(row["stage"], row["next_action"]) for row in res["revision"]["convergence"]]
+        assert conv == [
+            ("stage1_lock", "stage1_semantic_review"),
+            ("stage1_semantic_review", "retry_stage1"),
+            ("stage1_lock", "stage1_semantic_review"),
+            ("stage1_semantic_review", "stage2_fill"),
+            ("stage2_fill", "accept"),
+        ], (sched, conv)
+        revision_prompt = svc.requests[2].user_prompt
+        assert "speaker_attribution_error" in revision_prompt
+        assert "R2" in revision_prompt and "复核员" in revision_prompt
+        stage1_plan = res["plan"]["voice_contract"]["stage1"]
+        assert stage1_plan["characters"] == ["记录员", "助手", "复核员"], sched
+        r2 = next(
+            req for fact in stage1_plan["facts"] for req in fact["requirements"]
+            if req["id"] == "R2"
+        )
+        assert r2["speaker"] == "复核员", (sched, r2)
 
 
 # ---------------------------------------------------------------------------
@@ -565,3 +676,46 @@ def test_feedback_block_keeps_all_semantic_findings_untruncated():
         assert f"R{idx}" in block, idx
         assert f"第{idx}项发言归属缺口" in block, idx
         assert f"按原文核对发声者{idx}" in block, idx
+
+
+# ---------------------------------------------------------------------------
+# 4. Legacy callable review-exhaustion stop_evidence observability parity
+# ---------------------------------------------------------------------------
+
+def test_legacy_callable_review_exhaustion_stop_evidence_includes_review_envelope(monkeypatch):
+    novel, _menu_map, draft, _refs = _fixture()
+    monkeypatch.setattr(lpt, "REVIEW_CALL_LIMIT", 0)
+    reviewer_calls = []
+    legacy_svc = _Svc([copy.deepcopy(draft)])
+    legacy_res = lpt._run_two_stage_legacy_plan(
+        novel, service=legacy_svc, budget_max=BUDGET,
+        semantic_reviewer=lambda packet: reviewer_calls.append(packet) or [],
+    )
+    main_svc = _Svc([copy.deepcopy(draft)])
+    main_res = lw.generate_lightweight_outline_result(
+        novel, service=main_svc, budget_max=BUDGET,
+        semantic_reviewer=lambda packet: reviewer_calls.append(packet) or [],
+    )
+    assert reviewer_calls == []
+    assert legacy_svc.schemas == [route.FACT_SCHEMA["name"]]
+    assert main_svc.schemas == [route.FACT_SCHEMA["name"]]
+    for sched, res in (("main", main_res), ("legacy", legacy_res)):
+        assert res["executable"] is False, sched
+        assert res["plan"] is None, sched
+        assert res["failure"]["code"] == "stage1_lock_invalid", sched
+        stop = res["revision"]["stop_evidence"]
+        assert stop["limit"] == 0, (sched, stop)
+        assert stop["review_envelope"] == {
+            "substantive_used": 0,
+            "substantive_limit": 0,
+            "protocol_used": 0,
+            "protocol_retry_used": 0,
+            "protocol_retry_limit": lpt.REVIEW_PROTOCOL_RETRY_LIMIT,
+        }, (sched, stop)
+    assert set(main_res["revision"]["stop_evidence"]) == set(
+        legacy_res["revision"]["stop_evidence"]
+    )
+    assert (
+        main_res["revision"]["stop_evidence"]["review_envelope"]
+        == legacy_res["revision"]["stop_evidence"]["review_envelope"]
+    )
