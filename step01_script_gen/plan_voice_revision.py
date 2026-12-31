@@ -167,7 +167,7 @@ _REQUIREMENT_GRANULARITY_CODES = frozenset({
     "voice_owner_mismatch", "voice_missing_anchor", "voice_quote_missing",
     "voice_cross_quote_conflict", "voice_requirement_missing", "voice_outside_fact",
     "anchor_outside_fact", "voice_unrepresentable", "voice_source_conflict",
-    "speaker_attribution_error", "invalid_requirement_ref",
+    "voice_budget_over", "speaker_attribution_error", "invalid_requirement_ref",
 })
 _FACT_GRANULARITY_CODES = frozenset({
     "fact_omits_key_plot", "requirement_omits_key_obligation", "negation_polarity_error",
@@ -422,6 +422,9 @@ MINIMAL_OPS_BY_CODE = {
     "voice_source_conflict": [
         "share_single_menu_ref", "pick_legal_pair", "resplit_affected_requirements",
     ],
+    "voice_budget_over": [
+        "share_single_menu_ref", "pick_legal_pair", "resplit_affected_requirements",
+    ],
     "stage1_voice_event_order_conflict": ["reorder_event_ids", "reassign_fact_event"],
     "death_evidence_missing": ["update_fatal_victims"],
     "stage1_fatal_victims_invalid": ["update_fatal_victims"],
@@ -457,6 +460,7 @@ _LOCKED_REQUIREMENT_FIELDS = {
     "invalid_requirement_ref": frozenset({"source_id"}),
     "voice_unrepresentable": frozenset({"source_id", "anchor_id", "delivery", "speaker"}),
     "voice_source_conflict": frozenset({"source_id", "anchor_id"}),
+    "voice_budget_over": frozenset({"source_id", "anchor_id"}),
     "stage1_source_ref_invalid": frozenset({"source_id", "anchor_id"}),
 }
 _SEMANTIC_REWRITE_CODES = frozenset({

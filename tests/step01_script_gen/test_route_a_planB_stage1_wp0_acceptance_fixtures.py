@@ -28,6 +28,8 @@ from step01_script_gen import plan_voice_revision as pvr
 from step01_script_gen import plan_voice_route as route
 from step01_script_gen.plan_voice_compiler import Span
 from tests.step01_script_gen.test_route_a_planB_stage1_contract_fix import (
+    _empty_patch,
+    _req_item,
     _review_payload,
 )
 from tests.step01_script_gen.test_route_a_planB_stage1_p2_s1_s6_closure import (
@@ -734,3 +736,99 @@ def test_wp0_semantic_counterexamples_keep_ids_and_expose_target_defects():
         assert passed["protocol_errors"] == [], (name, passed)
         assert passed["is_legal_empty"] is True
         assert passed["issues"] == []
+
+
+def test_p1_voice_budget_over_uses_registered_minimal_permissions_and_field_locks():
+    fixture = _load_fixture()
+    chapter = fixture["minimal_18s"]
+    novel = chapter["novel_text"]
+    menu = _menu(novel)
+    legal = chapter["stage1_legal"]
+    budget = 10.0
+
+    diag = route.diagnose_stage1(legal, novel, menu, CAP, budget)
+    assert diag["prepared"] is None
+    problems = pvr.blocking_problems(diag["problems"])
+    assert problems
+    assert all(problem["code"] == "voice_budget_over" for problem in problems)
+    assert [code for code, _path, _reason in diag["issues"]] == [
+        "voice_budget_over" for _ in diag["issues"]
+    ]
+
+    expected_ops = [
+        "share_single_menu_ref", "pick_legal_pair",
+        "resplit_affected_requirements",
+    ]
+    for problem in problems:
+        assert problem["owner"] == "stage1"
+        assert problem["category"] == "timing_compatibility"
+        assert problem["legal_actions"]["allowed_ops"] == expected_ops
+        assert problem["edit_scope"]["granularity"] == "requirement"
+
+    allowed_ops = sorted({
+        op for problem in problems
+        for op in problem["legal_actions"]["allowed_ops"]
+    })
+    assert allowed_ops == sorted(expected_ops)
+    assert "replace_affected_facts" not in allowed_ops
+
+    target_permissions = pvr.compute_target_permissions(problems, legal)
+    assert sorted(target_permissions) == ["R1", "R2", "R5", "R6"]
+    for rid, entry in target_permissions.items():
+        assert entry["fields"] == ["anchor_id", "source_id"], (rid, entry)
+        assert entry["codes"] == ["voice_budget_over"], (rid, entry)
+        assert entry["ops"] == expected_ops, (rid, entry)
+
+    fact_permissions = pvr.compute_fact_permissions(problems, legal)
+    assert sorted(fact_permissions) == ["F1", "F3"]
+    for fid, entry in fact_permissions.items():
+        assert entry["full_rewrite"] is False, (fid, entry)
+        assert "replace_affected_facts" not in entry["ops"], (fid, entry)
+        assert entry["ops"] == expected_ops, (fid, entry)
+
+    scope = pvr.localize_baseline_scope(legal, problems)
+    assert set(scope["affected_fact_ids"]) == {"F1", "F3"}
+    assert set(scope["affected_req_ids"]) == {"R1", "R2", "R5", "R6"}
+
+    def apply_patch(patch):
+        return pvr.apply_local_patch(
+            legal,
+            patch,
+            affected_fact_ids=scope["affected_fact_ids"],
+            protected_fact_ids=scope["protected_fact_ids"],
+            protected_req_ids=scope["protected_req_ids"],
+            allowed_ops=allowed_ops,
+            target_req_ids=pvr.target_req_ids_for_problems(problems, legal),
+            target_permissions=target_permissions,
+            fact_permissions=fact_permissions,
+            fatal_permissions=pvr.compute_fatal_victim_permissions(
+                problems, legal, menu=menu, novel=novel,
+            ),
+            menu=menu,
+            novel=novel,
+        )
+
+    for field, overrides in (
+        ("statement", {"statement": "值班员把登记簿收进桌下抽屉。"}),
+        ("delivery", {"delivery": "spoken"}),
+        ("speaker", {"speaker": "码头巡检员"}),
+    ):
+        with pytest.raises(pvr.LocalRevisionError) as exc:
+            apply_patch(_empty_patch(
+                patch_requirements=[_req_item(legal, "R1", **overrides)],
+            ))
+        assert exc.value.code == "local_revision_out_of_scope", (field, exc.value)
+        assert "字段级授权" in exc.value.reason, (field, exc.value)
+        assert field in exc.value.reason, (field, exc.value)
+
+    # Legal control: changing only source_id/anchor_id stays authorized.
+    applied = apply_patch(_empty_patch(
+        patch_requirements=[
+            _req_item(legal, "R6", source_id="@5.4", anchor_id="@5.4"),
+        ],
+    ))
+    cloned_r6 = _find_requirement(applied["stage1"], "R6")
+    assert cloned_r6["source_id"] == "@5.4"
+    assert cloned_r6["anchor_id"] == "@5.4"
+    assert cloned_r6["statement"] == _find_requirement(legal, "R6")["statement"]
+    assert "@5.4" in applied["stage1"]["facts"][1]["source_ids"]
