@@ -14,8 +14,8 @@
   `DURATION_TARGET_MIN/MAX_SEC`，硬上限 = `EPISODE_HARD_MAX_SEC`（默认跟随
   `DURATION_MAX_SEC`），过短尾段 <`EPISODE_MIN_SEC` 并回前集，受
   `EPISODE_MAX_COUNT` 约束）；
-- 仅当**单个事件自身**超出硬上限时，才在该事件内部先按节拍边界、
-  再按 `find_legal_split` 合法句末边界切分后装箱；
+- 巨型事件先拆为可装箱单元；普通装箱失败时，在合法节拍边界重排分集窗口，
+  保留跨镜声音身份及交接与后续放置的同集约束；
 - 产出的每集事件切片均通过 `plan_from_view` 同源投影为独立可执行的 `sub_plan`。
 """
 from __future__ import annotations
@@ -362,6 +362,25 @@ def _episode_mentioned_fatal_victims(
     ]
 
 
+def split_speech_need_ms(pieces):
+    """Use the same per-window upward rounding as V2 production admission."""
+    return sum(max(1, math.ceil(float(_estimate_duration(piece)) * 1000)) for piece in pieces)
+
+
+def _packing_voice_map(voice_map, protected):
+    # Derived on a local copy only. Never accept a caller-supplied duration.
+    result = {}
+    for key, row in voice_map.items():
+        unit = dict(row)
+        unit.pop("_split_speech_ms", None)
+        if key in protected:
+            unit["_split_speech_ms"] = split_speech_need_ms(
+                unit["text"][a:b] for a, b in protected[key]
+            )
+        result[key] = unit
+    return result
+
+
 def _estimate_beat_cost(
     beat: dict,
     voice_map: dict[tuple[str, str], dict],
@@ -374,7 +393,8 @@ def _estimate_beat_cost(
     if kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION) and (kind, uid) in voice_map:
         text = str(voice_map[(kind, uid)].get("text") or "")
         raw_voice = float(_estimate_duration(text)) if text.strip() else float(MIN_SHOT_DURATION)
-        voice_sec = round(raw_voice, 3)
+        split_ms = voice_map[(kind, uid)].get("_split_speech_ms")
+        voice_sec = split_ms / 1000 if split_ms is not None else round(raw_voice, 3)
         visual_sec = DEFAULT_VOICE_LEAD_SEC
         voice_kind = "dialogue" if kind == pc.KIND_DIALOGUE else "narration"
     else:
@@ -550,6 +570,41 @@ def _protected_cross_shot_voices(plan: dict, voice_map: dict) -> dict:
         if spans:
             protected[key] = spans
     return protected
+
+
+def _handoff_groups(plan, beats):
+    """Parent beat identities that must survive together, including lone handoffs."""
+    goals = plan.get("required_handoffs", [])
+    if not isinstance(goals, list):
+        raise ValueError("Invalid required_handoffs")
+    groups = []
+    for goal in goals:
+        if not isinstance(goal, dict):
+            raise ValueError("Invalid required_handoffs")
+        refs = [goal]
+        if "allow_followup_placement" in goal:
+            refs.append(goal["allow_followup_placement"])
+        group = set()
+        for row in refs:
+            index = row.get("beat_ref") if isinstance(row, dict) else None
+            if type(index) is not int or not 1 <= index <= len(beats):
+                raise ValueError(f"Missing or split handoff beat: {index}")
+            group.add(beats[index - 1]["uid"])
+        groups.append(group)
+    return groups
+
+
+def _beat_partition_valid(bins, handoffs):
+    missing = set().union(*handoffs)
+    for group in bins:
+        uids = {beat["uid"] for unit in group for beat in unit["beats"]}
+        missing.difference_update(uids)
+        if not uids:
+            return False
+        for required in handoffs:
+            if required & uids and not required <= uids:
+                return False
+    return not missing
 
 
 def _split_long_beat(
@@ -860,6 +915,201 @@ def _pack_with_dialogue(units, hard_max_sec):
     return bins[::-1]
 
 
+def _ordered_cost_windows(costs, event_ids, dialogue_counts, *, hard_max_sec,
+                          max_count, require_dialogue=False, forbidden_cuts=(),
+                          boundary_sec=0.0, has_beat=None):
+    """Exact minimum-count contiguous partition; never reorder or divide atoms."""
+    n = len(costs)
+    if not n:
+        return []
+    blocked = set(forbidden_cuts)
+    count = [0] + [n + 1] * n
+    predecessor = {}
+    for end in range(1, n + 1):
+        if end in blocked:
+            continue
+        sec = 0.0
+        dialogue = 0
+        nonempty = has_beat is None
+        for start in range(end - 1, -1, -1):
+            sec += float(costs[start])
+            if start == end - 1 or event_ids[start] != event_ids[start + 1]:
+                sec += boundary_sec
+            if sec > hard_max_sec + 1e-6:
+                break
+            dialogue += dialogue_counts[start]
+            nonempty = nonempty or has_beat[start]
+            if not nonempty or start in blocked or (require_dialogue and not dialogue):
+                continue
+            if count[start] + 1 < count[end]:
+                count[end] = count[start] + 1
+                predecessor[end] = start
+    if n not in predecessor or count[n] > max_count:
+        return None
+    windows = []
+    end = n
+    while end:
+        start = predecessor[end]
+        windows.append((start, end))
+        end = start
+    return windows[::-1]
+
+
+def diagnose_stage1_episode_pressure(data, voice_metric, cfg):
+    """Voice-only evidence before Stage2; unknown visual layout is not a no-go proof."""
+    voice_metric = voice_metric if isinstance(voice_metric, dict) else {}
+    data = data if isinstance(data, dict) else {}
+    units = list(voice_metric.get("units") or ())
+    hard = float(cfg["hard_max_sec"])
+    max_count = int(cfg["max_count"])
+    costs = [float(row["duration_sec"]) for row in units]
+    events = [str(row["event_id"]) for row in units]
+    dialogue = [int(row["delivery"] == "spoken") for row in units]
+    first = next((i for i, flag in enumerate(dialogue) if flag), None)
+    current = longest = 0.0
+    for sec, flag in zip(costs, dialogue):
+        current = 0.0 if flag else current + sec
+        longest = max(longest, current)
+    windows = _ordered_cost_windows(
+        costs, events, dialogue, hard_max_sec=hard, max_count=max_count,
+    )
+    dialogue_windows = _ordered_cost_windows(
+        costs, events, dialogue, hard_max_sec=hard, max_count=max_count,
+        require_dialogue=True,
+    )
+    visual_ids = [str(req.get("id") or "") for fact in data.get("facts") or ()
+                  if isinstance(fact, dict) for req in fact.get("requirements") or ()
+                  if isinstance(req, dict) and req.get("delivery") == "visual"]
+    complete = bool(voice_metric.get("complete_obligations")
+                    and not voice_metric.get("failed_groups"))
+    warnings = []
+    before = sum(costs[:first]) if first is not None else None
+    through = before + costs[first] if first is not None else None
+    if first is None:
+        warnings.append("no_observed_direct_dialogue")
+    elif through > hard + 1e-6:
+        warnings.append("first_dialogue_after_single_episode_voice_cap")
+    if longest > hard + 1e-6:
+        warnings.append("long_consecutive_non_dialogue")
+    if windows is None:
+        warnings.append("voice_only_windows_unavailable")
+    if dialogue_windows is None:
+        warnings.append("voice_only_dialogue_windows_unavailable")
+    if not complete:
+        warnings.append("partial_voice_evidence")
+    def _receipt(parts):
+        if parts is None:
+            return None
+        return [{"unit_indices": [a + 1, b], "voice_sec": round(sum(costs[a:b]), 3),
+                 "dialogue_count": sum(dialogue[a:b])} for a, b in parts]
+    return {
+        "basis": "stage1_observed_voice_only",
+        "complete_voice_evidence": complete,
+        "stage2_layout_known": False,
+        "hard_reject": False,
+        "hard_max_sec": hard, "max_count": max_count,
+        "voice_sec": round(sum(costs), 3),
+        "failed_voice_sec": float(voice_metric.get("failed_sec") or 0.0),
+        "voice_before_first_dialogue_sec": round(before, 3) if before is not None else None,
+        "voice_through_first_dialogue_sec": round(through, 3) if through is not None else None,
+        "longest_non_dialogue_sec": round(longest, 3),
+        "visual_requirement_ids": visual_ids,
+        "visual_cost_sec": None,
+        "visual_obligation_cost_scenario_sec": round(len(visual_ids) * DEFAULT_VISUAL_BEAT_SEC, 3),
+        "event_boundary_cost_sec": None,
+        "event_boundary_cost_scenario_sec": round(len(set(events)) * DEFAULT_EVENT_BOUNDARY_SEC, 3),
+        "typical_visual_beat_sec": DEFAULT_VISUAL_BEAT_SEC,
+        "typical_voice_lead_sec": DEFAULT_VOICE_LEAD_SEC,
+        "typical_event_boundary_sec": DEFAULT_EVENT_BOUNDARY_SEC,
+        "protected_voice_unit_indices": [i + 1 for i, row in enumerate(units) if row.get("cross_shot")],
+        "voice_only_windows": _receipt(windows),
+        "voice_only_dialogue_windows": _receipt(dialogue_windows),
+        "warnings": warnings,
+    }
+
+
+def _repack_beat_windows(units, voice_map, *, hard_max_sec, max_count,
+                         require_dialogue, visual_beat_sec, protected_keys, handoffs=()):
+    """A fallback only: all existing beat atoms survive in their original order."""
+    atoms = []
+    for unit in units:
+        beats = unit["beats"]
+        local_map = dict(voice_map)
+        local_map.update(unit.get("split_voice_units") or {})
+        if not beats:
+            atoms.append((unit, None, None, 0.0, 0))
+        for beat in beats:
+            ref = beat.get("voice_ref") or {}
+            key = (str(ref.get("kind") or ""), str(ref.get("uid") or ""))
+            split_unit = (unit.get("split_voice_units") or {}).get(key)
+            split_part = ({"voice_kind": key[0], "voice_unit": split_unit}
+                          if split_unit is not None else None)
+            cost = _estimate_beat_cost(beat, local_map, visual_beat_sec=visual_beat_sec)
+            atoms.append((unit, beat, split_part, cost["est_sec"], int(cost["kind"] == "dialogue")))
+    positions = {}
+    for idx, (_unit, beat, _part, _cost, _dlg) in enumerate(atoms):
+        for key in _protected_refs_in_beats([beat] if beat is not None else [], protected_keys):
+            positions.setdefault(key, []).append(idx)
+    forbidden = {cut for indices in positions.values()
+                 for cut in range(min(indices) + 1, max(indices) + 1)}
+    if handoffs:
+        beat_pos = {beat["uid"]: idx for idx, (_unit, beat, *_) in enumerate(atoms) if beat is not None}
+        for required in handoffs:
+            if not required <= beat_pos.keys():
+                return None
+            indices = [beat_pos[uid] for uid in required]
+            forbidden.update(range(min(indices) + 1, max(indices) + 1))
+    ranges = _ordered_cost_windows(
+        [atom[3] for atom in atoms], [atom[0]["event_index"] for atom in atoms],
+        [atom[4] for atom in atoms], hard_max_sec=hard_max_sec, max_count=max_count,
+        require_dialogue=require_dialogue, forbidden_cuts=forbidden,
+        boundary_sec=DEFAULT_EVENT_BOUNDARY_SEC, has_beat=[atom[1] is not None for atom in atoms],
+    )
+    if ranges is None:
+        return None
+    event_episodes = {}
+    for i, (start, end) in enumerate(ranges):
+        for unit, _beat, _part, _cost, _dlg in atoms[start:end]:
+            event_episodes.setdefault(unit["event_index"], set()).add(i)
+    bins = []
+    for start, end in ranges:
+        group = []
+        idx = start
+        while idx < end:
+            unit = atoms[idx][0]
+            stop = idx + 1
+            while stop < end and atoms[stop][0]["event_index"] == unit["event_index"]:
+                stop += 1
+            items = [{"beat": copy.deepcopy(beat), "split_part": part}
+                     for _u, beat, part, _cost, _dlg in atoms[idx:stop] if beat is not None]
+            group.append(_make_pack_unit(
+                unit["event_index"], unit["event_summary"], items, voice_map,
+                visual_beat_sec=visual_beat_sec,
+                boundary_overhead_sec=DEFAULT_EVENT_BOUNDARY_SEC,
+                split_origin=(len(event_episodes[unit["event_index"]]) > 1
+                              or any(a[0]["split_origin"] for a in atoms[idx:stop])),
+            ))
+            idx = stop
+        bins.append(group)
+    return bins
+
+
+def _valid_episode_bins(bins, *, hard_max_sec, max_count, require_dialogue, protected_keys, handoffs=()):
+    if not bins or len(bins) > max_count or not _beat_partition_valid(bins, handoffs):
+        return False
+    seen = set()
+    for group in bins:
+        seconds, dialogue = _bin_stats(group)
+        if seconds > hard_max_sec + 1e-6 or (require_dialogue and not dialogue):
+            return False
+        keys = {key for unit in group
+                for key in _protected_refs_in_beats(unit.get("beats"), protected_keys)}
+        if seen & keys:
+            return False
+        seen.update(keys)
+    return True
+
+
 def plan_episodes(
     novel_text: str,
     outline_plan: dict,
@@ -909,11 +1159,11 @@ def plan_episodes(
         raise ValueError("outline_plan 缺少 events 或 beats，无法按事件边界分集")
 
     voice_map = _voice_unit_map(view)
+    handoffs = _handoff_groups(outline_plan, beats)
     protected = _protected_cross_shot_voices(outline_plan, voice_map)
+    voice_map = _packing_voice_map(voice_map, protected)
     for key in protected:
-        unit = voice_map.get(key) or {}
-        unit_text = str(unit.get("text") or "")
-        whole_sec = float(_estimate_duration(unit_text)) if unit_text else 0.0
+        whole_sec = voice_map[key]["_split_speech_ms"] / 1000
         if whole_sec > h_sec + 1e-6:
             raise ValueError(
                 f"cross_shot_voice_exceeds_hard_limit: 跨镜声音单元 {key[1]} 整条估时 "
@@ -973,12 +1223,42 @@ def plan_episodes(
         )
         split_reason = "event_boundary_bin_pack"
 
-    if (require_dialogue and outline_plan.get("evidence_locked") is True
-            and any(not _bin_stats(group)[1] for group in bins)):
-        bins = _pack_with_dialogue(event_units, h_sec)
-        over_cap = len(bins) > m_cnt
-        split_reason = "dialogue_boundary_repack"
+    strict_dialogue = require_dialogue and outline_plan.get("evidence_locked") is True
+    dialogue_error = None
+    if strict_dialogue and any(not _bin_stats(group)[1] for group in bins):
+        try:
+            bins = _pack_with_dialogue(event_units, h_sec)
+            over_cap = len(bins) > m_cnt
+            split_reason = "dialogue_boundary_repack"
+        except ValueError as exc:
+            dialogue_error = exc
 
+    if not _valid_episode_bins(
+        bins, hard_max_sec=h_sec, max_count=m_cnt,
+        require_dialogue=strict_dialogue, protected_keys=protected, handoffs=handoffs,
+    ):
+        recovered = _repack_beat_windows(
+            event_units, voice_map, hard_max_sec=h_sec, max_count=m_cnt,
+            require_dialogue=strict_dialogue, visual_beat_sec=visual_beat_sec,
+            protected_keys=protected, handoffs=handoffs,
+        )
+        if recovered is not None and _valid_episode_bins(
+            recovered, hard_max_sec=h_sec, max_count=m_cnt,
+            require_dialogue=strict_dialogue, protected_keys=protected, handoffs=handoffs,
+        ):
+            bins, over_cap = recovered, False
+            split_reason = "event_internal_beat_repack"
+            dialogue_error = None
+    if dialogue_error is not None:
+        raise dialogue_error
+    if not _beat_partition_valid(bins, handoffs):
+        raise ValueError("Empty episode or handoff and follow-up placement cross an episode boundary")
+
+    # Repacking can introduce event boundaries; total reflects the actual windows.
+    if split_reason == "event_internal_beat_repack":
+        total_est = round(sum(_bin_stats(group)[0] for group in bins), 2)
+        total_voice = round(sum(float(u["voice_sec"]) for group in bins for u in group), 2)
+        total_visual = round(sum(float(u["visual_sec"]) for group in bins for u in group), 2)
     if protected:
         seen_episodes: dict[tuple[str, str], list[int]] = {}
         for ep_idx, group in enumerate(bins, 1):
@@ -1290,6 +1570,10 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
     require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
     buckets = _assign_beats_to_events(events, beats, causal_chain=candidate_plan.get("causal_chain"))
     essential_uids = _diagnose_essential_beat_uids(candidate_plan, view, voice_map)
+    handoffs = _handoff_groups(candidate_plan, beats)
+    essential_uids.update(uid for group in handoffs for uid in group)
+    protected = _protected_cross_shot_voices(candidate_plan, voice_map)
+    voice_map = _packing_voice_map(voice_map, protected)
 
     redundant_counts: dict[int, int] = {}
     redundant_beats: list[dict] = []
@@ -1327,6 +1611,7 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
                 ei, ev_summary, kept, voice_map,
                 target_cap=c_sec, hard_max=h_sec,
                 visual_beat_sec=visual_beat_sec,
+                protected_keys=protected,
             ))
         else:
             minimal_units.append(whole)
@@ -1351,20 +1636,37 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
         return bins, over_cap
 
     minimal_bins, minimal_over = _pack_units(minimal_units)
+    strict_dialogue = require_dialogue and candidate_plan.get("evidence_locked") is True
+    if not _valid_episode_bins(
+        minimal_bins, hard_max_sec=h_sec, max_count=m_cnt,
+        require_dialogue=strict_dialogue, protected_keys=protected, handoffs=handoffs,
+    ):
+        recovered = _repack_beat_windows(
+            minimal_units, voice_map, hard_max_sec=h_sec, max_count=m_cnt,
+            require_dialogue=strict_dialogue, visual_beat_sec=visual_beat_sec,
+            protected_keys=protected, handoffs=handoffs,
+        )
+        if recovered is not None and _valid_episode_bins(
+            recovered, hard_max_sec=h_sec, max_count=m_cnt,
+            require_dialogue=strict_dialogue, protected_keys=protected, handoffs=handoffs,
+        ):
+            minimal_bins, minimal_over = recovered, False
+            minimal_units = [unit for group in recovered for unit in group]
     voice_only_bins, _voice_over = _pack_units(voice_only_units)
-    max_unit_est = max([0.0] + [float(u.get("est_sec") or 0.0) for u in minimal_units])
-    fits_minimal = (len(minimal_bins) <= m_cnt) and (not minimal_over) and (max_unit_est <= h_sec + 1e-6)
+    fits_minimal = not minimal_over and _valid_episode_bins(
+        minimal_bins, hard_max_sec=h_sec, max_count=m_cnt,
+        require_dialogue=strict_dialogue, protected_keys=protected, handoffs=handoffs,
+    )
     owner = "stage2" if fits_minimal else "stage1"
     code = "stage2_episode_capacity_overflow" if owner == "stage2" else "stage1_episode_capacity_overflow"
     minimal_total = round(sum(float(u.get("est_sec") or 0.0) for u in minimal_units), 3)
-    required_reduction = max(0.0, minimal_total - m_cnt * h_sec, max_unit_est - h_sec)
-    if len(minimal_bins) > m_cnt and len(minimal_units) > 1:
-        pair_sums = [
-            float(minimal_units[i].get("est_sec") or 0.0) + float(minimal_units[i + 1].get("est_sec") or 0.0)
-            for i in range(len(minimal_units) - 1)
-        ]
-        if pair_sums:
-            required_reduction = max(required_reduction, min(pair_sums) - h_sec)
+    # The retained beats and one boundary per event are invariant under
+    # repacking. A greedy event pair or a repeated boundary is not a floor.
+    repeated_boundary_sec = DEFAULT_EVENT_BOUNDARY_SEC * (
+        len(minimal_units) - len({unit["event_index"] for unit in minimal_units})
+    )
+    retained_floor = round(minimal_total - repeated_boundary_sec, 3)
+    required_reduction = max(0.0, retained_floor - m_cnt * h_sec)
     pressure_events = _diagnose_pressure_events(candidate_plan, view, buckets, events, minimal_units)
     return {
         "overflow": True,
@@ -1381,6 +1683,7 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
         "minimal_bins": len(minimal_bins),
         "voice_only_bins": len(voice_only_bins),
         "minimal_total_sec": minimal_total,
+        "retained_beat_floor_sec": retained_floor,
         "voice_only_sec": voice_only_sec,
         "excess_episodes": max(1, len(minimal_bins) - m_cnt) if owner == "stage1" else max(1, len(episodes) - m_cnt),
         "required_reduction_sec": round(max(0.0, required_reduction), 3),

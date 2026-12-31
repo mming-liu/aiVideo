@@ -3614,6 +3614,25 @@ def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complet
     }
 
 
+def _attach_episode_pressure(result, data) -> None:
+    """Expose Stage1 packability pressure without converting estimates to a hard gate."""
+    from shared.config import episode_split_enabled, episode_split_settings
+    if not episode_split_enabled():
+        return
+    metric = result.get("voice_metric")
+    budget = (result.get("budget_watermark") or {}).get("budget_sec")
+    if not isinstance(metric, dict) or budget is None:
+        return
+    cfg = episode_split_settings()
+    if float(budget) <= float(cfg["hard_max_sec"]) + 1e-6:
+        return
+    from step01_script_gen.episode_split import diagnose_stage1_episode_pressure
+
+    pressure = diagnose_stage1_episode_pressure(data, metric, cfg)
+    result["episode_pressure"] = pressure
+    result["coverage"]["episode_pressure"] = pressure
+
+
 def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
                      timing_failed=(), raw_data=None, catalog=None,
                      budget_watermark=None, voice_metric=None,
@@ -3656,6 +3675,7 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
         result["budget_adjudication"] = budget_adjudication
     if catalog is not None:
         result["selection_catalog"] = catalog
+    _attach_episode_pressure(result, data)
     return result
 
 
@@ -4229,6 +4249,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     }
     if catalog is not None:
         result["selection_catalog"] = catalog
+    _attach_episode_pressure(result, data)
     return result
 
 

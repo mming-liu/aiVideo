@@ -101,7 +101,9 @@ def _tier3_payload():
 
 def test_c2_1_tier2_stage2_overflow_blocked_then_trimmed_plan_passes(chat_env, monkeypatch):
     monkeypatch.delenv(route.ENV, raising=False)
-    novel, stage1, heavy_stage2 = _capacity_payload([34, 34, 34, 34, 34])
+    # WP3: 34 per event has a valid internal-boundary packing; 44 genuinely
+    # exceeds four episodes even after legal beat-boundary repacking.
+    novel, stage1, heavy_stage2 = _capacity_payload([44, 44, 44, 44, 44])
     svc = _Svc([stage1, heavy_stage2, heavy_stage2])
     res = lw.generate_lightweight_outline_result(novel, service=svc, budget_max=BUDGET)
     assert res["executable"] is False
@@ -137,6 +139,12 @@ def test_c2_1_tier2_stage2_overflow_blocked_then_trimmed_plan_passes(chat_env, m
 
 def test_c2_1_tier3_stage1_voice_pressure_attributed_without_deleting_obligations(chat_env, monkeypatch):
     monkeypatch.delenv(route.ENV, raising=False)
+    # Deliberately tighter fixture capacity (not production limits): the original
+    # five-event case fits after WP3's actual beat-boundary repack.
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "120")
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "140")
+    monkeypatch.setenv("EPISODE_MAX_COUNT", "3")
+    chat_env = es.episode_split_settings()
     novel, stage1, stage2 = _tier3_payload()
     svc = _Svc([stage1, stage2])
     res = lw.generate_lightweight_outline_result(novel, service=svc, budget_max=BUDGET)
@@ -158,7 +166,7 @@ def test_c2_1_tier3_stage1_voice_pressure_attributed_without_deleting_obligation
         "replace_affected_facts", "resplit_affected_requirements", "refine_affected_picks",
     }
     diag = res["revision"]["episode_capacity"]
-    assert diag["owner"] == "stage1" and diag["minimal_bins"] == 5 > chat_env["max_count"]
+    assert diag["owner"] == "stage1" and diag["minimal_bins"] > chat_env["max_count"]
     assert diag["redundant_silent_beat_count"] == 0
     # Stage 1 itself was valid: capacity pressure belongs to Stage 2 terminal attribution.
     assert len(stage1["facts"]) == 50
@@ -864,7 +872,7 @@ def _route_capacity_payload(k_counts):
 
 
 def test_c2_1_route_a_tier2_stage2_overflow_blocked_then_trimmed_passes(chat_env):
-    novel, stage1, heavy = _route_capacity_payload([34, 34, 34, 34, 34])
+    novel, stage1, heavy = _route_capacity_payload([44, 44, 44, 44, 44])
     svc = _Svc([stage1, heavy, heavy])
     res = lw.generate_lightweight_outline_result(novel, service=svc, budget_max=BUDGET)
     assert res["executable"] is False
@@ -930,7 +938,11 @@ def _route_tier3_payload():
     return novel, stage1, stage2
 
 
-def test_c2_1_route_a_tier3_stage1_pressure_minimal_prefix_stable_refs(chat_env):
+def test_c2_1_route_a_tier3_stage1_pressure_minimal_prefix_stable_refs(chat_env, monkeypatch):
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "120")
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "140")
+    monkeypatch.setenv("EPISODE_MAX_COUNT", "3")
+    chat_env = es.episode_split_settings()
     novel, stage1, stage2 = _route_tier3_payload()
     svc = _Svc([stage1, stage2])
     res = lw.generate_lightweight_outline_result(novel, service=svc, budget_max=BUDGET)
@@ -1016,3 +1028,32 @@ def test_p2_1_local_rejection_notice_protects_attacked_fact(chat_env):
     assert "F1" in notice["protected_deps"]["protected_fact_ids"]
     assert "F1" not in notice["stable_refs"]["fact_ids"]
     assert notice["stable_refs"]["fact_ids"] == ["F3"]
+
+
+@pytest.mark.parametrize("voice_route,heavy", [(False, True), (True, True), (False, False), (True, False)])
+def test_wp3_previous_false_capacity_failure_recovers_actual_admitted_episodes(
+    chat_env, monkeypatch, voice_route, heavy,
+):
+    """Old event-only negatives become verified positives, not weakened gates."""
+    monkeypatch.setenv(route.ENV, "1" if voice_route else "0")
+    if heavy:
+        factory = _route_capacity_payload if voice_route else _capacity_payload
+        novel, stage1, stage2 = factory([34] * 5)
+    else:
+        factory = _route_tier3_payload if voice_route else _tier3_payload
+        novel, stage1, stage2 = factory()
+    res = lw.generate_lightweight_outline_result(
+        novel, service=_Svc([stage1, stage2]), budget_max=BUDGET,
+    )
+    assert res["executable"] is True, res.get("failure")
+    schedule, subplans = episodes.prepare_episodes(
+        res["plan"], novel, {"book_index": 1, "book_name": "匿名观测卷", "chapter_index": 1}, "",
+    )
+    assert schedule["split_reason"] == "event_internal_beat_repack"
+    assert 1 <= len(subplans) == schedule["episode_count"] <= chat_env["max_count"]
+    assert sum(ep["beat_count"] for ep in schedule["episodes"]) == len(stage2["shot_beats"])
+    assert sum(ep["dialogue_count"] for ep in schedule["episodes"]) == (5 if heavy else 50)
+    for ep, sub in zip(schedule["episodes"], subplans):
+        assert ep["est_sec"] <= chat_env["hard_max_sec"]
+        assert ep["dialogue_count"] > 0
+        assert production.admit_production_plan(sub, novel)["admitted"] is True

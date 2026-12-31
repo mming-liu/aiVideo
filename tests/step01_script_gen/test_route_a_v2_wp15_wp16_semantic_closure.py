@@ -955,8 +955,13 @@ def test_f5_callable_review_does_not_reserve_llm_review_budget(env):
     }
 
 
-def test_f5_review_off_stage1_capacity_overflow_keeps_immediate_stop_contract(capacity_env):
-    """P2: with semantic review off, Stage 2 stage1-owned overflow stops immediately (existing contract)."""
+def test_f5_review_off_stage1_capacity_overflow_keeps_immediate_stop_contract(capacity_env, monkeypatch):
+    """P2: genuine stage1-owned overflow still stops immediately with review off."""
+    # WP3 legally repacks the original fixture into three episodes at 170s.
+    # A tighter synthetic 3 x 140s capacity retains the actual overflow witness.
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "120")
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "140")
+    monkeypatch.setenv("EPISODE_MAX_COUNT", "3")
     novel, stage1, stage2 = _route_tier3_payload()
     svc = _Svc([stage1, stage2])
     res = lw.generate_lightweight_outline_result(novel, service=svc, budget_max=BUDGET)

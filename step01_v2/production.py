@@ -258,7 +258,7 @@ class _BudgetedTextService:
         return getattr(self._ensure_inner(), name)
 
 
-def validate_plan_executability(plan_bundle: dict) -> list[dict]:
+def validate_plan_executability(plan_bundle: dict, *, episode_ceiling_sec=None) -> list[dict]:
     """Generic pre-Author executability check on frozen plan beats & voice carriers (R9-B1-1)."""
     problems: list[dict] = []
     beats = list(plan_bundle.get("beats") or [])
@@ -314,6 +314,8 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
             })
     budget = plan_voice_floor_budget(plan_bundle)
     ceiling_ms = int(budget["chapter_ceiling_ms"])
+    if episode_ceiling_sec is not None:
+        ceiling_ms = min(ceiling_ms, int(episode_ceiling_sec * 1000))
     if ceiling_ms > 0:
         if budget["speech_need_ms"] > ceiling_ms:
             problems.append({
@@ -399,10 +401,12 @@ def plan_voice_floor_budget(plan_bundle: dict) -> dict:
                 else [max(1, int(ceil(float(_estimate_duration(pieces[0]) or 0.0) * 1000)))]
             )
         else:
-            need_parts = [
-                max(1, int(ceil(float(_estimate_duration(piece) or 0.0) * 1000)))
-                for piece in pieces
-            ]
+            from step01_script_gen.episode_split import split_speech_need_ms
+
+            voice_count += 1
+            window_count += len(pieces)
+            speech_need_ms += split_speech_need_ms(pieces)
+            continue
         if not need_parts:
             continue
         voice_count += 1
@@ -505,6 +509,15 @@ def admit_production_plan(
     from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
 
     planning = {} if chapter_budget_sec is None else {"budget_max": chapter_budget_sec}
+    episode_context = frozen_plan.get("episode_context")
+    if chapter_budget_sec is None and isinstance(episode_context, dict):
+        index, count = episode_context.get("episode_index"), episode_context.get("episode_count")
+        if type(index) is int and type(count) is int and 1 <= index <= count and count > 1:
+            # A child is authored under the validated episode hard cap, not the
+            # parent chapter budget or an unrelated default planning duration.
+            from step01_script_gen.episode_split import compute_episode_duration_bounds
+
+            planning["budget_max"] = compute_episode_duration_bounds()["DURATION_MAX_SEC"]
     # Route A plans carry an evidence lock: honor `evidence_locked=True` only
     # after re-verifying the route marker and verbatim coverage from the plan.
     def _raise_admission_error(prefix: str, probs: list[dict]) -> None:
@@ -546,7 +559,7 @@ def admit_production_plan(
     if chapter_budget_sec is not None:
         bundle["admitted"] = False
         return bundle
-    exec_problems = validate_plan_executability(bundle)
+    exec_problems = validate_plan_executability(bundle, episode_ceiling_sec=planning.get("budget_max"))
     if exec_problems:
         raise ValueError(f"Frozen plan failed executability gate: {exec_problems}")
     bundle["executability_problems"] = []

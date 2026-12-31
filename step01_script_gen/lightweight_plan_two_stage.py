@@ -2669,16 +2669,20 @@ def _episode_capacity_problems(candidate: dict, novel_text: str, budget_max: flo
         f"{ev.get('event_id')} {ev.get('voice_sec'):.1f}s facts={','.join(ev.get('fact_ids') or ()) or '-'}"
         for ev in pressure[:4]
     )
+    target_reduction = float(diag.get("required_reduction_sec") or 0.0)
+    reduction_note = (
+        f"保留现有必要节拍时，合计估时至少超出 {target_reduction:.3f}s。"
+        if target_reduction > 0 else "总量未证明超限，请核对合法窗口和切点。"
+    )
     reason = (
-        f"实际分集容量超限且压缩 Stage 2 冗余静默拍后仍必然超出：{diag.get('episode_count')} 集 > 上限 "
+        f"当前锁定声音与必要视觉的分集容量超限，移除可证明冗余静默拍后仍未找到合法分集：{diag.get('episode_count')} 集 > 上限 "
         f"{diag.get('max_count')} 集，最小基线 {diag.get('minimal_bins')} 集；{episodes_brief}。"
-        f"需在受影响事实义务内压缩约 {diag.get('required_reduction_sec'):.1f}s，"
+        f"{reduction_note}"
         f"声音贡献最高事件：{pressure_brief or '无'}。请精炼受影响事实义务与选材，保留全部关键信息与人物归属。"
     )
     fact_ids = []
     requirement_ids = []
     event_ids = []
-    target_reduction = float(diag.get("required_reduction_sec") or 0.0)
     accumulated = 0.0
     for ev in pressure:
         if ev.get("event_id") and ev["event_id"] not in event_ids:
@@ -2877,10 +2881,35 @@ def _planb_authorized_voice_records(plan: dict, cap: float | None = None) -> dic
             return None
         return rows[index - 1]
 
-    ordered = sorted(
-        [unit for unit in units if isinstance(unit, dict)],
-        key=lambda unit: str(unit.get("delivery") or "") != "spoken",
-    )
+    # Children retain the full parent lock but renumber D/N locally. Project
+    # by the frozen beat mounts before comparing local rows, never by text.
+    ordered = [unit for unit in units if isinstance(unit, dict)]
+    if "episode_context" in plan:
+        scope = plan["episode_context"]
+        stage2 = contract.get("stage2")
+        selected = scope.get("parent_beats") if isinstance(scope, dict) else None
+        beats = stage2.get("shot_beats") if isinstance(stage2, dict) else None
+        if not isinstance(selected, list) or not isinstance(beats, list):
+            return {}
+        mounts = {f"b{i:02d}": beat for i, beat in enumerate(beats, 1)}
+        if not selected or selected != [key for key in mounts if key in selected]:
+            return {}
+        by_voice = {f"V{i}": u for i, u in enumerate(ordered, 1)}
+        if any(u.get("sequence") != i for i, u in enumerate(ordered, 1)):
+            return {}
+        if len({str(u.get("unit_uid")) for u in ordered}) != len(ordered):
+            return {}
+        ordered = []
+        for key in selected:
+            beat = mounts[key]
+            if not isinstance(beat, dict):
+                return {}
+            ref = beat.get("voice_id")
+            if ref:
+                if not isinstance(ref, str) or ref not in by_voice:
+                    return {}
+                ordered.append(by_voice.pop(ref))
+
     spoken_units = [
         unit for unit in ordered if str(unit.get("delivery") or "") == "spoken"
     ]
@@ -4874,6 +4903,10 @@ def _run_voice_route_two_stage_plan(
         if gate_summary:
             res["revision"]["component_summary"] = gate_summary
             locked_snapshot["component_summary"] = gate_summary
+        pressure = gate.get("episode_pressure")
+        if pressure:
+            res["revision"]["episode_pressure"] = pressure
+            locked_snapshot["episode_pressure"] = pressure
         if prepared is not None:
             _cap_active, _cap_cfg = _episode_capacity_active(budget_max)
             try:
@@ -6811,6 +6844,10 @@ def _run_two_stage_legacy_plan(
         if gate_summary:
             res["revision"]["component_summary"] = gate_summary
             locked_snapshot["component_summary"] = gate_summary
+        pressure = gate.get("episode_pressure")
+        if pressure:
+            res["revision"]["episode_pressure"] = pressure
+            locked_snapshot["episode_pressure"] = pressure
 
     if voice_route and prepared is not None:
         _cap_active, _cap_cfg = _episode_capacity_active(budget_max)

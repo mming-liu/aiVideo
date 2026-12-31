@@ -632,5 +632,19 @@ def test_v2_handoffs_project_only_to_owner_episode(isolated_env, monkeypatch):
     with pytest.raises(ValueError, match="speech changed"):
         episodes.verify_partition(plan, schedule, altered)
     goal["beat_ref"] = start - 1
+    # The original cut still fails placement. A fresh schedule can now move it.
+    with pytest.raises(ValueError, match="cross an episode boundary"):
+        episodes._place_handoffs(plan, schedule, deepcopy(plans))
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "120")
+    recovered, children = episodes.prepare_episodes(plan, novel, args["identity"], "")
+    assert recovered["split_reason"] == "event_internal_beat_repack"
+    owners = [i for i, child in enumerate(children) if child.get("required_handoffs")]
+    owner, = owners
+    uids = recovered["episodes"][owner]["beat_uids"]
+    local, = children[owner]["required_handoffs"]
+    assert uids[local["beat_ref"] - 1] == f"b{start - 1:02d}"
+    assert uids[local["allow_followup_placement"]["beat_ref"] - 1] == f"b{start + 1:02d}"
+    goal["beat_ref"] = 1
+    goal["allow_followup_placement"]["beat_ref"] = len(plan["shot_beats"])
     with pytest.raises(ValueError, match="cross an episode boundary"):
         episodes.prepare_episodes(plan, novel, args["identity"], "")
