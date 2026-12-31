@@ -1807,12 +1807,23 @@ def test_codex_nogo2_p1_2_runtime_envelope_3_2_2_both_schedulers(monkeypatch):
     no_prog_patch = _empty_patch(update_characters=[baseline["characters"][0]])
     # Round 3: legal patch fixing both R23 and R40 -> locks on 3rd Stage 1 call.
     legal_patch = _empty_patch(update_characters=["佃仆"], remove_voice_pick_ids=["R23"])
-    # Semantic review fails after 3rd Stage 1 lock -> MUST NOT issue a 4th Stage 1 call!
+    # Semantic review runs after 3rd Stage 1 lock: a validated finding is kept
+    # (B1) and may use the separate 1-call semantic-revision envelope, while a
+    # malformed review fails closed; neither path may consume the Stage 1 sentinel.
     r40_req = next(
         q for f in baseline["facts"] for q in f["requirements"] if q["id"] == "R40"
     )
     r40_fact = next(f for f in baseline["facts"] if any(q["id"] == "R40" for q in f["requirements"]))
     s, e = menu[r40_req["anchor_id"]]
+    fixed_9a9 = copy.deepcopy(baseline)
+    fixed_9a9["characters"].append("佃仆")
+    fixed_9a9["voice_picks"] = [
+        p for p in fixed_9a9["voice_picks"] if p["requirement_id"] != "R23"
+    ]
+    fixed_prepared = route.diagnose_stage1(
+        fixed_9a9, novel, menu, CAP, BUDGET,
+    )["prepared"]
+    fixed_packet = route.semantic_review_packet(fixed_prepared, novel)
     valid_finding = {
         "findings": [{
             "dimension": "requirement_to_carrier",
@@ -1823,6 +1834,16 @@ def test_codex_nogo2_p1_2_runtime_envelope_3_2_2_both_schedulers(monkeypatch):
             "reason": "核验未通过",
             "suggestion": "补充完整依据",
         }],
+        "narration_proofs": [
+            {
+                "requirement_id": rid,
+                "voice_id": entries[0]["voice_id"],
+                "voice_excerpt": entries[0]["text"],
+                "explanation": "已逐项核对实播覆盖。",
+            }
+            for rid, entries in fixed_packet["narration_checks"].items()
+            if rid != "R40"
+        ],
     }
     malformed_review = "not valid json"
 
@@ -1851,14 +1872,23 @@ def test_codex_nogo2_p1_2_runtime_envelope_3_2_2_both_schedulers(monkeypatch):
                 1 for r in svc_obj.requests
                 if (r.json_schema or {}).get("name") == "voice_lock_beats"
             )
-            assert stage1_calls == lpt.STAGE1_CALL_LIMIT == 3, (label, sched, stage1_calls)
+            env_stage1 = res_obj["revision"]["stage1_envelope"]
+            if label == "valid_finding":
+                # B1 preserves the validated finding; the separate semantic
+                # revision envelope may spend at most its 1 revision call.
+                assert stage1_calls == (
+                    lpt.STAGE1_CALL_LIMIT + lpt.SEMANTIC_REVISION_CALL_LIMIT
+                ) == 4, (label, sched, stage1_calls)
+                assert env_stage1["semantic_revision_used"] == 1
+            else:
+                assert stage1_calls == lpt.STAGE1_CALL_LIMIT == 3, (label, sched, stage1_calls)
+                assert env_stage1["semantic_revision_used"] == 0
+            assert env_stage1["mechanical_used"] <= lpt.STAGE1_CALL_LIMIT
             assert 1 <= review_calls <= lpt.REVIEW_CALL_LIMIT == 2, (label, sched, review_calls)
             assert stage2_calls == 0, (label, sched, stage2_calls)
+            assert len(svc_obj.requests) <= 6, (label, sched, len(svc_obj.requests))
 
     # Also verify runtime REVIEW_CALL_LIMIT=2 and STAGE2_CALL_LIMIT=2 on both schedulers.
-    fixed_9a9 = copy.deepcopy(baseline)
-    fixed_9a9["characters"].append("佃仆")
-    fixed_9a9["voice_picks"] = [p for p in fixed_9a9["voice_picks"] if p["requirement_id"] != "R23"]
     # Review limit: Stage1#1 ok -> Review#1 finding -> Stage1#2 ok -> Review#2 finding -> STOP (<=2 reviews).
     _prod_env(monkeypatch, semantic_review=True)
     rev_answers = [

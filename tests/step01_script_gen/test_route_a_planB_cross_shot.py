@@ -941,7 +941,7 @@ def test_exp3_ch01_28_wrong_speaker_requires_spoken_checks_and_proofs(monkeypatc
     assert not passed["protocol_errors"] and passed["is_legal_empty"]
 
 
-def test_exp3_ch01_106_misaligned_spoken_ranges_reject_wrong_range_proof(monkeypatch, ch01):
+def test_exp3_ch01_106_misaligned_spoken_ranges_accept_text_range_and_reject_outside_text(monkeypatch, ch01):
     monkeypatch.setenv(PLANB_ENV, "1")
     novel = ch01["novel"]
     prepared, unit = _manual_spoken_prepared(
@@ -957,32 +957,47 @@ def test_exp3_ch01_106_misaligned_spoken_ranges_reject_wrong_range_proof(monkeyp
     checks = _spoken_checks(packet)
     entry71 = _check_entry(checks, "R71", text=unit.text, speaker="张十三")
     entry72 = _check_entry(checks, "R72", text=unit.text, speaker="张十三")
-    combined71 = entry71["omitted_before"] + entry71["omitted_after"]
-    combined72 = entry72["omitted_before"] + entry72["omitted_after"]
-    assert combined71.strip(), entry71
-    assert combined72.strip(), entry72
+    # B2: omitted_* is relative to the actual spoken unit span, so the full
+    # spoken quote has no omitted text for either obligation.
+    assert entry71["omitted_before"] == "" and entry71["omitted_after"] == ""
+    assert entry72["omitted_before"] == "" and entry72["omitted_after"] == ""
+    assert entry71["anchor_vs_voice"] == "anchor_inside_voice"
+    assert entry72["anchor_vs_voice"] == "anchor_inside_voice"
     anchor71_text = novel[4672:4721]
     anchor72_text = novel[4721:4756]
     assert anchor71_text + anchor72_text == unit.text
 
-    # P2-1 contract: a spoken proof excerpt must fall inside its
-    # requirement.anchor subrange, not merely somewhere in unit.text.
-    wrong_excerpt = "你们来的正好，去把公子的马车赶到水边来，我和听香姑娘要扶公子马上回城。"
-    assert wrong_excerpt in unit.text
-    assert wrong_excerpt not in anchor71_text
-    assert wrong_excerpt in anchor72_text
-    wrong_range = _spoken_proof(entry71, "R71", excerpt=wrong_excerpt)
-    wrong_outcome = route.evaluate_semantic_review_payload(
+    # B1 S1: spoken proof excerpt only needs to fall inside the actual spoken
+    # unit text, not inside requirement.anchor.
+    in_text_outside_anchor = "你们来的正好，去把公子的马车赶到水边来，我和听香姑娘要扶公子马上回城。"
+    assert in_text_outside_anchor in unit.text
+    assert in_text_outside_anchor not in anchor71_text
+    assert in_text_outside_anchor in anchor72_text
+    accepted = route.evaluate_semantic_review_payload(
         {
             "findings": [],
             "spoken_proofs": [
-                wrong_range,
+                _spoken_proof(entry71, "R71", excerpt=in_text_outside_anchor),
                 _spoken_proof(entry72, "R72", excerpt="去把公子的马车赶到水边来"),
             ],
         },
         prepared, novel_text=novel,
     )
-    assert wrong_outcome["protocol_errors"] and not wrong_outcome["is_legal_empty"]
+    assert not accepted["protocol_errors"] and accepted["is_legal_empty"]
+
+    outside_text = "不在实播里的摘录"
+    assert outside_text not in unit.text
+    rejected_outside = route.evaluate_semantic_review_payload(
+        {
+            "findings": [],
+            "spoken_proofs": [
+                _spoken_proof(entry71, "R71", excerpt=outside_text),
+                _spoken_proof(entry72, "R72", excerpt="去把公子的马车赶到水边来"),
+            ],
+        },
+        prepared, novel_text=novel,
+    )
+    assert rejected_outside["protocol_errors"] and not rejected_outside["is_legal_empty"]
 
     finding = {
         "dimension": "requirement_to_carrier",

@@ -567,19 +567,36 @@ def test_b2_neg6_wrong_speaker_and_misaligned_shared_voice_plus_planb_bounds():
     pkt = route.semantic_review_packet(prepared, novel)
     e1 = pkt["spoken_checks"]["R1"][0]
     e2 = pkt["spoken_checks"]["R2"][0]
-    misaligned = route.evaluate_semantic_review_payload(
+    # B1 S1: both obligations share the same compiled spoken unit text, so a
+    # verbatim excerpt from that actual spoken text is valid evidence even when
+    # it lies outside the requirement's anchor subrange.
+    shared_range = route.evaluate_semantic_review_payload(
         {
             "findings": [],
             "spoken_proofs": [
                 {"requirement_id": "R1", "voice_id": e1["voice_id"],
-                 "voice_excerpt": "账目今夜必须核清", "explanation": "错引后半段"},
+                 "voice_excerpt": "账目今夜必须核清", "explanation": "实播文本内引用"},
                 {"requirement_id": "R2", "voice_id": e2["voice_id"],
                  "voice_excerpt": "账目今夜必须核清", "explanation": "覆盖后半段"},
             ],
         },
         prepared, novel_text=novel,
     )
-    assert misaligned["protocol_errors"] and not misaligned["is_legal_empty"]
+    assert not shared_range["protocol_errors"] and shared_range["is_legal_empty"]
+
+    outside_text = route.evaluate_semantic_review_payload(
+        {
+            "findings": [],
+            "spoken_proofs": [
+                {"requirement_id": "R1", "voice_id": e1["voice_id"],
+                 "voice_excerpt": "陆沉冷声道", "explanation": "实播外摘录"},
+                {"requirement_id": "R2", "voice_id": e2["voice_id"],
+                 "voice_excerpt": "账目今夜必须核清", "explanation": "覆盖后半段"},
+            ],
+        },
+        prepared, novel_text=novel,
+    )
+    assert outside_text["protocol_errors"] and not outside_text["is_legal_empty"]
 
     wrong_speaker = route.evaluate_semantic_review_payload(
         {

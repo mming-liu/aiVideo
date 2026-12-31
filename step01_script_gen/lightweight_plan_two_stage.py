@@ -2720,6 +2720,31 @@ def _tag_problem_owners(problems: list[dict], *, stage1: bool) -> list[dict]:
     return tagged
 
 
+def _raw_findings_list(payload, *, allow_bare_list: bool = True):
+    if isinstance(payload, dict):
+        findings = payload.get("findings")
+        if isinstance(findings, list):
+            return copy.deepcopy(findings)
+        return None
+    if isinstance(payload, (list, tuple)) and allow_bare_list:
+        return copy.deepcopy(list(payload))
+    return None
+
+
+def _semantic_proof_retry_reminder(proof_errors, unconfirmed) -> str:
+    details = []
+    for issue in proof_errors or ():
+        if isinstance(issue, (tuple, list)) and len(issue) >= 3:
+            details.append(f"- {issue[1]} {issue[2]}".strip())
+    if not details and unconfirmed:
+        details.append("- 补齐缺少举证：" + "、".join(sorted(unconfirmed)))
+    return (
+        "\n协议修正提醒：首轮已通过校验的 findings 全部保留，不要重新输出 findings；"
+        "本轮只补下列缺失或未证实的举证（其余多余、重复或已报 finding 的举证会被程序丢弃）：\n"
+        + "\n".join(details[:8])
+    )
+
+
 def _semantic_protocol_reminder(problems) -> str:
     details = []
     for problem in problems or ():
@@ -3242,6 +3267,10 @@ def _run_voice_route_two_stage_plan(
     stage2_try = 0
     failure_states: dict[str, set] = {"stage1": set(), "semantic": set(), "stage2": set()}
     protocol_reminder = ""
+    semantic_normalizations: list[dict] = []
+    semantic_proof_annotations: list[dict] = []
+    deterministic_extensions: list[dict] = []
+    deterministic_extension_rejections: list[dict] = []
     protected_codes = frozenset({
         "local_revision_out_of_scope", "local_revision_fact_deleted",
         "local_revision_protected_mutated", "local_revision_requirement_deleted",
@@ -3316,6 +3345,12 @@ def _run_voice_route_two_stage_plan(
         res["revision"]["stage_calls"] = _stage_calls()
         res["revision"]["review_envelope"] = _review_envelope()
         res["revision"]["stage1_envelope"] = _stage1_envelope()
+        res["revision"]["semantic_review_normalizations"] = list(semantic_normalizations)
+        res["revision"]["semantic_proof_annotations"] = list(semantic_proof_annotations)
+        res["revision"]["deterministic_extensions"] = list(deterministic_extensions)
+        res["revision"]["deterministic_extension_rejections"] = list(
+            deterministic_extension_rejections
+        )
         if stop_evidence:
             res["revision"]["stop_evidence"] = dict(stop_evidence)
         result = _fail(
@@ -3420,6 +3455,52 @@ def _run_voice_route_two_stage_plan(
         if not isinstance(baseline_stage1, dict):
             raise ValueError("baseline missing")
         return list(_evaluate_stage1(baseline_stage1)[2])
+
+    def _apply_deterministic_extensions(issues):
+        nonlocal _data, prepared, _locked_cand, baseline_stage1
+        nonlocal stage1_initial_baseline, baseline_problems, baseline_coverage
+        nonlocal stage1_revision_diffs, stage1_problems, stage1_draft
+        result = vr2.deterministic_finding_extensions(
+            _data, issues, prepared, novel=novel_text, menu=menu,
+            cap=eff_cap, budget=eff_budget,
+            evaluate_candidate=lambda cand: _evaluate_stage1(cand)[2],
+        )
+        if result.get("rejected"):
+            deterministic_extension_rejections.extend(result["rejected"])
+        if not result.get("stage1"):
+            return {"remaining_issues": list(issues), "all_resolved": False, "applied": []}
+        ext_data = result["stage1"]
+        ext_prep, ext_locked, ext_probs, ext_cov = _evaluate_stage1(ext_data)
+        if ext_probs or ext_prep is None or ext_locked is None:
+            deterministic_extension_rejections.extend({
+                "requirement_id": item.get("requirement_id", ""),
+                "fact_id": item.get("fact_id", ""),
+                "reason": "final_extension_validation_failed",
+            } for item in result.get("applied") or ())
+            return {"remaining_issues": list(issues), "all_resolved": False, "applied": []}
+        prev_data = _data if isinstance(_data, dict) else None
+        if stage1_initial_baseline is None and isinstance(prev_data, dict):
+            stage1_initial_baseline = copy.deepcopy(prev_data)
+        deterministic_extensions.extend(result["applied"])
+        _data = ext_data
+        prepared = ext_prep
+        _locked_cand = ext_locked
+        stage1_draft = ext_data
+        stage1_problems = []
+        stage1_revision_diffs = pvr.build_revision_diff_evidence(
+            stage1_initial_baseline or prev_data, ext_data,
+            menu=menu, novel=novel_text,
+        )
+        if pvr.is_protectable_stage1_baseline(ext_data, menu=menu):
+            baseline_stage1 = ext_data
+            baseline_problems = []
+            baseline_coverage = ext_cov
+        remaining = list(result.get("remaining_issues") or ())
+        return {
+            "remaining_issues": remaining,
+            "all_resolved": not remaining,
+            "applied": result["applied"],
+        }
 
     def _state_repeat(scope: str, data_obj, problems, output_text: str = ""):
         sha = pvr.baseline_sha256(data_obj) if isinstance(data_obj, dict) else ""
@@ -4166,6 +4247,8 @@ def _run_voice_route_two_stage_plan(
                     prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
                 )
                 review_round = round_no
+                protocol_reminder = ""
+                retained_findings = None
                 while True:
                     if review_used >= REVIEW_CALL_LIMIT:
                         return _finish_fail(
@@ -4181,10 +4264,21 @@ def _run_voice_route_two_stage_plan(
                             },
                         )
                     raw_findings = semantic_reviewer(packet)
-                    outcome = vr2.evaluate_semantic_review_payload(
-                        raw_findings, prepared, novel_text=novel_text,
-                    )
+                    is_retry_response = retained_findings is not None
+                    if is_retry_response:
+                        outcome = vr2.evaluate_semantic_review_retry_payload(
+                            raw_findings, prepared, novel_text=novel_text,
+                            retained_findings=retained_findings,
+                            allow_bare_list=True,
+                        )
+                        retained_findings = None
+                    else:
+                        outcome = vr2.evaluate_semantic_review_payload(
+                            raw_findings, prepared, novel_text=novel_text,
+                        )
                     if outcome["protocol_errors"]:
+                        if outcome.get("normalizations"):
+                            semantic_normalizations.extend(outcome.get("normalizations") or ())
                         review_protocol_used += 1
                         protocol_problems = _tag_problem_owners(
                             _enrich_problems(
@@ -4208,7 +4302,8 @@ def _run_voice_route_two_stage_plan(
                         _record_archive("stage1_semantic_review", "illegal", "", protocol_problems,
                                         raw_findings if isinstance(raw_findings, dict) else None,
                                         attempt_no=stage1_try, next_action=protocol_next,
-                                        plan_in=packet, record_round=review_round)
+                                        plan_in=packet, record_round=review_round,
+                                        normalizations=outcome.get("normalizations"))
                         if can_retry_protocol:
                             protocol_retry_used += 1
                             protocol_reminder = _semantic_protocol_reminder(protocol_problems)
@@ -4227,8 +4322,94 @@ def _run_voice_route_two_stage_plan(
                                 "stage1_envelope": _stage1_envelope(),
                             },
                         )
+                    proof_errors = list(outcome.get("proof_errors") or ())
+                    unconfirmed = list(outcome.get("unconfirmed_requirement_ids") or ())
+                    can_retry_proof = (
+                        bool(outcome["issues"]) and bool(proof_errors)
+                        and not is_retry_response
+                        and protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                    )
+                    if can_retry_proof:
+                        retained_candidate = _raw_findings_list(raw_findings, allow_bare_list=True)
+                        if retained_candidate:
+                            retained_findings = retained_candidate
+                            semantic_normalizations.extend(outcome.get("normalizations") or ())
+                            proof_problems = _tag_problem_owners(
+                                _enrich_problems(
+                                    [_problem(*issue) for issue in proof_errors], _data,
+                                    menu=menu, novel=novel_text, cap=eff_cap,
+                                ),
+                                stage1=True,
+                            )
+                            review_protocol_used += 1
+                            protocol_retry_used += 1
+                            protocol_reminder = _semantic_proof_retry_reminder(
+                                proof_errors, unconfirmed,
+                            )
+                            attempts.append({
+                                "stage": "stage1_semantic_review", "code": "illegal", "call_id": "",
+                                "problems": sorted(_code_set(proof_problems)),
+                                "action": "stage1_semantic_review", "next_action": "retry_semantic_review",
+                            })
+                            convergence.append({
+                                "round": review_round, "stage": "stage1_semantic_review",
+                                "attempt": stage1_try,
+                                "problem_codes": sorted(_code_set(proof_problems)),
+                                "next_action": "retry_semantic_review",
+                            })
+                            _record_archive(
+                                "stage1_semantic_review", "illegal", "", proof_problems,
+                                raw_findings if isinstance(raw_findings, dict) else None,
+                                attempt_no=stage1_try, next_action="retry_semantic_review",
+                                plan_in=packet, record_round=review_round,
+                                normalizations=outcome.get("normalizations"),
+                            )
+                            continue
+                    if outcome.get("normalizations"):
+                        semantic_normalizations.extend(outcome.get("normalizations") or ())
+                    if proof_errors:
+                        semantic_proof_annotations.append({
+                            "round": review_round,
+                            "unconfirmed_requirement_ids": unconfirmed,
+                            "proof_errors": [
+                                list(issue) if isinstance(issue, tuple) else issue
+                                for issue in proof_errors
+                            ],
+                        })
                     review_used += 1
                     sem_issues = outcome["issues"]
+                    if sem_issues:
+                        ext = _apply_deterministic_extensions(sem_issues)
+                        if ext["all_resolved"]:
+                            if review_used >= REVIEW_CALL_LIMIT:
+                                retry_probs = _tag_problem_owners(
+                                    _enrich_problems(
+                                        [_problem(*issue) for issue in sem_issues], _data,
+                                        menu=menu, novel=novel_text, cap=eff_cap,
+                                    ),
+                                    stage1=True,
+                                )
+                                return _finish_fail(
+                                    "stage1_lock_invalid",
+                                    "语义复核调用包络耗尽（review_used=%d/%d）" % (
+                                        review_used, REVIEW_CALL_LIMIT,
+                                    ),
+                                    retry_probs,
+                                    stop_reason="planning_budget_insufficient",
+                                    stop_evidence={
+                                        "stage_calls": _stage_calls(),
+                                        "limit": REVIEW_CALL_LIMIT,
+                                        "review_envelope": _review_envelope(),
+                                        "stage1_envelope": _stage1_envelope(),
+                                    },
+                                )
+                            protocol_reminder = ""
+                            packet = vr2.semantic_review_packet(
+                                prepared, novel_text,
+                                revision_diffs=stage1_revision_diffs or None,
+                            )
+                            continue
+                        sem_issues = ext["remaining_issues"]
                     if sem_issues:
                         rev_probs = _tag_problem_owners(
                             _enrich_problems(
@@ -4274,7 +4455,8 @@ def _run_voice_route_two_stage_plan(
                         })
                         _record_archive(stage_action, "illegal", cid, rev_probs, _archive_plan_out,
                                         attempt_no=stage1_try, next_action=next_action,
-                                        plan_in=stage1_draft, record_round=round_no)
+                                        plan_in=stage1_draft, record_round=round_no,
+                                        normalizations=outcome.get("normalizations"))
                         if stop_here:
                             locked = None
                             locked_data = None
@@ -4301,7 +4483,8 @@ def _run_voice_route_two_stage_plan(
                     })
                     _record_archive(stage_action, "ok", cid, [], _data,
                                     attempt_no=stage1_try, next_action="stage2_fill",
-                                    plan_in=stage1_draft, record_round=review_round)
+                                    plan_in=stage1_draft, record_round=review_round,
+                                    normalizations=outcome.get("normalizations"))
                     locked = _locked_cand
                     locked_data = _data if isinstance(_data, dict) else None
                     break
@@ -4325,6 +4508,8 @@ def _run_voice_route_two_stage_plan(
             packet = vr2.semantic_review_packet(
                 prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
             )
+            protocol_reminder = ""
+            retained_findings = None
             while True:
                 if _deadline_expired():
                     return _finish_fail(
@@ -4380,19 +4565,31 @@ def _run_voice_route_two_stage_plan(
                                     attempt_no=stage1_try, next_action="stop", plan_in=packet)
                     return _finish_fail("call_failed", str(getattr(_rev_r, "error", "")), [])
                 _rev_data = _parse_outline_json(getattr(_rev_r, "text", ""))
-                if _rev_data is None:
+                is_retry_response = retained_findings is not None
+                if _rev_data is None and not is_retry_response:
                     outcome = {
                         "protocol_errors": [
                             (vr2.SEMANTIC_PROTOCOL_ERROR, "semantic_review",
                              "语义复核回答不是可解析的 JSON 对象"),
                         ],
                         "issues": [], "is_legal_empty": False,
+                        "proof_errors": [], "unconfirmed_requirement_ids": [],
+                        "normalizations": [],
                     }
+                elif is_retry_response:
+                    outcome = vr2.evaluate_semantic_review_retry_payload(
+                        _rev_data, prepared, novel_text=novel_text,
+                        retained_findings=retained_findings,
+                        allow_bare_list=False,
+                    )
+                    retained_findings = None
                 else:
                     outcome = vr2.evaluate_semantic_review_payload(
                         _rev_data, prepared, novel_text=novel_text, allow_bare_list=False,
                     )
                 if outcome["protocol_errors"]:
+                    if outcome.get("normalizations"):
+                        semantic_normalizations.extend(outcome.get("normalizations") or ())
                     review_protocol_used += 1
                     protocol_problems = _tag_problem_owners(
                         _enrich_problems(
@@ -4415,7 +4612,8 @@ def _run_voice_route_two_stage_plan(
                     })
                     _record_archive("stage1_semantic_review", "illegal", rev_cid, protocol_problems,
                                     _rev_data if isinstance(_rev_data, dict) else None,
-                                    attempt_no=stage1_try, next_action=protocol_next, plan_in=packet)
+                                    attempt_no=stage1_try, next_action=protocol_next, plan_in=packet,
+                                    normalizations=outcome.get("normalizations"))
                     if can_retry_protocol:
                         protocol_retry_used += 1
                         protocol_reminder = _semantic_protocol_reminder(protocol_problems)
@@ -4434,8 +4632,100 @@ def _run_voice_route_two_stage_plan(
                             "stage1_envelope": _stage1_envelope(),
                         },
                     )
+                proof_errors = list(outcome.get("proof_errors") or ())
+                unconfirmed = list(outcome.get("unconfirmed_requirement_ids") or ())
+                can_retry_proof = (
+                    bool(outcome["issues"]) and bool(proof_errors)
+                    and not is_retry_response
+                    and protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                )
+                if can_retry_proof:
+                    retained_candidate = _raw_findings_list(
+                        _rev_data, allow_bare_list=False,
+                    )
+                    if retained_candidate:
+                        retained_findings = retained_candidate
+                        semantic_normalizations.extend(outcome.get("normalizations") or ())
+                        proof_problems = _tag_problem_owners(
+                            _enrich_problems(
+                                [_problem(*issue) for issue in proof_errors], _data,
+                                menu=menu, novel=novel_text, cap=eff_cap,
+                            ),
+                            stage1=True,
+                        )
+                        review_protocol_used += 1
+                        protocol_retry_used += 1
+                        protocol_reminder = _semantic_proof_retry_reminder(
+                            proof_errors, unconfirmed,
+                        )
+                        attempts.append({
+                            "stage": "stage1_semantic_review",
+                            "code": "illegal", "call_id": rev_cid,
+                            "problems": sorted(_code_set(proof_problems)),
+                            "action": "stage1_semantic_review",
+                            "next_action": "retry_semantic_review",
+                        })
+                        convergence.append({
+                            "round": round_no, "stage": "stage1_semantic_review",
+                            "attempt": stage1_try,
+                            "problem_codes": sorted(_code_set(proof_problems)),
+                            "next_action": "retry_semantic_review",
+                        })
+                        _record_archive(
+                            "stage1_semantic_review", "illegal", rev_cid,
+                            proof_problems,
+                            _rev_data if isinstance(_rev_data, dict) else None,
+                            attempt_no=stage1_try,
+                            next_action="retry_semantic_review",
+                            plan_in=packet,
+                            normalizations=outcome.get("normalizations"),
+                        )
+                        continue
+                if outcome.get("normalizations"):
+                    semantic_normalizations.extend(outcome.get("normalizations") or ())
+                if proof_errors:
+                    semantic_proof_annotations.append({
+                        "round": round_no,
+                        "unconfirmed_requirement_ids": unconfirmed,
+                        "proof_errors": [
+                            list(issue) if isinstance(issue, tuple) else issue
+                            for issue in proof_errors
+                        ],
+                    })
                 review_used += 1
                 sem_issues = outcome["issues"]
+                if sem_issues:
+                    ext = _apply_deterministic_extensions(sem_issues)
+                    if ext["all_resolved"]:
+                        if review_used >= REVIEW_CALL_LIMIT:
+                            retry_probs = _tag_problem_owners(
+                                _enrich_problems(
+                                    [_problem(*issue) for issue in sem_issues], _data,
+                                    menu=menu, novel=novel_text, cap=eff_cap,
+                                ),
+                                stage1=True,
+                            )
+                            return _finish_fail(
+                                "stage1_lock_invalid",
+                                "语义复核调用包络耗尽（review_used=%d/%d）" % (
+                                    review_used, REVIEW_CALL_LIMIT,
+                                ),
+                                retry_probs,
+                                stop_reason="planning_budget_insufficient",
+                                stop_evidence={
+                                    "stage_calls": _stage_calls(),
+                                    "limit": REVIEW_CALL_LIMIT,
+                                    "review_envelope": _review_envelope(),
+                                    "stage1_envelope": _stage1_envelope(),
+                                },
+                            )
+                        protocol_reminder = ""
+                        packet = vr2.semantic_review_packet(
+                            prepared, novel_text,
+                            revision_diffs=stage1_revision_diffs or None,
+                        )
+                        continue
+                    sem_issues = ext["remaining_issues"]
                 _rev_probs = _tag_problem_owners(
                     _enrich_problems(
                         [_problem(*issue) for issue in sem_issues], _data,
@@ -4467,7 +4757,8 @@ def _run_voice_route_two_stage_plan(
                 _record_archive("stage1_semantic_review", "ok" if not _rev_probs else "illegal",
                                 rev_cid, _rev_probs,
                                 _rev_data if isinstance(_rev_data, dict) else None,
-                                attempt_no=stage1_try, next_action=_rev_next, plan_in=packet)
+                                attempt_no=stage1_try, next_action=_rev_next, plan_in=packet,
+                                normalizations=outcome.get("normalizations"))
                 if not _rev_probs:
                     locked = _locked_cand
                     locked_data = _data if isinstance(_data, dict) else None
@@ -4752,6 +5043,12 @@ def _run_voice_route_two_stage_plan(
     res["revision"]["stage_calls"] = _stage_calls()
     res["revision"]["review_envelope"] = _review_envelope()
     res["revision"]["stage1_envelope"] = _stage1_envelope()
+    res["revision"]["semantic_review_normalizations"] = list(semantic_normalizations)
+    res["revision"]["semantic_proof_annotations"] = list(semantic_proof_annotations)
+    res["revision"]["deterministic_extensions"] = list(deterministic_extensions)
+    res["revision"]["deterministic_extension_rejections"] = list(
+        deterministic_extension_rejections
+    )
     res["revision"]["claim_pending"] = []
     res["revision"]["best_candidate"] = None
     res["revision"]["voice_oscillations"] = []
@@ -4914,6 +5211,18 @@ def _run_two_stage_legacy_plan(
         res["revision"]["review_envelope"] = _legacy_review_envelope()
         res["revision"]["stage_calls"] = _legacy_stage_calls()
         res["revision"]["stage1_envelope"] = _legacy_stage1_envelope()
+        res["revision"]["semantic_review_normalizations"] = list(
+            legacy_semantic_normalizations
+        )
+        res["revision"]["semantic_proof_annotations"] = list(
+            legacy_semantic_proof_annotations
+        )
+        res["revision"]["deterministic_extensions"] = list(
+            legacy_deterministic_extensions
+        )
+        res["revision"]["deterministic_extension_rejections"] = list(
+            legacy_deterministic_extension_rejections
+        )
         result = _fail(
             res, code, detail,
             problems=list(problems or []),
@@ -4959,6 +5268,10 @@ def _run_two_stage_legacy_plan(
     review_protocol_used = 0
     protocol_retry_used = 0
     legacy_failure_states: dict[str, set] = {"stage1": set()}
+    legacy_semantic_normalizations: list[dict] = []
+    legacy_semantic_proof_annotations: list[dict] = []
+    legacy_deterministic_extensions: list[dict] = []
+    legacy_deterministic_extension_rejections: list[dict] = []
 
     def _legacy_review_envelope() -> dict:
         return {
@@ -5076,6 +5389,52 @@ def _run_two_stage_legacy_plan(
         if not isinstance(baseline_stage1, dict):
             raise ValueError("baseline missing")
         return list(_legacy_evaluate(baseline_stage1)[2])
+
+    def _legacy_apply_deterministic_extensions(issues):
+        nonlocal _data, prepared, _locked_cand, baseline_stage1
+        nonlocal legacy_initial_baseline, baseline_problems, baseline_coverage
+        nonlocal legacy_revision_diffs, stage1_problems, stage1_draft
+        result = vr2.deterministic_finding_extensions(
+            _data, issues, prepared, novel=novel_text, menu=menu,
+            cap=eff_cap, budget=eff_budget,
+            evaluate_candidate=lambda cand: _legacy_evaluate(cand)[2],
+        )
+        if result.get("rejected"):
+            legacy_deterministic_extension_rejections.extend(result["rejected"])
+        if not result.get("stage1"):
+            return {"remaining_issues": list(issues), "all_resolved": False, "applied": []}
+        ext_data = result["stage1"]
+        ext_prep, ext_locked, ext_probs, ext_cov = _legacy_evaluate(ext_data)
+        if ext_probs or ext_prep is None or ext_locked is None:
+            legacy_deterministic_extension_rejections.extend({
+                "requirement_id": item.get("requirement_id", ""),
+                "fact_id": item.get("fact_id", ""),
+                "reason": "final_extension_validation_failed",
+            } for item in result.get("applied") or ())
+            return {"remaining_issues": list(issues), "all_resolved": False, "applied": []}
+        prev_data = _data if isinstance(_data, dict) else None
+        if legacy_initial_baseline is None and isinstance(prev_data, dict):
+            legacy_initial_baseline = copy.deepcopy(prev_data)
+        legacy_deterministic_extensions.extend(result["applied"])
+        _data = ext_data
+        prepared = ext_prep
+        _locked_cand = ext_locked
+        stage1_draft = ext_data
+        stage1_problems = []
+        legacy_revision_diffs = pvr.build_revision_diff_evidence(
+            legacy_initial_baseline or prev_data, ext_data,
+            menu=menu, novel=novel_text,
+        )
+        if pvr.is_protectable_stage1_baseline(ext_data, menu=menu):
+            baseline_stage1 = ext_data
+            baseline_problems = []
+            baseline_coverage = ext_cov
+        remaining = list(result.get("remaining_issues") or ())
+        return {
+            "remaining_issues": remaining,
+            "all_resolved": not remaining,
+            "applied": result["applied"],
+        }
 
     legacy_protected_codes = frozenset({
         "local_revision_out_of_scope", "local_revision_fact_deleted",
@@ -5774,6 +6133,8 @@ def _run_two_stage_legacy_plan(
                 prepared, novel_text, revision_diffs=legacy_revision_diffs or None,
             )
             if callable(semantic_reviewer):
+                protocol_reminder = ""
+                retained_findings = None
                 while True:
                     if review_used >= REVIEW_CALL_LIMIT:
                         return _finish_fail(
@@ -5789,10 +6150,23 @@ def _run_two_stage_legacy_plan(
                             },
                         )
                     raw_findings = semantic_reviewer(review_packet)
-                    outcome = vr2.evaluate_semantic_review_payload(
-                        raw_findings, prepared, novel_text=novel_text,
-                    )
+                    is_retry_response = retained_findings is not None
+                    if is_retry_response:
+                        outcome = vr2.evaluate_semantic_review_retry_payload(
+                            raw_findings, prepared, novel_text=novel_text,
+                            retained_findings=retained_findings,
+                            allow_bare_list=True,
+                        )
+                        retained_findings = None
+                    else:
+                        outcome = vr2.evaluate_semantic_review_payload(
+                            raw_findings, prepared, novel_text=novel_text,
+                        )
                     if outcome["protocol_errors"]:
+                        if outcome.get("normalizations"):
+                            legacy_semantic_normalizations.extend(
+                                outcome.get("normalizations") or ()
+                            )
                         review_protocol_used += 1
                         protocol_problems = _tag_problem_owners(
                             _enrich_problems(
@@ -5816,7 +6190,8 @@ def _run_two_stage_legacy_plan(
                         _record_archive("stage1_semantic_review", "illegal", "", protocol_problems,
                                         raw_findings if isinstance(raw_findings, dict) else None,
                                         attempt_no=attempt_no, next_action=protocol_next,
-                                        plan_in=review_packet, record_round=stage1_round)
+                                        plan_in=review_packet, record_round=stage1_round,
+                                        normalizations=outcome.get("normalizations"))
                         if can_retry_protocol:
                             protocol_retry_used += 1
                             protocol_reminder = _semantic_protocol_reminder(protocol_problems)
@@ -5835,8 +6210,100 @@ def _run_two_stage_legacy_plan(
                                 "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
+                    proof_errors = list(outcome.get("proof_errors") or ())
+                    unconfirmed = list(outcome.get("unconfirmed_requirement_ids") or ())
+                    can_retry_proof = (
+                        bool(outcome["issues"]) and bool(proof_errors)
+                        and not is_retry_response
+                        and protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                    )
+                    if can_retry_proof:
+                        retained_candidate = _raw_findings_list(raw_findings, allow_bare_list=True)
+                        if retained_candidate:
+                            retained_findings = retained_candidate
+                            legacy_semantic_normalizations.extend(
+                                outcome.get("normalizations") or ()
+                            )
+                            proof_problems = _tag_problem_owners(
+                                _enrich_problems(
+                                    [_problem(*issue) for issue in proof_errors], _data,
+                                    menu=menu, novel=novel_text, cap=eff_cap,
+                                ),
+                                stage1=True,
+                            )
+                            review_protocol_used += 1
+                            protocol_retry_used += 1
+                            protocol_reminder = _semantic_proof_retry_reminder(
+                                proof_errors, unconfirmed,
+                            )
+                            attempts.append({
+                                "stage": "stage1_semantic_review", "code": "illegal", "call_id": "",
+                                "problems": sorted(_code_set(proof_problems)),
+                                "action": "stage1_semantic_review",
+                                "next_action": "retry_semantic_review",
+                            })
+                            convergence.append({
+                                "round": stage1_round, "stage": "stage1_semantic_review",
+                                "attempt": attempt_no,
+                                "problem_codes": sorted(_code_set(proof_problems)),
+                                "next_action": "retry_semantic_review",
+                            })
+                            _record_archive(
+                                "stage1_semantic_review", "illegal", "", proof_problems,
+                                raw_findings if isinstance(raw_findings, dict) else None,
+                                attempt_no=attempt_no,
+                                next_action="retry_semantic_review",
+                                plan_in=review_packet, record_round=stage1_round,
+                                normalizations=outcome.get("normalizations"),
+                            )
+                            continue
+                    if outcome.get("normalizations"):
+                        legacy_semantic_normalizations.extend(
+                            outcome.get("normalizations") or ()
+                        )
+                    if proof_errors:
+                        legacy_semantic_proof_annotations.append({
+                            "round": stage1_round,
+                            "unconfirmed_requirement_ids": unconfirmed,
+                            "proof_errors": [
+                                list(issue) if isinstance(issue, tuple) else issue
+                                for issue in proof_errors
+                            ],
+                        })
                     review_used += 1
                     sem_issues = outcome["issues"]
+                    if sem_issues:
+                        ext = _legacy_apply_deterministic_extensions(sem_issues)
+                        if ext["all_resolved"]:
+                            if review_used >= REVIEW_CALL_LIMIT:
+                                retry_probs = _tag_problem_owners(
+                                    _enrich_problems(
+                                        [_problem(*issue) for issue in sem_issues], _data,
+                                        menu=menu, novel=novel_text, cap=eff_cap,
+                                    ),
+                                    stage1=True,
+                                )
+                                return _finish_fail(
+                                    "stage1_lock_invalid",
+                                    "语义复核调用包络耗尽（review_used=%d/%d）" % (
+                                        review_used, REVIEW_CALL_LIMIT,
+                                    ),
+                                    retry_probs,
+                                    stop_reason="planning_budget_insufficient",
+                                    stop_evidence={
+                                        "stage_calls": _legacy_stage_calls(),
+                                        "limit": REVIEW_CALL_LIMIT,
+                                        "review_envelope": _legacy_review_envelope(),
+                                        "stage1_envelope": _legacy_stage1_envelope(),
+                                    },
+                                )
+                            protocol_reminder = ""
+                            review_packet = vr2.semantic_review_packet(
+                                prepared, novel_text,
+                                revision_diffs=legacy_revision_diffs or None,
+                            )
+                            continue
+                        sem_issues = ext["remaining_issues"]
                     if sem_issues:
                         _locked_cand = None
                         stage1_problems = _tag_problem_owners(
@@ -5871,6 +6338,7 @@ def _run_two_stage_legacy_plan(
                                 stage_action, "illegal", cid, stage1_problems, _archive_plan_out,
                                 attempt_no=attempt_no, next_action="stop",
                                 plan_in=stage1_draft, record_round=stage1_round,
+                                normalizations=outcome.get("normalizations"),
                             )
                             return _finish_fail(
                                 "stage1_lock_invalid",
@@ -5904,6 +6372,7 @@ def _run_two_stage_legacy_plan(
                                 plan_in=stage1_draft, record_round=stage1_round)
                 protocol_reminder = ""
                 _legacy_sem_retry_stage1 = False
+                retained_findings = None
                 while True:
                     if _deadline_expired():
                         return _finish_fail(
@@ -5956,19 +6425,33 @@ def _run_two_stage_legacy_plan(
                                         attempt_no=attempt_no, next_action="stop", plan_in=review_packet)
                         return _finish_fail("call_failed", str(getattr(_rev_r, "error", "")), [])
                     _rev_data = _parse_outline_json(getattr(_rev_r, "text", ""))
-                    if _rev_data is None:
+                    is_retry_response = retained_findings is not None
+                    if _rev_data is None and not is_retry_response:
                         outcome = {
                             "protocol_errors": [
                                 (vr2.SEMANTIC_PROTOCOL_ERROR, "semantic_review",
                                  "语义复核回答不是可解析的 JSON 对象"),
                             ],
                             "issues": [], "is_legal_empty": False,
+                            "proof_errors": [], "unconfirmed_requirement_ids": [],
+                            "normalizations": [],
                         }
+                    elif is_retry_response:
+                        outcome = vr2.evaluate_semantic_review_retry_payload(
+                            _rev_data, prepared, novel_text=novel_text,
+                            retained_findings=retained_findings,
+                            allow_bare_list=False,
+                        )
+                        retained_findings = None
                     else:
                         outcome = vr2.evaluate_semantic_review_payload(
                             _rev_data, prepared, novel_text=novel_text, allow_bare_list=False,
                         )
                     if outcome["protocol_errors"]:
+                        if outcome.get("normalizations"):
+                            legacy_semantic_normalizations.extend(
+                                outcome.get("normalizations") or ()
+                            )
                         review_protocol_used += 1
                         protocol_problems = _tag_problem_owners(
                             _enrich_problems(
@@ -5994,7 +6477,8 @@ def _run_two_stage_legacy_plan(
                         _record_archive("stage1_semantic_review", "illegal", rev_cid, protocol_problems,
                                         _rev_data if isinstance(_rev_data, dict) else None,
                                         attempt_no=attempt_no, next_action=protocol_next,
-                                        plan_in=review_packet)
+                                        plan_in=review_packet,
+                                        normalizations=outcome.get("normalizations"))
                         if can_retry_protocol:
                             protocol_retry_used += 1
                             protocol_reminder = _semantic_protocol_reminder(protocol_problems)
@@ -6013,8 +6497,104 @@ def _run_two_stage_legacy_plan(
                                 "stage1_envelope": _legacy_stage1_envelope(),
                             },
                         )
+                    proof_errors = list(outcome.get("proof_errors") or ())
+                    unconfirmed = list(outcome.get("unconfirmed_requirement_ids") or ())
+                    can_retry_proof = (
+                        bool(outcome["issues"]) and bool(proof_errors)
+                        and not is_retry_response
+                        and protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                    )
+                    if can_retry_proof:
+                        retained_candidate = _raw_findings_list(
+                            _rev_data, allow_bare_list=False,
+                        )
+                        if retained_candidate:
+                            retained_findings = retained_candidate
+                            legacy_semantic_normalizations.extend(
+                                outcome.get("normalizations") or ()
+                            )
+                            proof_problems = _tag_problem_owners(
+                                _enrich_problems(
+                                    [_problem(*issue) for issue in proof_errors], _data,
+                                    menu=menu, novel=novel_text, cap=eff_cap,
+                                ),
+                                stage1=True,
+                            )
+                            review_protocol_used += 1
+                            protocol_retry_used += 1
+                            protocol_reminder = _semantic_proof_retry_reminder(
+                                proof_errors, unconfirmed,
+                            )
+                            attempts.append({
+                                "stage": "stage1_semantic_review",
+                                "code": "illegal", "call_id": rev_cid,
+                                "problems": sorted(_code_set(proof_problems)),
+                                "action": "stage1_semantic_review",
+                                "next_action": "retry_semantic_review",
+                            })
+                            convergence.append({
+                                "round": round_no, "stage": "stage1_semantic_review",
+                                "attempt": attempt_no,
+                                "problem_codes": sorted(_code_set(proof_problems)),
+                                "next_action": "retry_semantic_review",
+                            })
+                            _record_archive(
+                                "stage1_semantic_review", "illegal", rev_cid,
+                                proof_problems,
+                                _rev_data if isinstance(_rev_data, dict) else None,
+                                attempt_no=attempt_no,
+                                next_action="retry_semantic_review",
+                                plan_in=review_packet,
+                                normalizations=outcome.get("normalizations"),
+                            )
+                            continue
+                    if outcome.get("normalizations"):
+                        legacy_semantic_normalizations.extend(
+                            outcome.get("normalizations") or ()
+                        )
+                    if proof_errors:
+                        legacy_semantic_proof_annotations.append({
+                            "round": round_no,
+                            "unconfirmed_requirement_ids": unconfirmed,
+                            "proof_errors": [
+                                list(issue) if isinstance(issue, tuple) else issue
+                                for issue in proof_errors
+                            ],
+                        })
                     review_used += 1
                     sem_issues = outcome["issues"]
+                    if sem_issues:
+                        ext = _legacy_apply_deterministic_extensions(sem_issues)
+                        if ext["all_resolved"]:
+                            if review_used >= REVIEW_CALL_LIMIT:
+                                retry_probs = _tag_problem_owners(
+                                    _enrich_problems(
+                                        [_problem(*issue) for issue in sem_issues], _data,
+                                        menu=menu, novel=novel_text, cap=eff_cap,
+                                    ),
+                                    stage1=True,
+                                )
+                                return _finish_fail(
+                                    "stage1_lock_invalid",
+                                    "语义复核调用包络耗尽（review_used=%d/%d）" % (
+                                        review_used, REVIEW_CALL_LIMIT,
+                                    ),
+                                    retry_probs,
+                                    stop_reason="planning_budget_insufficient",
+                                    stop_evidence={
+                                        "stage_calls": _legacy_stage_calls(),
+                                        "limit": REVIEW_CALL_LIMIT,
+                                        "review_envelope": _legacy_review_envelope(),
+                                        "stage1_envelope": _legacy_stage1_envelope(),
+                                    },
+                                )
+                            protocol_reminder = ""
+                            review_packet = vr2.semantic_review_packet(
+                                prepared, novel_text,
+                                revision_diffs=legacy_revision_diffs or None,
+                            )
+                            continue
+                        sem_issues = ext["remaining_issues"]
                     _rev_probs = _enrich_problems(
                         [_problem(*issue) for issue in sem_issues], _data,
                         menu=menu, novel=novel_text, cap=eff_cap,
@@ -6040,7 +6620,8 @@ def _run_two_stage_legacy_plan(
                     })
                     _record_archive("stage1_semantic_review", "ok" if not _rev_probs else "illegal",
                                     rev_cid, _rev_probs, _rev_data if isinstance(_rev_data, dict) else None,
-                                    attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet)
+                                    attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet,
+                                    normalizations=outcome.get("normalizations"))
                     if not _rev_probs:
                         locked = _locked_cand
                         break
@@ -6283,6 +6864,18 @@ def _run_two_stage_legacy_plan(
     res["revision"]["review_envelope"] = _legacy_review_envelope()
     res["revision"]["stage_calls"] = _legacy_stage_calls()
     res["revision"]["stage1_envelope"] = _legacy_stage1_envelope()
+    res["revision"]["semantic_review_normalizations"] = list(
+        legacy_semantic_normalizations
+    )
+    res["revision"]["semantic_proof_annotations"] = list(
+        legacy_semantic_proof_annotations
+    )
+    res["revision"]["deterministic_extensions"] = list(
+        legacy_deterministic_extensions
+    )
+    res["revision"]["deterministic_extension_rejections"] = list(
+        legacy_deterministic_extension_rejections
+    )
     res["revision"]["claim_pending"] = []
     res["revision"]["best_candidate"] = None
     res["revision"]["voice_oscillations"] = []

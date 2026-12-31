@@ -1795,13 +1795,25 @@ def test_clipped_narration_requires_bound_review():
     prepared = route.prepare(first, novel, menu, 15, 680)
     proof.update(voice_excerpt=head, explanation="逐项核对与登记均已播出")
     assert review([proof])["is_legal_empty"]
-    assert not review([proof, proof])["is_legal_empty"]
-    assert "重复举证" in review([proof, proof])["protocol_errors"][0][2]
-    errors = review([dict(proof, requirement_id="B")])["protocol_errors"][0][2]
-    assert "B 未列入 narration_checks" in errors and "['C'] 缺少举证" in errors
+    duplicate = review([proof, proof])
+    assert duplicate["protocol_errors"] == [] and duplicate["is_legal_empty"]
+    assert [item["action"] for item in duplicate["normalizations"]] == [
+        "dropped_duplicate_proof",
+    ]
+    outside = review([dict(proof, requirement_id="B")])
+    assert outside["protocol_errors"]
+    errors = outside["protocol_errors"][0][2]
+    assert "['C'] 缺少举证" in errors and "B 未列入" not in errors
+    assert [item["action"] for item in outside["normalizations"]] == [
+        "dropped_proof_outside_checks",
+    ]
     assert "核对本项" in review([dict(proof, voice_excerpt=tail)])["protocol_errors"][0][2]
-    assert "已报 finding" in route._check_proofs(
-        dict(narration_proofs=[proof]), prepared, novel, [finding])[0][2]
+    reported_details = route._check_proofs_detailed(
+        dict(narration_proofs=[proof]), prepared, novel, [finding])
+    assert reported_details["errors"] == []
+    assert [item["action"] for item in reported_details["normalizations"]] == [
+        "dropped_proof_for_finding",
+    ]
     fact["requirements"].append(dict(req, id="D", statement=tail, anchor_id=ids[tail + "。"]))
     first["voice_picks"].append(dict(requirement_id="D", source_id=ids[tail + "。"]))
     compiled = route.prepare(first, novel, menu, 15, 680)

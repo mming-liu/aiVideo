@@ -1045,12 +1045,6 @@ def test_batch3_semantic_review_rejects_key_conclusion_omission_then_fix_cross_s
     final_prepared = route.diagnose_stage1(final, novel, menu, CAP, BUDGET)["prepared"]
     assert final_prepared is not None
     stage2 = _build_stage2_with_visuals_and_fatal(final_prepared, menu)
-    fix_patch = _empty_patch(patch_requirements=[{
-        "fact_id": "F1", "requirement_id": "R1",
-        "statement": final["facts"][0]["requirements"][0]["statement"],
-        "delivery": "spoken", "speaker": "码头值班员",
-        "source_id": full_ref, "anchor_id": full_ref,
-    }])
     finding = {
         "dimension": "requirement_to_carrier",
         "code": "anchor_omits_key_conclusion",
@@ -1062,18 +1056,23 @@ def test_batch3_semantic_review_rejects_key_conclusion_omission_then_fix_cross_s
     packets = []
     reviewer = _make_reviewer(packets, findings_by_call={1: [finding]})
     _prod_env(monkeypatch, planb=True, semantic=True)
-    svc = _Svc([draft, fix_patch, stage2])
+    svc = _Svc([draft, stage2])
     res = lw.generate_lightweight_outline_result(
         novel, service=svc, budget_max=BUDGET, semantic_reviewer=reviewer,
     )
     assert res["executable"] is True, res.get("failure")
     assert len(packets) == 2
-    # First semantic review packet exposed the omitted conclusion; second came
-    # after the controlled local revision and passed.
+    # First semantic review packet exposed the omitted conclusion; B3 applies the
+    # unique minimal monotonic selection+anchor extension deterministically and
+    # the second review verifies the extended plan without spending a revision call.
     first_entry = (packets[0].get("spoken_checks") or {}).get("R1")
     assert first_entry and conclusion in first_entry[0].get("omitted_after", "")
-    assert svc.schemas == ["voice_lock_facts", "voice_lock_local_patch", "voice_lock_beats"]
-    assert res["revision"]["calls"] == 3
+    assert svc.schemas == ["voice_lock_facts", "voice_lock_beats"]
+    assert res["revision"]["calls"] == 2
+    assert res["revision"]["stage1_envelope"]["semantic_revision_used"] == 0
+    applied = res["revision"]["deterministic_extensions"]
+    assert [(item["requirement_id"], item["from_source_id"], item["to_source_id"])
+            for item in applied] == [("R1", premise_ref, full_ref)]
     planned = _frozen_unit(res["plan"], premise + "，" + conclusion)
     _assert_cross_shot_spans(premise + "，" + conclusion, planned.get("cross_shot_spans"))
     assert planned["speaker"] == draft["characters"][0]

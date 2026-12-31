@@ -599,6 +599,7 @@ class Prepared:
     projected: dict
     snapshot: dict
     catalog: dict | None = None
+    anchor_alignments: tuple = ()
 
 
 class PickErrors(VoiceCompileError):
@@ -2148,7 +2149,8 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
                 group_bases.add(base)
                 pool.add(base)
                 pool.update(k for k in menu if k.startswith(base + "."))
-        for key, bounds in menu.items():
+        for key in sorted(menu):
+            bounds = menu[key]
             if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
                 continue
             start, end = bounds
@@ -2233,6 +2235,10 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap):
                 "reason": "no_legal_single_or_split_selection",
                 "required_actions": ["patch_requirements", "update_fact_sources", "replace_facts"],
             })
+    rows.sort(key=lambda row: (
+        str(row.get("requirement_id") or ""), str(row.get("source_id") or ""),
+    ))
+    no_solution.sort(key=lambda item: str(item.get("requirement_id") or ""))
     return {
         "rows": rows,
         "no_solution": no_solution,
@@ -2685,6 +2691,17 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             None, final_order_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
         )
+    quotes = [quote for quote, _ in quoted_ranges(novel)]
+    alignment_changes = _derive_anchor_alignment_plan(lock, tuple(picks), novel, quotes)
+    aligned_lock, alignment_records = _apply_anchor_alignment(
+        novel, lock, alignment_changes, tuple(picks), characters, cap, budget,
+    )
+    if aligned_lock is not lock:
+        lock = aligned_lock
+    if catalog is not None:
+        catalog["extension_annotations"] = _extension_annotations(
+            lock, data, catalog, menu, novel, budget,
+        )
     projected = {k: data[k] for k in ("characters", "events", "fatal_victims")}
     rows = []
     for f in lock.facts:
@@ -2709,9 +2726,12 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         if isinstance(row, dict) and row.get("cross_shot_spans") is None:
             row.pop("cross_shot_spans", None)
     result = {
-        "prepared": Prepared(lock, projected, snapshot, catalog),
+        "prepared": Prepared(
+            lock, projected, snapshot, catalog, tuple(alignment_records),
+        ),
         "issues": [],
         "problems": [],
+        "anchor_alignments": list(alignment_records),
         "checked_phases": frozenset(checked),
         "unchecked_req_ids": frozenset(unchecked),
         "coverage": {
@@ -2784,9 +2804,45 @@ code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attrib
 fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，该 code 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
 source_excerpt 为原文逐字依据；reason 为缺陷说明；suggestion 为正向修订依据。
 若有 selection_catalog，结合 covered/omitted_before/omitted_after 逐项核对缺口并说明遗漏代价。
-若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 供对照，声音证据取本项实播及 requirement.anchor 范围。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；spoken_proofs 摘录逐字落在 requirement.anchor 实播子区间）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。
+若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 与 anchor_vs_voice 供对照，声音证据以本项实播 text 为准，锚点与实播范围差异不单独构成实播遗漏。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；两类 proofs 的 voice_excerpt 逐字落在对应 voice_id 的实播 text 内）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。若包内含 extension_annotations，它们只是程序标注的可延长候选、代价与剩余预算，不是语义缺口结论；是否关键结论仍按上文判断。
 没有 narration_checks、spoken_checks 且全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
 {"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
+
+
+def _voice_order_key(voice_id) -> tuple:
+    text = str(voice_id or "")
+    digits = text[1:] if text[:1] in ("V", "N", "D") else text
+    if digits.isdigit():
+        return (0, int(digits), text)
+    return (1, 0, text)
+
+
+def _check_sort_key(entry: dict) -> tuple:
+    return (
+        _voice_order_key(entry.get("voice_id")),
+        str(entry.get("text") or ""),
+        str(entry.get("omitted_before") or ""),
+        str(entry.get("omitted_after") or ""),
+    )
+
+
+def _sorted_checks(checks: dict) -> dict:
+    return {
+        rid: sorted(entries, key=_check_sort_key)
+        for rid, entries in sorted(checks.items())
+    }
+
+
+def _anchor_voice_relation(anchor, unit_span) -> str:
+    if anchor is None:
+        return "partial"
+    if anchor == unit_span:
+        return "equal"
+    if anchor.contains(unit_span):
+        return "voice_inside_anchor"
+    if unit_span.contains(anchor):
+        return "anchor_inside_voice"
+    return "partial"
 
 
 def _narration_checks(prepared, novel):
@@ -2836,7 +2892,7 @@ def _narration_checks(prepared, novel):
                 omitted_before=omitted_before,
                 omitted_after=omitted_after,
             ))
-    return checks
+    return _sorted_checks(checks)
 
 
 def _spoken_context_span(unit_span, anchor_span, quotes):
@@ -2844,12 +2900,13 @@ def _spoken_context_span(unit_span, anchor_span, quotes):
         for quote in quotes:
             if quote.contains(unit_span) and quote.contains(anchor_span):
                 return quote
-        for quote in quotes:
-            if quote.contains(anchor_span):
-                return quote
     for quote in quotes:
         if quote.contains(unit_span):
             return quote
+    if anchor_span is not None:
+        for quote in quotes:
+            if quote.contains(anchor_span):
+                return quote
     return unit_span
 
 
@@ -2867,35 +2924,245 @@ def _spoken_checks(prepared, novel):
         for rid in unit.requirement_ids:
             anchor = anchors.get(rid)
             context = _spoken_context_span(unit.span, anchor, quotes)
-            if anchor is not None and not (context.contains(anchor) and context.contains(unit.span)):
-                if unit.span.contains(anchor):
-                    context = unit.span
-                elif anchor.contains(unit.span):
+            if not context.contains(unit.span):
+                if anchor is not None and anchor.contains(unit.span):
                     context = anchor
                 else:
                     context = Span(
-                        min(unit.span.start, anchor.start),
-                        max(unit.span.end, anchor.end),
+                        min(context.start, unit.span.start),
+                        max(context.end, unit.span.end),
                     )
-            if anchor is not None and max(unit.span.start, anchor.start) < min(unit.span.end, anchor.end):
-                covered = Span(
-                    max(unit.span.start, anchor.start),
-                    min(unit.span.end, anchor.end),
-                )
-            else:
-                covered = unit.span
-            if context.contains(covered):
-                omitted_before = novel[context.start:covered.start]
-                omitted_after = novel[covered.end:context.end]
-            else:
-                omitted_before = omitted_after = ""
+            omitted_before = novel[context.start:unit.span.start]
+            omitted_after = novel[unit.span.end:context.end]
             if unit.delivery == DELIVERY_INNER and not (omitted_before.strip() or omitted_after.strip()):
                 continue
             checks.setdefault(rid, []).append(dict(
                 voice_id=f"V{unit.sequence}", text=unit.text, speaker=unit.speaker,
                 omitted_before=omitted_before, omitted_after=omitted_after,
+                anchor_vs_voice=_anchor_voice_relation(anchor, unit.span),
             ))
-    return checks
+    return _sorted_checks(checks)
+
+
+def _overlap_span(left: Span, right: Span) -> bool:
+    return left.start < right.end and right.start < left.end
+
+
+def _derive_anchor_alignment_plan(lock, picks, novel, quotes) -> dict[str, Span]:
+    """Deterministic, monotonic anchor extension (Span-only, no text matching).
+
+    Applies only when a requirement's anchor is a strict subset of one spoken
+    unit span inside the same closed quote, the requirement's own selection
+    already fully covers that unit, and no other obligation's anchor/selection
+    overlaps the excess segment.
+    """
+    if not isinstance(novel, str) or lock is None:
+        return {}
+    pick_spans: dict[str, list[Span]] = {}
+    for pick in picks or ():
+        if not isinstance(pick, VoicePick):
+            continue
+        for uid in pick.requirement_ids:
+            pick_spans.setdefault(str(uid), []).append(pick.span)
+    requirements = [q for f in lock.facts for q in f.requirements]
+    req_by_uid = {q.uid: q for q in requirements}
+    changes: dict[str, Span] = {}
+    for uid in sorted(req_by_uid):
+        req = req_by_uid[uid]
+        if req.delivery == VISUAL:
+            continue
+        own_picks = pick_spans.get(uid, ())
+        if not own_picks or not all(p.contains(req.anchor) for p in own_picks):
+            continue
+        targets: set[Span] = set()
+        for unit in lock.units:
+            if uid not in unit.requirement_ids:
+                continue
+            unit_span = unit.span
+            if unit_span == req.anchor or not unit_span.contains(req.anchor):
+                continue
+            if not any(
+                quote.contains(unit_span) and quote.contains(req.anchor)
+                for quote in quotes
+            ):
+                continue
+            excess: list[Span] = []
+            if req.anchor.start > unit_span.start:
+                excess.append(Span(unit_span.start, req.anchor.start))
+            if req.anchor.end < unit_span.end:
+                excess.append(Span(req.anchor.end, unit_span.end))
+            if not excess:
+                continue
+            occupied = False
+            for other_uid, other in req_by_uid.items():
+                if other_uid == uid:
+                    continue
+                other_spans = [other.anchor, *pick_spans.get(other_uid, ())]
+                if any(_overlap_span(part, other_span)
+                       for part in excess for other_span in other_spans):
+                    occupied = True
+                    break
+            if not occupied:
+                targets.add(unit_span)
+        if len(targets) == 1:
+            target = next(iter(targets))
+            if not all(p.contains(target) for p in own_picks):
+                continue
+            changes[uid] = target
+    return changes
+
+
+def _apply_anchor_alignment(novel, lock, changes, picks, characters, cap, budget):
+    if not changes:
+        return lock, []
+    new_facts = []
+    for fact in lock.facts:
+        new_reqs = tuple(
+            Requirement(q.uid, changes[q.uid], q.delivery, q.speaker)
+            if q.uid in changes else q
+            for q in fact.requirements
+        )
+        new_facts.append(FactLock(
+            fact.uid, fact.event_id, fact.claim, fact.sources, new_reqs,
+        ))
+    try:
+        new_lock = compile_voice_units(
+            novel, source_revision=lock.source_revision,
+            facts=tuple(new_facts), picks=tuple(picks),
+            characters=tuple(characters), budget_max=float(budget),
+            shot_cap=float(cap),
+        )
+        for unit in new_lock.units:
+            if getattr(unit, "cross_shot_spans", None):
+                validate_cross_shot_spans(unit.text, unit.cross_shot_spans, cap=float(cap))
+    except (VoiceCompileError, ValueError):
+        records = [
+            {
+                "requirement_id": uid,
+                "from_anchor": [int(changes[uid].start), int(changes[uid].end)],
+                "status": "rejected_compile_failed",
+            }
+            for uid in sorted(changes)
+        ]
+        return lock, records
+    original_anchors = {
+        q.uid: [int(q.anchor.start), int(q.anchor.end)]
+        for f in lock.facts for q in f.requirements if q.uid in changes
+    }
+    records = [
+        {
+            "requirement_id": uid,
+            "from_anchor": original_anchors.get(uid, []),
+            "to_anchor": [int(changes[uid].start), int(changes[uid].end)],
+            "action": "expanded_anchor_to_unit_span",
+            "status": "applied",
+        }
+        for uid in sorted(changes)
+    ]
+    return new_lock, records
+
+
+def _strict_extension_candidates(rid, current_span, catalog, menu, novel):
+    rows = (catalog or {}).get("rows") if isinstance(catalog, dict) else None
+    candidates = []
+    seen_refs = set()
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or str(row.get("requirement_id") or "") != rid:
+            continue
+        ref = str(row.get("source_id") or "")
+        if not ref or ref in seen_refs or ref not in menu:
+            continue
+        seen_refs.add(ref)
+        bounds = menu[ref]
+        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+            continue
+        start, end = bounds
+        if not (type(start) is int and type(end) is int and 0 <= start < end <= len(novel)):
+            continue
+        span = Span(start, end)
+        if span == current_span or not span.contains(current_span):
+            continue
+        added_chars = len(norm_carrier_text(novel[span.start:span.end])) - len(
+            norm_carrier_text(novel[current_span.start:current_span.end])
+        )
+        extra_sec = round(max(0.0, float(_estimate_duration(novel[span.start:span.end]))
+                               - float(_estimate_duration(novel[current_span.start:current_span.end]))), 2)
+        candidates.append({
+            "source_id": ref,
+            "span": span,
+            "added_chars": added_chars,
+            "extra_sec": extra_sec,
+        })
+    candidates.sort(key=lambda item: (
+        item["added_chars"], item["extra_sec"], item["source_id"],
+    ))
+    return candidates
+
+
+def _pick_span_map_from_data(data, menu):
+    pick_ref_by_req: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    if not isinstance(data, dict) or not isinstance(menu, dict):
+        return pick_ref_by_req
+    for pick in data.get("voice_picks") or ():
+        if not isinstance(pick, dict):
+            continue
+        rid = str(pick.get("requirement_id") or "")
+        ref = str(pick.get("source_id") or "")
+        if not rid or not ref:
+            continue
+        if rid in pick_ref_by_req and pick_ref_by_req[rid] != ref:
+            ambiguous.add(rid)
+        else:
+            pick_ref_by_req[rid] = ref
+    for rid in ambiguous:
+        pick_ref_by_req.pop(rid, None)
+    return pick_ref_by_req
+
+
+def _extension_annotations(lock, data, catalog, menu, novel, budget) -> list[dict]:
+    if not isinstance(catalog, dict) or not isinstance(menu, dict) or not isinstance(novel, str):
+        return []
+    pick_refs = _pick_span_map_from_data(data, menu)
+    remaining = round(float(budget) - float(lock.total_sec), 2)
+    annotations = []
+    for req in sorted(
+        (q for f in lock.facts for q in f.requirements),
+        key=lambda q: q.uid,
+    ):
+        if req.delivery == VISUAL:
+            continue
+        ref = pick_refs.get(req.uid)
+        if not ref or ref not in menu:
+            continue
+        bounds = menu[ref]
+        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+            continue
+        current_span = Span(int(bounds[0]), int(bounds[1]))
+        candidates = _strict_extension_candidates(
+            req.uid, current_span, catalog, menu, novel,
+        )
+        if not candidates:
+            continue
+        best = candidates[0]
+        minimal_key = (best["added_chars"], best["extra_sec"])
+        minimal = [
+            item for item in candidates
+            if (item["added_chars"], item["extra_sec"]) == minimal_key
+        ]
+        annotations.append({
+            "requirement_id": req.uid,
+            "current_source_id": ref,
+            "candidate_ref": best["source_id"],
+            "candidate_refs": [item["source_id"] for item in candidates],
+            "unique_minimal": len(minimal) == 1,
+            "extra_sec": best["extra_sec"],
+            "remaining_budget_sec": remaining,
+            "within_budget": best["extra_sec"] <= remaining + 0.01,
+            "status": "extendable_not_extended",
+        })
+    annotations.sort(key=lambda item: item["requirement_id"])
+    return annotations
 
 
 # ---------------------------------------------------------------------------
@@ -3002,113 +3269,172 @@ def review_schema(packet):
     return schema
 
 
-def _check_narration_proofs(payload, prepared, novel, findings):
-    checks = _narration_checks(prepared, novel)
+_PROOF_FIELDS = frozenset({
+    "requirement_id", "voice_id", "voice_excerpt", "explanation",
+})
+
+
+def _proof_normalization(proof_key, action, proof, reason="") -> dict:
+    record = {"path": proof_key, "action": action}
+    if isinstance(proof, dict):
+        rid = proof.get("requirement_id")
+        voice_id = proof.get("voice_id")
+        if isinstance(rid, str) and rid:
+            record["requirement_id"] = rid
+        if isinstance(voice_id, str) and voice_id:
+            record["voice_id"] = voice_id
+    if reason:
+        record["reason"] = reason
+    return record
+
+
+def _evaluate_proof_group(payload, checks, finding_ids, proof_key, matcher):
+    """Return (errors, normalizations, unconfirmed_ids) for one proof array."""
     if not checks:
-        return []
-    proofs = payload.get("narration_proofs") if isinstance(payload, dict) else None
-    pending = set(checks) - {f["requirement_id"] for f in findings}
+        return [], [], []
+    pending = set(checks) - set(finding_ids)
+    normalizations: list[dict] = []
+    proofs = payload.get(proof_key) if isinstance(payload, dict) else None
     if not isinstance(proofs, list):
-        return [_protocol_issue("narration_proofs", "截选旁白须逐项核对实播，缺失结论报 anchor_omits_key_conclusion，已覆盖须举证")]
-    seen = set()
-    errors = []
+        reason = (
+            "截选旁白须逐项核对实播，缺失结论报 anchor_omits_key_conclusion，已覆盖须举证"
+            if proof_key == "narration_proofs" else
+            "口播台词须逐项核对实播，缺失结论报 anchor_omits_key_conclusion，已覆盖须举证"
+        )
+        return [_protocol_issue(proof_key, reason)], normalizations, sorted(pending)
+    seen: set[str] = set()
+    proved: set[str] = set()
+    errors: list[str] = []
+    malformed = False
     for proof in proofs:
-        if not isinstance(proof, dict) or set(proof) != {
-            "requirement_id", "voice_id", "voice_excerpt", "explanation"
-        } or not all(isinstance(x, str) and x.strip() for x in proof.values()):
-            return [_protocol_issue("narration_proofs", "实播举证字段缺失或非法")]
+        if (not isinstance(proof, dict) or set(proof) != _PROOF_FIELDS
+                or not all(isinstance(x, str) and x.strip() for x in proof.values())):
+            if not malformed:
+                errors.append("实播举证字段缺失或非法")
+                malformed = True
+            continue
         rid = proof["requirement_id"]
         if rid in seen:
-            errors.append(f"{rid} 重复举证，仅保留一项")
+            normalizations.append(_proof_normalization(
+                proof_key, "dropped_duplicate_proof", proof, "重复举证仅保留首项",
+            ))
             continue
         seen.add(rid)
         if rid not in checks:
-            errors.append(f"{rid} 未列入 narration_checks，删除多余举证")
-        elif rid not in pending:
-            errors.append(f"{rid} 已报 finding，删除该举证")
-        elif not any(
-            v["voice_id"] == proof["voice_id"] and proof["voice_excerpt"] in v["text"]
-            and norm_carrier_text(proof["voice_excerpt"]) for v in checks[rid]
-        ):
+            normalizations.append(_proof_normalization(
+                proof_key, "dropped_proof_outside_checks", proof, "未列入对应 checks",
+            ))
+            continue
+        if rid not in pending:
+            normalizations.append(_proof_normalization(
+                proof_key, "dropped_proof_for_finding", proof, "该义务已报 finding",
+            ))
+            continue
+        if not matcher(rid, proof):
             errors.append(f"{rid} 请核对本项 voice_id 并逐字引用对应实播 text")
-    missing = sorted(pending - seen)
+            continue
+        proved.add(rid)
+    missing = sorted(pending - proved)
     if missing:
         errors.append(f"{missing} 缺少举证，请报缺口或逐项给出实播依据")
     if errors:
-        return [_protocol_issue("narration_proofs", "；".join(errors))]
-    return []
+        return [_protocol_issue(proof_key, "；".join(errors))], normalizations, missing
+    return [], normalizations, sorted(pending - proved)
 
 
-def _check_spoken_proofs(payload, prepared, novel, findings):
-    checks = _spoken_checks(prepared, novel)
-    if not checks:
-        return []
-    proofs = payload.get("spoken_proofs") if isinstance(payload, dict) else None
-    pending = set(checks) - {f["requirement_id"] for f in findings}
-    if not isinstance(proofs, list):
-        return [_protocol_issue("spoken_proofs", "口播台词须逐项核对实播，缺失结论报 anchor_omits_key_conclusion，已覆盖须举证")]
-    anchors = {
-        q.uid: q.anchor for f in prepared.lock.facts for q in f.requirements
+def _narration_proof_details(payload, prepared, novel, findings):
+    checks = _narration_checks(prepared, novel)
+    finding_ids = {
+        str(item.get("requirement_id") or "")
+        for item in findings if isinstance(item, dict)
     }
-    seen = set()
-    errors = []
-    for proof in proofs:
-        if not isinstance(proof, dict) or set(proof) != {
-            "requirement_id", "voice_id", "voice_excerpt", "explanation"
-        } or not all(isinstance(x, str) and x.strip() for x in proof.values()):
-            return [_protocol_issue("spoken_proofs", "实播举证字段缺失或非法")]
-        rid = proof["requirement_id"]
-        if rid in seen:
-            errors.append(f"{rid} 重复举证，仅保留一项")
-            continue
-        seen.add(rid)
-        if rid not in checks:
-            errors.append(f"{rid} 未列入 spoken_checks，删除多余举证")
-            continue
-        if rid not in pending:
-            errors.append(f"{rid} 已报 finding，删除该举证")
-            continue
-        anchor = anchors.get(rid)
-        anchor_text = None
-        if anchor is not None and isinstance(novel, str) and 0 <= anchor.start < anchor.end <= len(novel):
-            anchor_text = novel[anchor.start:anchor.end]
-        matched = any(
+
+    def _matches(rid, proof):
+        return any(
             v["voice_id"] == proof["voice_id"]
             and norm_carrier_text(proof["voice_excerpt"])
             and proof["voice_excerpt"] in v["text"]
-            and (anchor_text is None or proof["voice_excerpt"] in anchor_text)
             for v in checks[rid]
         )
-        if not matched:
-            errors.append(f"{rid} 请核对本项 voice_id 并逐字引用 requirement.anchor 内实播范围")
-    missing = sorted(pending - seen)
-    if missing:
-        errors.append(f"{missing} 缺少举证，请报缺口或逐项给出实播依据")
-    if errors:
-        return [_protocol_issue("spoken_proofs", "；".join(errors))]
-    return []
+
+    return _evaluate_proof_group(
+        payload, checks, finding_ids, "narration_proofs", _matches,
+    )
+
+
+def _spoken_proof_details(payload, prepared, novel, findings):
+    checks = _spoken_checks(prepared, novel)
+    finding_ids = {
+        str(item.get("requirement_id") or "")
+        for item in findings if isinstance(item, dict)
+    }
+
+    def _matches(rid, proof):
+        return any(
+            v["voice_id"] == proof["voice_id"]
+            and norm_carrier_text(proof["voice_excerpt"])
+            and proof["voice_excerpt"] in v["text"]
+            for v in checks[rid]
+        )
+
+    return _evaluate_proof_group(
+        payload, checks, finding_ids, "spoken_proofs", _matches,
+    )
+
+
+def _check_narration_proofs(payload, prepared, novel, findings):
+    return _narration_proof_details(payload, prepared, novel, findings)[0]
+
+
+def _check_spoken_proofs(payload, prepared, novel, findings):
+    return _spoken_proof_details(payload, prepared, novel, findings)[0]
+
+
+def _check_proofs_detailed(payload, prepared, novel, findings):
+    errors, normalizations, unconfirmed = [], [], []
+    for details in (
+        _narration_proof_details(payload, prepared, novel, findings),
+        _spoken_proof_details(payload, prepared, novel, findings),
+    ):
+        group_errors, group_norms, group_unconfirmed = details
+        errors.extend(group_errors)
+        normalizations.extend(group_norms)
+        unconfirmed.extend(group_unconfirmed)
+    return {
+        "errors": errors,
+        "normalizations": normalizations,
+        "unconfirmed": sorted(set(unconfirmed)),
+    }
 
 
 def _check_proofs(payload, prepared, novel, findings):
-    return [
-        *_check_narration_proofs(payload, prepared, novel, findings),
-        *_check_spoken_proofs(payload, prepared, novel, findings),
-    ]
+    return _check_proofs_detailed(payload, prepared, novel, findings)["errors"]
 
 
 def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
     claims = {row["id"]: row["claim"] for row in prepared.projected["facts"]}
+    event_rank = {
+        str(ev.get("id") or ""): index
+        for index, ev in enumerate(prepared.projected.get("events") or ())
+        if isinstance(ev, dict)
+    }
     units_by_req = {}
     for u in prepared.lock.units:
         for uid in u.requirement_ids:
             units_by_req.setdefault(uid, []).append(dict(
                 voice_id=f"V{u.sequence}", delivery=u.delivery, speaker=u.speaker, text=u.text,
             ))
+    for entries in units_by_req.values():
+        entries.sort(key=lambda entry: _voice_order_key(entry["voice_id"]))
     facts = []
-    for f in prepared.lock.facts:
+    ordered_facts = sorted(
+        prepared.lock.facts,
+        key=lambda f: (event_rank.get(str(f.event_id), len(event_rank)), str(f.uid)),
+    )
+    for f in ordered_facts:
         reqs = []
-        for q in f.requirements:
+        for q in sorted(f.requirements, key=lambda item: str(item.uid)):
             reqs.append(dict(
                 id=q.uid, statement=claims.get(q.uid, ""), delivery=q.delivery, speaker=q.speaker,
                 anchor_text=novel[q.anchor.start:q.anchor.end],
@@ -3132,6 +3458,10 @@ def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     catalog = getattr(prepared, "catalog", None)
     if catalog is not None:
         packet["selection_catalog"] = catalog
+        if "extension_annotations" in catalog:
+            packet["extension_annotations"] = copy.deepcopy(
+                list(catalog.get("extension_annotations") or ())
+            )
     if revision_diffs:
         packet["revision_diffs"] = list(revision_diffs)
     return packet
@@ -3299,6 +3629,20 @@ def validate_semantic_findings(findings, prepared, *, novel_text=None):
     return issues
 
 
+def _semantic_outcome(
+    *, protocol_errors=(), issues=(), is_legal_empty=False,
+    proof_errors=(), unconfirmed=(), normalizations=(),
+) -> dict:
+    return {
+        "protocol_errors": list(protocol_errors),
+        "issues": list(issues),
+        "is_legal_empty": bool(is_legal_empty),
+        "proof_errors": list(proof_errors),
+        "unconfirmed_requirement_ids": list(unconfirmed),
+        "normalizations": list(normalizations),
+    }
+
+
 def evaluate_semantic_review_payload(
     payload, prepared, *, novel_text=None, allow_bare_list: bool = True,
 ) -> dict:
@@ -3307,48 +3651,344 @@ def evaluate_semantic_review_payload(
     Accepts an explicit `{"findings": [...]}` dict; bare list/tuple findings are
     accepted only for callable reviewers (`allow_bare_list=True`).  LLM output
     must be a dict, so anything else (including a bare `[]`) is a protocol
-    error, never a legal empty pass.
+    error, never a legal empty pass.  Once findings pass validation, proof
+    defects are reported as unconfirmed annotations and never erase findings;
+    zero-findings payloads with invalid proofs still fail closed.
     """
     if isinstance(payload, dict):
         if "findings" not in payload:
-            return {
-                "protocol_errors": [_protocol_issue("semantic_review", "语义复核载荷缺少 findings 数组")],
-                "issues": [], "is_legal_empty": False,
-            }
+            return _semantic_outcome(
+                protocol_errors=[_protocol_issue("semantic_review", "语义复核载荷缺少 findings 数组")],
+            )
         findings = payload.get("findings")
         if not isinstance(findings, list):
-            return {
-                "protocol_errors": [_protocol_issue(
+            return _semantic_outcome(
+                protocol_errors=[_protocol_issue(
                     "semantic_review",
                     f"findings 须为数组，实际为 {type(findings).__name__}",
                 )],
-                "issues": [], "is_legal_empty": False,
-            }
+            )
     elif isinstance(payload, (list, tuple)) and allow_bare_list:
         findings = list(payload)
     elif payload is None:
-        return {
-            "protocol_errors": [_protocol_issue("semantic_review", "语义复核返回空载荷")],
-            "issues": [], "is_legal_empty": False,
-        }
+        return _semantic_outcome(
+            protocol_errors=[_protocol_issue("semantic_review", "语义复核返回空载荷")],
+        )
     else:
-        return {
-            "protocol_errors": [_protocol_issue(
+        return _semantic_outcome(
+            protocol_errors=[_protocol_issue(
                 "semantic_review",
                 f"语义复核载荷须为含 findings 数组的对象，实际为 {type(payload).__name__}",
             )],
-            "issues": [], "is_legal_empty": False,
-        }
-    validated = validate_semantic_findings(findings, prepared, novel_text=novel_text)
+        )
+    validated = validate_semantic_findings(
+        findings, prepared, novel_text=novel_text,
+    )
     protocol = [item for item in validated if item[0] == SEMANTIC_PROTOCOL_ERROR]
     if protocol:
-        return {"protocol_errors": protocol, "issues": [], "is_legal_empty": False}
-    errors = _check_proofs(payload, prepared, novel_text, findings)
-    if errors:
-        return {"protocol_errors": errors, "issues": [], "is_legal_empty": False}
+        return _semantic_outcome(protocol_errors=protocol)
+    proof_details = _check_proofs_detailed(
+        payload, prepared, novel_text, findings,
+    )
+    if validated:
+        return _semantic_outcome(
+            issues=validated,
+            is_legal_empty=False,
+            proof_errors=proof_details["errors"],
+            unconfirmed=proof_details["unconfirmed"],
+            normalizations=proof_details["normalizations"],
+        )
+    if proof_details["errors"]:
+        return _semantic_outcome(
+            protocol_errors=proof_details["errors"],
+            proof_errors=proof_details["errors"],
+            unconfirmed=proof_details["unconfirmed"],
+            normalizations=proof_details["normalizations"],
+        )
+    return _semantic_outcome(
+        is_legal_empty=True,
+        normalizations=proof_details["normalizations"],
+    )
+
+
+def evaluate_semantic_review_retry_payload(
+    payload, prepared, *, novel_text=None, retained_findings=None,
+    allow_bare_list: bool = True,
+) -> dict:
+    """Evaluate a protocol-retry answer while retaining first-round validated findings."""
+    if retained_findings is None:
+        return evaluate_semantic_review_payload(
+            payload, prepared, novel_text=novel_text,
+            allow_bare_list=allow_bare_list,
+        )
+    merged = dict(payload) if isinstance(payload, dict) else {}
+    merged["findings"] = copy.deepcopy(list(retained_findings))
+    return evaluate_semantic_review_payload(
+        merged, prepared, novel_text=novel_text, allow_bare_list=allow_bare_list,
+    )
+
+
+_DETERMINISTIC_EXTENSION_CODES = frozenset({
+    "anchor_omits_key_conclusion", "negation_polarity_error",
+    "requirement_omits_key_obligation",
+})
+
+
+def _extension_cross_quote(current_span, candidate_span, quotes, delivery) -> bool:
+    containing = [quote for quote in quotes if quote.contains(current_span)]
+    if delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+        if not containing:
+            return True
+        return not any(quote.contains(candidate_span) for quote in containing)
+    if containing:
+        return not any(quote.contains(candidate_span) for quote in containing)
+    for quote in quotes:
+        if _overlap_span(candidate_span, quote) and not candidate_span.contains(quote):
+            return True
+    return False
+
+
+def deterministic_finding_extensions(
+    data, issues, prepared, *, novel, menu, cap, budget, evaluate_candidate=None,
+) -> dict:
+    """Apply unique minimal monotonic selection+anchor extensions for findings.
+
+    Pure structural selection: only findings whose cited excerpt is absent from
+    the current selection and is covered by the unique minimal strict-superset
+    catalog candidate are eligible.  All other findings, ambiguous candidates,
+    cross-quote candidates or candidates failing mechanical/cross-shot/budget
+    validation fall back to the baseline and the existing semantic revision.
+    """
+    issues = list(issues or ())
+    outcome_base = {
+        "stage1": None, "applied": [], "rejected": [],
+        "remaining_issues": issues, "resolved_indexes": [],
+    }
+    if not isinstance(data, dict) or not isinstance(prepared, Prepared):
+        return outcome_base
+    catalog = getattr(prepared, "catalog", None)
+    if not isinstance(catalog, dict) or not isinstance(menu, dict) or not isinstance(novel, str):
+        return outcome_base
+    facts_by_id = {
+        str(fact.get("id") or ""): fact
+        for fact in (data.get("facts") or ()) if isinstance(fact, dict)
+    }
+    req_owner: dict[str, tuple[str, dict, dict]] = {}
+    inline = False
+    for fid, fact in facts_by_id.items():
+        for req in fact.get("requirements") or ():
+            if not isinstance(req, dict) or not str(req.get("id") or ""):
+                continue
+            rid = str(req["id"])
+            req_owner[rid] = (fid, fact, req)
+            if "source_id" in req:
+                inline = True
+    raw_pick_refs: dict[str, str] = {}
+    if inline:
+        for rid, (_fid, _fact, req) in req_owner.items():
+            ref = str(req.get("source_id") or "")
+            if ref:
+                raw_pick_refs[rid] = ref
+    else:
+        raw_pick_refs = _pick_span_map_from_data(data, menu)
+    quotes = [quote for quote, _ in quoted_ranges(novel)]
+    targeted: dict[str, list[tuple[int, str]]] = {}
+    for idx, issue in enumerate(issues):
+        if not (isinstance(issue, (tuple, list)) and len(issue) >= 3):
+            continue
+        code = str(issue[0] or "")
+        if code not in _DETERMINISTIC_EXTENSION_CODES:
+            continue
+        msg = issue[2]
+        rid = str(getattr(msg, "requirement_id", "") or "")
+        excerpt = str(getattr(msg, "source_excerpt", "") or "").strip()
+        norm_excerpt = norm_carrier_text(excerpt)
+        if not rid or not norm_excerpt or rid not in req_owner:
+            continue
+        _fid, _fact, req = req_owner[rid]
+        if str(req.get("delivery") or "") == VISUAL:
+            continue
+        ref = raw_pick_refs.get(rid, "")
+        if not ref or ref not in menu:
+            continue
+        bounds = menu[ref]
+        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+            continue
+        current_span = Span(int(bounds[0]), int(bounds[1]))
+        current_norm = norm_carrier_text(novel[current_span.start:current_span.end])
+        if norm_excerpt in current_norm:
+            continue
+        targeted.setdefault(rid, []).append((idx, norm_excerpt))
+    if not targeted:
+        return outcome_base
+    rejected: list[dict] = []
+    accepted: dict[str, dict] = {}
+    for rid in sorted(targeted):
+        fid, _fact, req = req_owner[rid]
+        ref = raw_pick_refs[rid]
+        current_span = Span(*menu[ref])
+        candidates = _strict_extension_candidates(
+            rid, current_span, catalog, menu, novel,
+        )
+        if not candidates:
+            rejected.append({
+                "requirement_id": rid, "fact_id": fid,
+                "reason": "no_strict_extension_candidate",
+            })
+            continue
+        best = candidates[0]
+        minimal_key = (best["added_chars"], best["extra_sec"])
+        minimal = [
+            item for item in candidates
+            if (item["added_chars"], item["extra_sec"]) == minimal_key
+        ]
+        if len(minimal) != 1:
+            rejected.append({
+                "requirement_id": rid, "fact_id": fid,
+                "reason": "non_unique_minimal_extension_candidate",
+                "candidate_refs": [item["source_id"] for item in minimal],
+            })
+            continue
+        candidate = minimal[0]
+        candidate_span = candidate["span"]
+        candidate_norm = norm_carrier_text(novel[candidate_span.start:candidate_span.end])
+        covered_indexes = [
+            idx for idx, norm_excerpt in targeted[rid]
+            if norm_excerpt in candidate_norm
+        ]
+        if not covered_indexes:
+            rejected.append({
+                "requirement_id": rid, "fact_id": fid,
+                "candidate_ref": candidate["source_id"],
+                "reason": "candidate_does_not_cover_finding_excerpt",
+            })
+            continue
+        if _extension_cross_quote(
+            current_span, candidate_span, quotes, str(req.get("delivery") or ""),
+        ):
+            rejected.append({
+                "requirement_id": rid, "fact_id": fid,
+                "candidate_ref": candidate["source_id"],
+                "reason": "cross_quote_extension",
+            })
+            continue
+        accepted[rid] = {
+            "fact_id": fid,
+            "from_source_id": ref,
+            "to_source_id": candidate["source_id"],
+            "extra_sec": candidate["extra_sec"],
+            "covered_issue_indexes": set(covered_indexes),
+            "source_ids_added": [],
+        }
+    if not accepted:
+        rejected.sort(key=lambda item: item.get("requirement_id") or "")
+        return {**outcome_base, "rejected": rejected}
+    working_data = copy.deepcopy(data)
+    applied: list[dict] = []
+    resolved_indexes: list[int] = []
+    for rid in sorted(accepted):
+        info = accepted[rid]
+        candidate_data = copy.deepcopy(working_data)
+        facts_by_id = {
+            str(fact.get("id") or ""): fact
+            for fact in (candidate_data.get("facts") or ()) if isinstance(fact, dict)
+        }
+        fact = facts_by_id.get(info["fact_id"])
+        req = None
+        if isinstance(fact, dict):
+            req = next((
+                item for item in (fact.get("requirements") or ())
+                if isinstance(item, dict) and str(item.get("id") or "") == rid
+            ), None)
+        if not isinstance(fact, dict) or not isinstance(req, dict):
+            rejected.append({
+                "requirement_id": rid, "fact_id": info["fact_id"],
+                "reason": "extension_patch_inapplicable",
+            })
+            continue
+        new_ref = info["to_source_id"]
+        old_ref = info["from_source_id"]
+        if inline:
+            req["source_id"] = new_ref
+            req["anchor_id"] = new_ref
+        else:
+            req["anchor_id"] = new_ref
+            updated = False
+            for pick in candidate_data.get("voice_picks") or ():
+                if (isinstance(pick, dict)
+                        and str(pick.get("requirement_id") or "") == rid
+                        and str(pick.get("source_id") or "") == old_ref):
+                    pick["source_id"] = new_ref
+                    updated = True
+            if not updated:
+                rejected.append({
+                    "requirement_id": rid, "fact_id": info["fact_id"],
+                    "reason": "extension_patch_inapplicable",
+                })
+                continue
+        sources = fact.get("source_ids")
+        if not isinstance(sources, list):
+            rejected.append({
+                "requirement_id": rid, "fact_id": info["fact_id"],
+                "reason": "extension_patch_inapplicable",
+            })
+            continue
+        source_ids_added: list[str] = []
+        if new_ref not in sources:
+            sources.append(new_ref)
+            source_ids_added.append(new_ref)
+        if evaluate_candidate is not None:
+            try:
+                problems = list(evaluate_candidate(candidate_data) or ())
+            except Exception as exc:  # noqa: BLE001 - fail closed to semantic revision
+                problems = [{"code": "extension_evaluation_failed", "reason": str(exc)}]
+        else:
+            diag = diagnose_stage1(candidate_data, novel, menu, cap, budget)
+            problems = list(diag.get("problems") or ())
+            if diag.get("prepared") is None and not problems:
+                problems = list(diag.get("issues") or ()) or [
+                    {"code": "extension_evaluation_failed", "reason": "prepared missing"},
+                ]
+        if problems:
+            codes = sorted({
+                str(problem.get("code") or "")
+                for problem in problems
+                if isinstance(problem, dict) and problem.get("code")
+            })
+            reason = "extension_validation_failed" + (
+                ":" + ",".join(codes) if codes else ""
+            )
+            rejected.append({
+                "requirement_id": rid, "fact_id": info["fact_id"],
+                "candidate_ref": new_ref, "reason": reason,
+            })
+            continue
+        working_data = candidate_data
+        resolved_indexes.extend(info["covered_issue_indexes"])
+        applied.append({
+            "requirement_id": rid,
+            "fact_id": info["fact_id"],
+            "from_source_id": old_ref,
+            "to_source_id": new_ref,
+            "extra_sec": info["extra_sec"],
+            "source_ids_added": source_ids_added,
+            "resolved_codes": sorted({
+                str(issues[idx][0] or "") for idx in info["covered_issue_indexes"]
+                if isinstance(issues[idx], (tuple, list)) and issues[idx]
+            }),
+        })
+    rejected.sort(key=lambda item: item.get("requirement_id") or "")
+    if not applied:
+        return {**outcome_base, "rejected": rejected}
+    resolved_indexes = sorted(set(resolved_indexes))
+    resolved_set = set(resolved_indexes)
+    remaining = [issue for idx, issue in enumerate(issues) if idx not in resolved_set]
     return {
-        "protocol_errors": [], "issues": list(validated),
-        "is_legal_empty": not validated,
+        "stage1": working_data,
+        "applied": applied,
+        "rejected": rejected,
+        "remaining_issues": remaining,
+        "resolved_indexes": resolved_indexes,
     }
 
 
