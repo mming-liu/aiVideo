@@ -18,7 +18,8 @@ from step01_script_gen.plan_voice_compiler import (
     _spans_merge_in_run, _voice_runs,
     anchor_pair_catalog, build_voice_budget_adjudication, collect_voice_compile_issues,
     compile_voice_units, compute_voice_budget_watermark, evaluate_anchor_union,
-    evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
+    evaluate_span_pair_compatibility, menu_group_compatibility, plan_continuous_quote_spans,
+    planb_cross_shot_enabled,
     quoted_inner_spans, source_union, validate_cross_shot_spans,
 )
 
@@ -91,7 +92,6 @@ source_id 为该义务选定的原文表编号，覆盖该义务并落在本事�
 anchor_id 是可选的细证据锚点编号，填空串表示以 source_id 同时作锚点，填非空编号时该编号落在 source_id 内部。
 先逐项核清主体、受事、时间、条件、否定、因果及言语意图，再写 requirements。程序按 source_id 与 anchor_id 派生声音段并计时，visual 免生声音段。
 原文表 @编号 为整段，带小数点的是同组可选摘录：重叠或逗号相邻选材会按整体合并计时，多项义务可共用同一合法编号；菜单标明可分段并选的无重叠摘录可分别选用。source_id 选标秒数（≤单镜上限）的编号，或标「跨镜」且满足方案 B 连续发声条件的完整闭合引语编号；标「仅来源」的整段用于 source_ids 或 visual 的完整依据。首稿提供 selection_catalog 时，按各项载体适用性、引语闭合范围、估时与跨镜资格选材。
-按原文连续顺序选材，全章声音总估时控制在预算内，优先精炼对白与关键旁白；程序按选材取文与计时。
 本计划需要原文对白。画面只能呈现可见动作与结果时用 visual。
 结构示例（占位值按本章替换，空数组按需填写）
 {"characters":["角色名"],"events":[{"id":"E1","summary":"事件概述","kind":"推进"}],"fatal_victims":[],
@@ -351,6 +351,86 @@ def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quo
     return False, None
 
 
+def stage1_budget_profile(budget_max, target_sec=None) -> dict:
+    """Keep chapter planning pressure distinct from the single-episode target."""
+    from shared.config import episode_split_enabled, episode_split_settings
+    budget = float(budget_max)
+    target = float(target_sec) if target_sec is not None else None
+    profile = {
+        "budget_sec": round(budget, 2),
+        "target_sec": round(target, 2) if target is not None else None,
+        "budget_kind": "single_episode",
+        "chapter_planning_target_sec": round(target, 2) if target is not None else None,
+        "single_episode_target_sec": round(target, 2) if target is not None else None,
+        "single_episode_hard_sec": round(budget, 2),
+        "max_episode_count": 1,
+    }
+    if episode_split_enabled():
+        cfg = episode_split_settings()
+        hard, count = float(cfg["hard_max_sec"]), int(cfg["max_count"])
+        if budget > hard + 1e-6:
+            per_episode = min(hard, target if target is not None else float(cfg["target_comfort_sec"]))
+            chapter_target = min(budget, per_episode * count)
+            profile.update(
+                target_sec=round(chapter_target, 2),
+                budget_kind="chapter",
+                chapter_planning_target_sec=round(chapter_target, 2),
+                single_episode_target_sec=round(per_episode, 2),
+                single_episode_hard_sec=hard,
+                max_episode_count=count,
+            )
+    return profile
+
+
+def _source_pressure_regions(novel, menu, quotes, profile):
+    """Non-overlapping source-coordinate pressure; never a semantic or cut decision."""
+    if not novel:
+        return []
+    count = min(4, max(1, int(profile["max_episode_count"])))
+    boundaries = [0]
+    starts = sorted({bounds[0] for ref, bounds in menu.items()
+                     if "." not in ref and 0 < bounds[0] < len(novel)})
+    for i in range(1, count):
+        desired = len(novel) * i / count
+        # Do not cut a closed quotation even in the planning pressure summary.
+        legal = [p for p in starts if p > boundaries[-1]
+                 and not any(q.start < p < q.end for q in quotes)]
+        if legal:
+            choice = min(legal, key=lambda p: (abs(p - desired), p))
+            boundaries.append(choice)
+    boundaries.append(len(novel))
+    slices = list(zip(boundaries, boundaries[1:]))
+    costs = [float(_estimate_duration(novel[a:b])) for a, b in slices]
+    total = sum(costs)
+    target = profile.get("chapter_planning_target_sec") or profile["budget_sec"]
+    return [{
+        "span": [a, b],
+        "source_estimate_sec": round(cost, 2),
+        "soft_voice_share_sec": round(float(target) * cost / total, 2) if total > 0 else None,
+        "closed_quotes": [[q.start, q.end] for q in quotes if a <= q.start < q.end <= b],
+    } for (a, b), cost in zip(slices, costs)]
+
+
+def _source_group_costs(novel, menu, cap):
+    """Compact ordinary merged-selection timing witnesses (not semantic authorization)."""
+    report = menu_group_compatibility(novel, menu, cap=cap)
+    costs = {ref: float(_estimate_duration(novel[a:b])) for ref, (a, b) in menu.items()}
+    rows = []
+    for group, info in report.items():
+        def _pair(row):
+            left, right = row["left"], row["right"]
+            merged = row.get("merged_sec")
+            sec = float(merged) if merged is not None else costs[left] + costs[right]
+            return [left, right, row["relation"], round(sec, 2)]
+        legal, overflow = info["legal_pairs"], info["overflow_pairs"]
+        rows.append({
+            "group": group, "legal_count": len(legal), "overflow_count": len(overflow),
+            "legal_examples": [_pair(row) for row in legal[:4]],
+            "overflow_examples": [_pair(row) for row in overflow[:2]],
+        })
+    return rows
+
+
 def source_capability_catalog(novel: str, menu, cap: float, *,
                               budget_max: float | None = None,
                               target_sec: float | None = None) -> dict:
@@ -417,14 +497,21 @@ def source_capability_catalog(novel: str, menu, cap: float, *,
             warnings.append("chapter_source_ratio_high")
         if budget > 0 and chapter_source > budget + 0.01:
             warnings.append("chapter_source_over_budget")
+        profile = stage1_budget_profile(budget, target_sec)
         result["budget"] = {
-            "budget_sec": round(budget, 2),
-            "target_sec": round(float(target_sec), 2) if target_sec is not None else None,
+            **profile,
             "chapter_source_sec": chapter_source,
             "source_to_budget_ratio": ratio,
             "warnings": warnings,
             "per_event": [],
         }
+        if isinstance(novel, str) and isinstance(menu, dict):
+            valid_menu = {row["source_id"]: menu[row["source_id"]] for row in rows
+                          if isinstance(row["source_id"], str)}
+            result["source_regions"] = _source_pressure_regions(novel, valid_menu, quotes, profile)
+            result["source_group_costs"] = _source_group_costs(novel, valid_menu, cap)
+            result["pair_cost_basis"] = "ordinary_only_excludes_cross_shot_authorization"
+            result["cost_scope"] = "soft_source_pressure_not_obligation_or_episode_cut"
     return result
 
 
@@ -4947,6 +5034,29 @@ def _check_proofs(payload, prepared, novel, findings):
     return _check_proofs_detailed(payload, prepared, novel, findings)["errors"]
 
 
+def semantic_review_wire_view(packet):
+    """Keep the archived diagnostics intact. Review actual choices, not repair alternatives."""
+    catalog = packet.get("selection_catalog")
+    if not isinstance(catalog, dict):
+        return packet
+    rows = [
+        {key: row[key] for key in (
+            "requirement_id", "source_id", "anchor_id", "covered",
+            "omitted_before", "omitted_after", "cross_shot_spans", "legal_split_spans",
+        ) if key in row}
+        for row in catalog.get("rows", ())
+        if row.get("source_id") == row.get("current_source_id")
+    ]
+    fidelity = catalog.get("content_fidelity") or {}
+    compact = {
+        "rows": rows, "no_solution": catalog.get("no_solution", []),
+        "requirement_count": catalog.get("requirement_count"),
+        # Visual rows already occur in selected and the actual fact carriers.
+        "content_fidelity": {k: v for k, v in fidelity.items() if k != "visual_obligations"},
+    }
+    return {**packet, "selection_catalog": compact}
+
+
 def semantic_review_packet(prepared, novel, *, revision_diffs=None):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
     from step01_script_gen import plan_voice_revision as pvr
@@ -7090,6 +7200,89 @@ def _solve_preflight_components(
         "budget_exhausted_component_ids": budget_exhausted_ids,
     }
     return solved, summary
+
+
+def repair_selection_options(data, problems, menu, novel, cap, budget, *, target_req_ids):
+    """Bounded advisory component search before a local model patch; no edits/acceptance."""
+    from step01_script_gen import plan_voice_revision as pvr
+
+    permissions = pvr.compute_target_permissions(problems, data)
+    targets = {rid for rid in target_req_ids or ()
+               if "source_id" in permissions.get(rid, {}).get("fields", ())}
+    if not targets:
+        return []
+    selection_codes = {
+        "voice_unrepresentable", "voice_quote_missing", "voice_cross_quote_conflict",
+        "voice_source_conflict", "voice_missing_anchor", "voice_outside_fact",
+        "anchor_omits_key_conclusion", "voice_budget_over", "BUDGET_INFEASIBLE",
+        "stage1_voice_event_order_conflict", "stage1_episode_capacity_overflow",
+    }
+    relevant = [
+        p for p in problems or () if isinstance(p, dict)
+        and p.get("code") in selection_codes
+    ]
+    involved = targets & {
+        rid for p in relevant
+        if isinstance(p.get("target_refs"), dict)
+        for rid in (p["target_refs"].get("requirement_ids") or ())
+    }
+    if not involved:
+        return []
+    # A roster-only or order-only target is a fixed neighbour for selection.
+    targets = involved
+    allowed = {rid: permissions[rid]["ops"] for rid in targets}
+    options = []
+    remaining_states = 2048
+    for comp in build_selection_components(data, menu, novel, cap):
+        comp_rids = set(comp["requirement_ids"])
+        if not comp_rids & involved:
+            continue
+        if remaining_states <= 0:
+            options.append({"component_id": comp["component_id"],
+                            "target_requirement_ids": sorted(comp_rids & targets),
+                            "status": COMPONENT_STATUS_SEARCH_BUDGET_EXHAUSTED,
+                            "search_exhausted": True, "authorized_complete_examples": []})
+            continue
+        fixed = {rid: [ref] for rid, ref in comp["current_refs"].items() if rid not in targets}
+        result = solve_selection_component(
+            comp, data, menu, novel, cap,
+            required_segments=_derive_component_required_segments(comp, data, menu, novel),
+            candidate_refs_by_req=fixed, max_states=min(512, remaining_states), max_solutions=8,
+            budget_max=budget, allowed_ops_by_rid=allowed,
+        )
+        remaining_states -= max(1, int(result.get("states_visited") or 0))
+        safe = []
+        for record in result.get("complete_solutions") or ():
+            if not (record.get("content_complete") and record.get("within_authorized_scope")
+                    and record.get("within_budget")):
+                continue
+            required = record["authorization"]["by_requirement"]
+            if any(not set(auth["required_fields"]) <= set(permissions.get(rid, {}).get("fields", ()))
+                   for rid, auth in required.items()):
+                continue
+            safe.append({
+                "assignment": record["assignment"],
+                "candidate": {
+                    rid: {key: row[key] for key in ("source_id", "anchor_id")}
+                    for rid, row in record["candidate"].items() if rid in targets
+                },
+                "total_sec": record["total_sec"],
+                "requires_semantic_review": True,
+            })
+            if len(safe) == 2:
+                break
+        options.append({
+            "component_id": comp["component_id"],
+            "target_requirement_ids": sorted(comp_rids & targets),
+            "fixed_requirement_ids": sorted(comp_rids - targets),
+            "status": result["status"],
+            "search_exhausted": bool(result["exhausted_budget"]),
+            "mechanical_count": result["mechanical_count"],
+            "complete_count": result["complete_count"],
+            "authorized_complete_examples": safe,
+            "scope": "selection_only_no_semantic_or_chapter_acceptance",
+        })
+    return options
 
 
 def preflight_stage1(

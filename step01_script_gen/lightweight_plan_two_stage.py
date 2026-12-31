@@ -2273,6 +2273,8 @@ def _selection_catalog_block(novel_text: str, menu, cap: float, *,
         novel_text, menu, cap, budget_max=budget_max, target_sec=target_sec,
     )
     return (
+        "\n区间配额只提示压力。按章节目标选材，守全章上限；长背景与心理结论用旁白，"
+        "可见动作用 visual，直接对白保留原话。普通组合计合并成本，跨镜资格另核，逐项保留条件和结论。"
         "\n首稿选材能力目录（selection_catalog，程序预计算，不依赖模型输出）：\n"
         + json.dumps({"selection_catalog": catalog}, ensure_ascii=False, separators=(",", ":"))
     )
@@ -3716,6 +3718,8 @@ def _run_voice_route_two_stage_plan(
                     contract_version=local_contract_version,
                     allowed_ops=local_allowed_ops,
                     target_req_ids=local_target_req_ids,
+                    target_sec=target_sec,
+                    episode_pressure=(baseline_coverage or {}).get("episode_pressure"),
                 )
                 request_schema = pvr.local_patch_schema(
                     allow_reorder=local_allow_reorder,
@@ -4630,7 +4634,7 @@ def _run_voice_route_two_stage_plan(
                 _rev_prompt = (
                     vr2.SEMANTIC_REVIEW_PROMPT
                     + "\n待核验锁定记录\n"
-                    + json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
+                    + json.dumps(vr2.semantic_review_wire_view(packet), ensure_ascii=False, separators=(",", ":"))
                     + "\n本章原文\n"
                     + novel_text
                     + protocol_reminder
@@ -5643,6 +5647,8 @@ def _run_two_stage_legacy_plan(
                 contract_version=local_contract_version,
                 allowed_ops=local_allowed_ops,
                 target_req_ids=local_target_req_ids,
+                target_sec=target_sec,
+                episode_pressure=(baseline_coverage or {}).get("episode_pressure"),
             )
             request_schema = pvr.local_patch_schema(
                 allow_reorder=local_allow_reorder,
@@ -6533,7 +6539,7 @@ def _run_two_stage_legacy_plan(
                     _rev_prompt = (
                         vr2.SEMANTIC_REVIEW_PROMPT
                         + "\n待核验锁定记录\n"
-                        + json.dumps(review_packet, ensure_ascii=False, separators=(",", ":"))
+                        + json.dumps(vr2.semantic_review_wire_view(review_packet), ensure_ascii=False, separators=(",", ":"))
                         + "\n本章原文\n"
                         + novel_text
                         + protocol_reminder

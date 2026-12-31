@@ -3116,6 +3116,8 @@ def build_local_revision_prompt(
     contract_version: str = "v2.1",
     allowed_ops=None,
     target_req_ids=None,
+    target_sec: float | None = None,
+    episode_pressure: dict | None = None,
 ) -> str:
     affected = set(scope["affected_fact_ids"])
     affected_facts = [
@@ -3178,6 +3180,15 @@ def build_local_revision_prompt(
             if text_norm and any(norm in text_norm or text_norm in norm for norm in excerpts):
                 affected_keys.add(key)
         affected_keys |= set(menu.keys())
+    from step01_script_gen import plan_voice_route as vr2
+
+    options = vr2.repair_selection_options(
+        baseline_stage1, problems, menu, novel_text, cap, budget,
+        target_req_ids=target_req_ids if target_req_ids is not None else scope.get("target_req_ids"),
+    ) if planb_cross_shot_enabled() else []
+    for component in options:
+        for candidate in component["authorized_complete_examples"]:
+            affected_keys.update(ref for ref in candidate["assignment"].values() if ref in menu)
     menu_text = local_menu_slice(novel_text, menu, affected_keys, cap=cap)
     problem_view = []
     for problem in problems or ():
@@ -3323,6 +3334,8 @@ def build_local_revision_prompt(
     watermark = compute_voice_budget_watermark(
         baseline_stage1, novel_text, menu, cap, budget,
     )
+    profile = vr2.stage1_budget_profile(budget, target_sec)
+    affected_events = {f.get("event_id") for f in affected_facts}
     compact_watermark = {
         "budget": watermark.get("budget_sec"),
         "selected": watermark.get("selected_total_sec"),
@@ -3334,8 +3347,24 @@ def build_local_revision_prompt(
                 item.get("selected_sec"), item.get("remaining_sec"),
             ]
             for item in (watermark.get("per_event") or ())
+            if add_facts_allowed or chapter_omission or item.get("event_id") in affected_events
         ],
     }
+    # The outer budget already carries the hard ceiling. In chapter mode
+    # target_sec is an alias of chapter_planning_target_sec.
+    if profile["budget_kind"] == "chapter":
+        compact_watermark["budget_profile"] = {
+            k: v for k, v in profile.items() if k not in {"budget_sec", "target_sec"}
+        }
+    elif target_sec is not None:
+        compact_watermark["target_sec"] = profile["target_sec"]
+    if isinstance(episode_pressure, dict) and episode_pressure:
+        compact_watermark["episode_pressure"] = {
+            key: episode_pressure[key] for key in (
+                "complete_voice_evidence", "voice_before_first_dialogue_sec",
+                "voice_through_first_dialogue_sec", "longest_non_dialogue_sec", "warnings",
+            ) if key in episode_pressure
+        }
     if watermark.get("warnings"):
         compact_watermark["warnings"] = list(watermark.get("warnings") or ())
     lines = [
@@ -3360,6 +3389,12 @@ def build_local_revision_prompt(
         json.dumps(affected_picks, ensure_ascii=False, separators=(",", ":")),
         "局部原文菜单",
         menu_text,
+        (
+            "程序联合选材（仅列授权范围内逐义务机械完整的示例；fixed_requirement_ids 原样保留。"
+            "total_sec 仅计本组，status 和计数仅描述受限候选池，搜索耗尽时可行性未知，须独立语义复核。"
+            "空示例不是证明章级无解）：" + json.dumps(options, ensure_ascii=False, separators=(",", ":"))
+            if options else ""
+        ),
         "待修复结构化问题",
         json.dumps(problem_view, ensure_ascii=False, separators=(",", ":")),
     ]
