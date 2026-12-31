@@ -677,3 +677,150 @@ def test_wp2_production_entry_rejects_short_counterexample_and_accepts_legal_con
                 carrier = req["carrier_fidelity"]
                 assert carrier["omitted_spans"] == []
                 assert carrier["content_complete"] is True
+
+
+def _wp2_mixed_fixture(second_statement):
+    first = "甲起身推门环视四周。"
+    second = "随即宣布取消今日行程。"
+    novel = first + second
+    menu = {"@1": (0, len(novel)), "@1.1": (0, len(first)),
+            "@1.2": (len(first), len(novel))}
+    data = {
+        "characters": ["甲"], "fatal_victims": [],
+        "events": [{"id": "E1", "kind": "main", "summary": "起身"},
+                   {"id": "E2", "kind": "main", "summary": "宣布"}],
+        "facts": [
+            {"id": "F1", "event_id": "E1", "claim": "起身宣布",
+             "source_ids": ["@1"], "requirements": [
+                 {"id": "R1", "statement": first + second, "delivery": "narration",
+                  "speaker": "", "source_id": "@1.1", "anchor_id": "@1.1"}]},
+            {"id": "F2", "event_id": "E2", "claim": "宣布",
+             "source_ids": ["@1.2"], "requirements": [
+                 {"id": "R2", "statement": second_statement, "delivery": "narration",
+                  "speaker": "", "source_id": "@1.2", "anchor_id": "@1.2"}]},
+        ],
+    }
+    component = route.build_selection_components(data, menu, novel, CAP)[0]
+    assert set(component["requirement_ids"]) == {"R1", "R2"}
+    return data, menu, novel, component
+
+
+def test_wp2_r2_cross_event_broadcast_cannot_complete_other_obligation():
+    data, menu, novel, comp = _wp2_mixed_fixture("随即宣布取消今日行程。")
+    result = route.solve_selection_component(
+        comp, data, menu, novel, CAP,
+        required_segments=["甲起身推门环视四周", "随即宣布取消今日行程"],
+        candidate_refs_by_req={"R1": ["@1.1"], "R2": ["@1.2"]},
+    )
+    assert result["mechanical_count"] == 1
+    sample = result["mechanical_samples"][0]
+    assert sample["covers_required_segments"] and sample["covers_all_anchors"]
+    assert sample["content_complete"] is False
+    assert sample["incomplete_requirement_ids"] == ["R1"]
+    assert result["status"] == route.COMPONENT_STATUS_INCOMPLETE_CANDIDATES_ONLY
+    assert result["complete_count"] == result["content_complete_count"] == 0
+    assert result["recommended_solutions"] == []
+    assert result["best_solution"] is None
+
+    # The same mechanically valid assignment is complete with independent obligations.
+    data["facts"][0]["requirements"][0]["statement"] = "甲起身推门环视四周。"
+    positive = route.solve_selection_component(
+        comp, data, menu, novel, CAP,
+        required_segments=["甲起身推门环视四周", "随即宣布取消今日行程"],
+        candidate_refs_by_req={"R1": ["@1.1"], "R2": ["@1.2"]},
+    )
+    assert positive["status"] == route.COMPONENT_STATUS_FEASIBLE
+    assert positive["complete_count"] == positive["content_complete_count"] == 1
+    assert positive["recommended_solutions"][0]["content_complete"] is True
+
+
+def test_wp2_r2_mixed_verbatim_paraphrase_preserves_uncovered_fact_clause():
+    first = "甲起身推门环视四周。"
+    second = "乙点头答应不再争辩。"
+    tail = "随后立刻转身离开大厅。"
+    novel = first + second + tail
+    a, b = len(first), len(first + second)
+    menu = {"@1": (0, len(novel)), "@1.1": (0, a),
+            "@1.2": (a, b), "@1.3": (a, len(novel))}
+    data = {"facts": [
+        {"id": "F1", "source_ids": ["@1.1"], "requirements": [
+            {"id": "R1", "statement": first, "delivery": "narration"}]},
+        {"id": "F2", "source_ids": ["@1.3"], "requirements": [
+            {"id": "R2", "statement": "乙答应后迅速离场", "delivery": "narration"}]},
+    ]}
+    comp = {"requirement_ids": ["R1", "R2"],
+            "current_refs": {"R1": "@1.1", "R2": "@1.2"}}
+    assert route._derive_component_required_segments(comp, data, menu, novel) == [
+        first[:-1], tail[:-1],
+    ]
+
+
+def test_wp2_r2_diagnostic_authorization_is_requirement_scoped():
+    chapter = _load_fixture()["minimal_18s"]
+    novel = chapter["novel_text"]
+    data = chapter["stage1_base"]
+    menu = _menu(novel)
+    diag = route.diagnose_stage1(data, novel, menu, CAP, 18.0)
+    targets = {
+        rid for problem in diag["problems"]
+        for rid in problem["target_refs"]["requirement_ids"]
+    }
+    assert {"R5", "R6"} <= targets
+    assert not ({"R1", "R2"} & targets)
+    rows = diag["selection_catalog"]["rows"]
+    assert any(row["requirement_id"] in {"R1", "R2"} for row in rows)
+    for row in rows:
+        if row["requirement_id"] in {"R1", "R2"}:
+            assert row["authorization"]["allowed_ops"] == []
+            if row["authorization"]["required_fields"] or row["authorization"]["required_ops"]:
+                assert row["within_authorized_scope"] is False
+
+    preflight = route.preflight_stage1(data, novel, menu, CAP, 18.0, diagnostics=diag)
+    unrelated = next(c for c in preflight["components"] if "R1" in c["requirement_ids"])
+    samples = unrelated["solver"]["mechanical_samples"]
+    assert samples
+    for sample in samples:
+        assert sample["authorization"]["allowed_ops"] == []
+        assert all(not auth["allowed_ops"]
+                   for auth in sample["authorization"]["by_requirement"].values())
+
+
+def test_wp2_r2_component_permissions_do_not_cross_obligations():
+    data, menu, novel, _comp = _wp2_mixed_fixture("随即宣布取消今日行程。")
+    # Same event or component membership does not grant another target's edit rights.
+    problems = [
+        {"target_refs": {"requirement_ids": ["R1"]},
+         "legal_actions": {"allowed_ops": ["fix_requirement_speaker"]}},
+        {"target_refs": {"requirement_ids": ["R2"]},
+         "legal_actions": {"allowed_ops": ["patch_requirements", "update_fact_sources"]}},
+    ]
+    allowed = route._problem_allowed_ops_by_rid(problems)
+    meta = {
+        "R1": {"fact_id": "F1", "event_id": "E1", "delivery": "narration",
+               "current_ref": "@1.1", "anchor_ref": "@1.1",
+               "anchor_span": Span(*menu["@1.1"]), "fact_sources": (Span(*menu["@1.1"]),)},
+        "R2": {"fact_id": "F2", "event_id": "E2", "delivery": "narration",
+               "current_ref": "@1.2", "anchor_ref": "@1.2",
+               "anchor_span": Span(*menu["@1.2"]), "fact_sources": (Span(*menu["@1.2"]),)},
+    }
+    rejected = route._evaluate_candidate_assignment(
+        novel, menu, meta, candidate_sources={"R1": "@1", "R2": "@1.2"},
+        allowed_ops_by_rid=allowed,
+    )
+    assert rejected["within_authorized_scope"] is False
+    assert rejected["authorization"]["by_requirement"]["R1"]["missing_ops"] == [
+        "update_fact_sources",
+    ]
+    assert rejected["authorization"]["by_requirement"]["R2"]["within_authorized_scope"] is True
+
+    accepted = route._evaluate_candidate_assignment(
+        novel, menu, meta, candidate_sources={"R1": "@1.1", "R2": "@1"},
+        allowed_ops_by_rid=allowed,
+    )
+    assert accepted["within_authorized_scope"] is True
+    assert accepted["authorization"]["by_requirement"]["R1"]["allowed_ops"] == [
+        "fix_requirement_speaker",
+    ]
+    assert accepted["authorization"]["by_requirement"]["R2"]["allowed_ops"] == [
+        "patch_requirements", "update_fact_sources",
+    ]

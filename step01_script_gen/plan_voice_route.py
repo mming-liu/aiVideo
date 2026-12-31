@@ -628,7 +628,7 @@ def _fidelity_meta_by_rid(
 def _evaluate_candidate_assignment(
     novel, menu, meta_by_rid, *,
     candidate_sources, candidate_anchors=None, current_sources=None,
-    allowed_ops=None, required_ops_by_rid=None, runs=None,
+    allowed_ops=None, allowed_ops_by_rid=None, required_ops_by_rid=None, runs=None,
 ) -> dict:
     """Evaluate one assignment combo with compiler-aligned timing and fidelity evidence."""
     from step01_script_gen import plan_voice_revision as pvr
@@ -715,6 +715,7 @@ def _evaluate_candidate_assignment(
     identity_view = {}
     required_fields: set[str] = set()
     required_ops: set[str] = set()
+    authorization_by_rid: dict[str, dict] = {}
     all_consistent = True
     for rid in rids:
         meta = meta_by_rid.get(rid) or {}
@@ -799,26 +800,57 @@ def _evaluate_candidate_assignment(
             "text": broadcast_text,
             "spans": pvr.span_range_rows(broadcast_spans),
         }
+        rid_fields: set[str] = set()
+        rid_ops: set[str] = set()
         if cand_ref != current_ref:
-            required_fields.add("source_id")
+            rid_fields.add("source_id")
         if cand_anchor != current_anchor:
-            required_fields.add("anchor_id")
+            rid_fields.add("anchor_id")
         fact_sources = meta.get("fact_sources") or ()
         if cand_span is not None and fact_sources and not any(
             fs.contains(cand_span) for fs in fact_sources
         ):
-            required_ops.add("update_fact_sources")
+            rid_ops.add("update_fact_sources")
         extra_ops = (
             required_ops_by_rid.get(rid)
             if isinstance(required_ops_by_rid, dict) else None
         )
-        for op in extra_ops or ():
-            required_ops.add(str(op))
+        rid_ops.update(str(op) for op in extra_ops or ())
+        required_fields.update(rid_fields)
+        required_ops.update(rid_ops)
+        if allowed_ops_by_rid is not None:
+            rid_allowed = set(allowed_ops_by_rid.get(rid, ()))
+            if allowed_ops is not None:
+                rid_allowed.intersection_update(allowed_ops)
+            authorization_by_rid[rid] = pvr.candidate_authorization(
+                required_fields=rid_fields, required_ops=rid_ops,
+                allowed_ops=rid_allowed,
+            )
     auth = pvr.candidate_authorization(
         required_fields=sorted(required_fields),
         required_ops=sorted(required_ops),
         allowed_ops=allowed_ops,
     )
+    if allowed_ops_by_rid is not None:
+        # The flat field is only the intersection; the actual verdict is per target.
+        common = set.intersection(*(
+            set(row["allowed_ops"]) for row in authorization_by_rid.values()
+        )) if authorization_by_rid else set()
+        auth.update(
+            allowed_ops=sorted(common),
+            missing_fields=sorted({
+                field for row in authorization_by_rid.values()
+                for field in row["missing_fields"]
+            }),
+            missing_ops=sorted({
+                op for row in authorization_by_rid.values() for op in row["missing_ops"]
+            }),
+            within_authorized_scope=all(
+                row["within_authorized_scope"] for row in authorization_by_rid.values()
+            ),
+            basis="problem_allowed_ops_by_requirement",
+            by_requirement=authorization_by_rid,
+        )
     record = pvr.candidate_combination_record(
         requirement_ids=rids,
         fact_ids=[
@@ -3444,13 +3476,29 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
     return result
 
 
-def _annotate_catalog_authorization(catalog, allowed_ops) -> None:
-    """Re-evaluate candidate catalog authorization against the problem's allowed ops."""
+def _problem_allowed_ops_by_rid(problems) -> dict[str, list[str]]:
+    """Only a problem's own requirement targets inherit its permitted operations."""
+    by_rid: dict[str, set[str]] = {}
+    for problem in problems or ():
+        if not isinstance(problem, dict):
+            continue
+        refs = problem.get("target_refs") or {}
+        legal = problem.get("legal_actions") or {}
+        if not isinstance(refs, dict) or not isinstance(legal, dict):
+            continue
+        ops = {op for op in _seq(legal.get("allowed_ops")) if isinstance(op, str) and op}
+        for rid in _seq(refs.get("requirement_ids")):
+            if isinstance(rid, str) and rid:
+                by_rid.setdefault(rid, set()).update(ops)
+    return {rid: sorted(ops) for rid, ops in sorted(by_rid.items())}
+
+
+def _annotate_catalog_authorization(catalog, allowed_ops_by_rid) -> None:
+    """Re-evaluate each catalog row against its own problem authorization."""
     from step01_script_gen import plan_voice_revision as pvr
 
-    if not isinstance(catalog, dict) or allowed_ops is None:
+    if not isinstance(catalog, dict) or allowed_ops_by_rid is None:
         return
-    ops = sorted({str(op) for op in allowed_ops if str(op)})
 
     def _apply(record) -> None:
         if not isinstance(record, dict):
@@ -3458,10 +3506,11 @@ def _annotate_catalog_authorization(catalog, allowed_ops) -> None:
         auth = record.get("authorization")
         if not isinstance(auth, dict):
             return
+        rid = str(record.get("requirement_id") or "")
         updated = pvr.candidate_authorization(
             required_fields=auth.get("required_fields") or (),
             required_ops=auth.get("required_ops") or (),
-            allowed_ops=ops,
+            allowed_ops=allowed_ops_by_rid.get(rid, ()),
         )
         record["authorization"] = updated
         record["within_authorized_scope"] = bool(
@@ -3477,8 +3526,9 @@ def _annotate_catalog_authorization(catalog, allowed_ops) -> None:
         for row in fidelity.get("visual_obligations") or ():
             _apply(row)
     catalog["authorization_scope"] = {
-        "allowed_ops": ops,
-        "basis": "problem_allowed_ops",
+        "allowed_ops": [],
+        "allowed_ops_by_rid": dict(allowed_ops_by_rid),
+        "basis": "problem_allowed_ops_by_requirement",
     }
 
 
@@ -3589,16 +3639,7 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
     if budget_adjudication is not None:
         coverage["budget_adjudication"] = budget_adjudication
     if isinstance(catalog, dict) and problems:
-        allowed = sorted({
-            str(op)
-            for problem in problems if isinstance(problem, dict)
-            for op in (
-                ((problem.get("legal_actions") or {}).get("allowed_ops")) or ()
-            )
-            if str(op)
-        })
-        if allowed:
-            _annotate_catalog_authorization(catalog, allowed)
+        _annotate_catalog_authorization(catalog, _problem_allowed_ops_by_rid(problems))
     result = {
         "prepared": prepared,
         "issues": list(issues),
@@ -6402,6 +6443,7 @@ def solve_selection_component(
     ordered_unique_refs: bool = False,
     budget_max: float | None = None,
     allowed_ops=None,
+    allowed_ops_by_rid=None,
 ) -> dict:
     """Solve joint menu selection for one interaction component via real compiler authority.
 
@@ -6583,6 +6625,7 @@ def solve_selection_component(
                 for rid in rids
             },
             allowed_ops=allowed_ops,
+            allowed_ops_by_rid=allowed_ops_by_rid,
             runs=runs,
         )
         record = {
@@ -6654,10 +6697,9 @@ def solve_selection_component(
             mechanical_view["covers_required_segments"] = covers_segments
             mechanical_view["covers_all_anchors"] = covers_anchors
             _store_sorted(mechanical_samples, mechanical_view, max_solutions)
-            if covers_segments and covers_anchors:
+            if covers_segments and covers_anchors and bool(record.get("content_complete")):
                 complete_count += 1
-                if record.get("content_complete"):
-                    content_complete_total += 1
+                content_complete_total += 1
                 if budget_max is not None and record.get("within_budget"):
                     within_budget_count += 1
                 record["covers_required_segments"] = True
@@ -6739,10 +6781,10 @@ def _derive_component_required_segments(
 
     When the component's obligation statements occur verbatim in the novel, the
     required segments are those statement clauses themselves so every candidate
-    must keep per-obligation evidence covered.  Otherwise (all statements are
-    paraphrases) fall back to uncovered clauses >= 4 normalized chars inside the
-    owning fact sources, restricted to the enclosing quote for spoken/inner
-    obligations so speaker lead-ins never trigger false omissions.
+    must keep per-obligation evidence covered.  For each paraphrased obligation,
+    also fall back to uncovered clauses >= 4 normalized chars inside the owning
+    fact sources, restricted to quotes for spoken/inner obligations so speaker
+    lead-ins never trigger false omissions.
     """
     from step01_script_gen import plan_voice_revision as pvr
 
@@ -6762,7 +6804,7 @@ def _derive_component_required_segments(
     quotes = [q for q, _ in quoted_ranges(novel)]
     statement_segments: list[str] = []
     seen_statement_norm: set[str] = set()
-    statement_found_any = False
+    verbatim_rids: set[str] = set()
     for fact in _seq(data.get("facts")):
         if not isinstance(fact, dict):
             continue
@@ -6773,7 +6815,8 @@ def _derive_component_required_segments(
         for req in _seq(fact.get("requirements")):
             if not isinstance(req, dict):
                 continue
-            if str(req.get("id") or "") not in rids:
+            rid = str(req.get("id") or "")
+            if rid not in rids:
                 continue
             statement_spans = pvr.statement_evidence_spans(
                 novel, str(req.get("statement") or ""),
@@ -6787,7 +6830,7 @@ def _derive_component_required_segments(
             chosen = in_sources or statement_spans
             if not chosen:
                 continue
-            statement_found_any = True
+            verbatim_rids.add(rid)
             for span in pvr.normalize_span_ranges(chosen):
                 body = novel[span.start:span.end]
                 pos = 0
@@ -6803,16 +6846,15 @@ def _derive_component_required_segments(
                 if len(norm_tail) >= 4 and norm_tail not in seen_statement_norm:
                     seen_statement_norm.add(norm_tail)
                     statement_segments.append(tail)
-    if statement_found_any:
-        return statement_segments
-    derived: list[str] = []
-    seen_norm: set[str] = set()
+    derived = list(statement_segments)
+    seen_norm = set(seen_statement_norm)
     for fact in _seq(data.get("facts")):
         if not isinstance(fact, dict):
             continue
         comp_reqs = [
             req for req in _seq(fact.get("requirements"))
-            if isinstance(req, dict) and str(req.get("id") or "") in rids
+            if isinstance(req, dict)
+            and str(req.get("id") or "") in rids - verbatim_rids
         ]
         if not comp_reqs:
             continue
@@ -6952,6 +6994,7 @@ def _solve_preflight_components(
     max_states: int = 5000,
     budget_max: float | None = None,
     allowed_ops=None,
+    allowed_ops_by_rid=None,
 ) -> tuple[list[dict], dict]:
     """Solve Stage 1 interaction components with the real compiler authority.
 
@@ -7004,6 +7047,7 @@ def _solve_preflight_components(
             max_states=max_states,
             budget_max=budget_max,
             allowed_ops=allowed_ops,
+            allowed_ops_by_rid=allowed_ops_by_rid,
         )
         st = result.get("status", "")
         if st in counts:
@@ -7064,17 +7108,8 @@ def preflight_stage1(
         known_characters=known_characters,
         allow_legacy_fatal=allow_legacy_fatal,
     )
-    if allowed_ops is None:
-        derived_ops = sorted({
-            str(op)
-            for problem in (diag.get("problems") or ())
-            if isinstance(problem, dict)
-            for op in (
-                ((problem.get("legal_actions") or {}).get("allowed_ops")) or ()
-            )
-            if str(op)
-        })
-        allowed_ops = derived_ops or None
+    problems = diag.get("problems") or ()
+    allowed_ops_by_rid = _problem_allowed_ops_by_rid(problems) if problems else None
     solved, summary = _solve_preflight_components(
         data, novel, menu, cap, diag,
         required_segments_by_component=required_segments_by_component,
@@ -7082,6 +7117,7 @@ def preflight_stage1(
         max_states=max_states,
         budget_max=budget,
         allowed_ops=allowed_ops,
+        allowed_ops_by_rid=allowed_ops_by_rid,
     )
     coverage = dict(diag.get("coverage") or {})
     coverage["component_summary"] = summary
