@@ -479,3 +479,219 @@ def test_b3_planb_default_off_zero_drift(monkeypatch):
     assert not row.get("legal_split_spans")
     assert not row.get("must_split_across_shots")
     assert len(compiled["shots"]) == len(spans)
+
+
+def _wp5_bound_units(plan, novel, menu):
+    """Inspect actual mounts. Do not infer a binding from a matching line of text."""
+    contract = plan["voice_contract"]
+    locked = {f"V{u['sequence']}": u for u in contract["lock"]["units"]}
+    rows = {row["locked_unit_uid"]: row for row in plan["voice_units"]}
+    bound = set()
+    for beat in contract["stage2"]["shot_beats"]:
+        if not beat["voice_id"]:
+            continue
+        unit = locked[beat["voice_id"]]
+        if not unit.get("cross_shot_spans"):
+            continue
+        uid = unit["unit_uid"]
+        row = rows[uid]
+        start, end = menu[beat["source_id"]]
+        span = unit["span"]
+        assert start <= span["start"] < span["end"] <= end
+        assert novel[span["start"]:span["end"]] == unit["text"] == row["echo_text"]
+        assert beat["event_id"] == unit["event_id"]
+        assert row["speaker"] == unit["speaker"]
+        meta, = [v for v in plan["speech"]["voices"].values() if v["unit_uid"] == row["unit_uid"]]
+        assert meta["voice_delivery"] == unit["delivery"]
+        assert uid not in bound
+        bound.add(uid)
+    return bound
+
+
+def _wp5_controlled_run(root, novel, plan, ir, status):
+    """Exercise V2 admission, compile and transaction with an explicitly offline sink."""
+    seen = []
+
+    def sink(candidate, source, *, plan, director_repair, bind_identity,
+             prior_handoff_revision, audit_model):
+        assert bind_identity and source == novel
+        director_repair.verify_commit_plan(candidate, plan)
+        execution = speech.resolve_speech_execution(candidate, plan=plan)
+        assert execution["status"] == speech.STATUS_RESOLVED
+        windows = [window for shot in candidate["shots"]
+                   for window in execution["shots"][shot["index"]]["windows"]]
+        assert all(window["voice_ref"] == "D1" for window in windows)
+        assert "".join(window["text"] for window in windows) == plan["dialogue_lines"][0]
+        seen.append(plan_digest(plan))
+        return candidate, {"status": status, "revision": "offline-wp5" if status == "COMMITTED" else ""}
+
+    result = production.run_v2_chapter_pipeline(
+        identity=ir["identity"], novel_text=novel, chapter_dir=root, chapter_context={},
+        plan=plan, expected_plan_sha256=plan_digest(plan), expected_novel_sha256=production._novel_sha256(novel),
+        author_fn=lambda **kw: copy.deepcopy(ir), two_stage_author=False, author_retries=0,
+        compile_patch_fn=pytest.fail, audit_patch_fn=pytest.fail, commit_fn=sink,
+        verify_next_handoff=False, max_total_calls=1,
+    )
+    assert seen == [plan_digest(plan)]
+    assert result["status"] == status
+    assert result["plan_sha256"] == plan_digest(plan)
+    assert (root / production.DIRECTOR_IR_FILENAME).exists() == (status == "COMMITTED")
+    if status == "COMMITTED":
+        saved = json.loads((root / production.DIRECTOR_IR_FILENAME).read_text(encoding="utf-8"))
+        assert plan_digest(saved) == result["ir_sha256"]
+        assert saved["plan_sha256"] == plan_digest(plan)
+    return result["status"]
+
+
+def test_wp5_cross_shot_stage_receipts_and_controlled_commit(monkeypatch, tmp_path, record_property):
+    from step01_v2 import episodes
+    from tests.step01_script_gen.test_route_a_planB_stage1_contract_fix import _extract_selection_catalog
+
+    _batch3_env(monkeypatch, planb=True, semantic=True)
+    novel, quote, speaker = ANON_NOVEL_24, ANON_QUOTE_24, "值班员"
+    menu = _run_menu(novel)
+    ref, = [key for key, (a, b) in menu.items() if novel[a:b] == quote]
+    stage1 = _single_spoken_stage1(ref, speaker, "值班员交代核验记录流程。", "值班员说明核验流程。")
+    diag = route.diagnose_stage1(stage1, novel, menu, CAP, BUDGET)
+    prepared = diag["prepared"]
+    stage2 = _build_stage2_with_visuals_and_fatal(prepared, menu)
+    reviewed = []
+
+    def reviewer(packet):
+        reviewed.append(copy.deepcopy(packet))
+        return _review_payload(packet, golden_speakers={"R1": speaker})
+
+    outputs = _run_both_schedulers(novel, [stage1, stage2], semantic_reviewer_factory=lambda: reviewer)
+    assert len(reviewed) == len(outputs) == 2
+    digests = set()
+    for name, (result, svc), packet in zip(("main", "legacy"), outputs, reviewed, strict=True):
+        assert result["executable"], result.get("failure")
+        assert svc.schemas == ["voice_lock_facts", "voice_lock_beats"]
+        plan = result["plan"]
+        digest = plan_digest(plan)
+        digests.add(digest)
+        catalog = _extract_selection_catalog(svc.requests[0].user_prompt)
+        candidates = {row["source_id"] for row in catalog["rows"] if row["cross_shot_eligible"]}
+        assert ref in candidates
+        compiled = {unit.unit_uid for unit in prepared.lock.units if unit.cross_shot_spans}
+        verified = route.evaluate_semantic_review_payload(
+            _review_payload(packet, golden_speakers={"R1": speaker}), prepared, novel_text=novel,
+        )
+        assert verified["is_legal_empty"] and not verified["protocol_errors"]
+        locked = {unit["unit_uid"] for unit in plan["voice_contract"]["lock"]["units"]
+                  if unit.get("cross_shot_spans")}
+        bound = _wp5_bound_units(plan, novel, menu)
+        root = tmp_path / name
+        root.mkdir()
+        frozen = root / "plan.json"
+        frozen.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        kwargs = dict(preset_plan_path=frozen, expected_plan_sha256=digest,
+                      expected_novel_sha256=production._novel_sha256(novel))
+        restored = production.prepare_frozen_plan(novel, **kwargs)
+        assert restored["admitted"] and restored["plan_sha256"] == digest
+        readback = _wp5_bound_units(restored["plan"], novel, menu)
+        assert len(compiled) == 1 and compiled == locked == bound == readback
+        locked_unit, = restored["plan"]["voice_contract"]["lock"]["units"]
+        assert locked_unit["speaker"] == speaker and locked_unit["text"] == quote
+        assert locked_unit["span"] == dict(zip(("start", "end"), menu[ref], strict=True))
+        assert locked_unit == prepared.snapshot["units"][0]
+        unit, = plan["voice_contract"]["lock"]["units"]
+        spans = tuple(map(tuple, unit["cross_shot_spans"]))
+        ir = _director_ir(restored["plan"], speaker, spans, quote)
+        schedule, children = episodes.prepare_episodes(restored["plan"], novel, ir["identity"], "")
+        assert schedule["episode_count"] == 1 and not children
+        _assert_full_downstream(restored["plan"], novel, speaker=speaker, quote=quote, spans=spans)
+        for status in ("COMMITTED", "BLOCK"):
+            observed = _wp5_controlled_run(root / status, novel, restored["plan"], ir, status)
+            receipt = dict(
+                scheduler=name, plan_sha256=digest, candidate_count=len(candidates),
+                diagnostic_compiled=len(compiled), semantic_stub_locked=len(locked),
+                bound=len(bound), frozen_readback=len(readback), controlled_sink=observed,
+                formal_consumed=0, evidence_kind="offline_stub",
+            )
+            record_property(f"wp5_{name}_{status}", json.dumps(receipt, sort_keys=True))
+        assert plan_digest(plan) == plan_digest(restored["plan"]) == digest
+        changed = copy.deepcopy(plan)
+        changed["voice_units"][0]["locked_unit_uid"] = "v_" + "0" * 64
+        frozen.write_text(json.dumps(changed, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="digest mismatch"):
+            production.prepare_frozen_plan(novel, **kwargs)
+        with pytest.raises(ValueError, match="voice_unit_changed|voice_contract_invalid"):
+            production.admit_production_plan(changed, novel)
+    assert len(digests) == 1
+
+
+def test_wp5_dual_scheduler_visual_and_death_binding_and_rejection(monkeypatch):
+    from step01_v2 import episodes
+
+    _batch3_env(monkeypatch, planb=True, semantic=True)
+    intro, speech_text, death = "船夫把缆绳系在石柱上。", "风浪马上就来。", "巨浪掀翻渡船，船夫当场沉没丧命。"
+    novel = intro + "船夫喊道：“" + speech_text + "”" + death
+    menu = _run_menu(novel)
+    ids = {novel[a:b]: key for key, (a, b) in menu.items()}
+    draft = _single_spoken_stage1(
+        ids[speech_text], "船夫", "船夫警告风浪。", "船夫系缆后警告风浪，随后丧命。", "渡船遇险。",
+    )
+    draft["fatal_victims"] = [dict(name="船夫", event_id="E1", evidence_id=ids[death],
+                                    flashback_evidence_id="")]
+    fact = draft["facts"][0]
+    for rid, text in (("R2", intro), ("R3", death)):
+        fact["source_ids"].append(ids[text])
+        fact["requirements"].append(dict(id=rid, delivery="visual", speaker="", statement=text,
+                                         source_id=ids[text], anchor_id=ids[text]))
+    stage2 = dict(unsupported_fact_ids=[], end_hook="", hook_voice_ids=[], shot_beats=[
+        dict(event_id="E1", text="船夫系缆。", purpose="准备", source_id=ids[intro],
+             voice_id="", visual_ids=["R2"], fatal_victims=[]),
+        dict(event_id="E1", text="船夫喊话。", purpose="警告", source_id=ids[speech_text],
+             voice_id="V1", visual_ids=[], fatal_victims=[]),
+        dict(event_id="E1", text="巨浪掀翻渡船。", purpose="遇难", source_id=ids[death],
+             voice_id="", visual_ids=["R3"], fatal_victims=["船夫"]),
+    ])
+    for result, svc in _run_both_schedulers(
+        novel, [draft, stage2], semantic_reviewer_factory=lambda: _review_payload,
+    ):
+        assert result["executable"], result.get("failure")
+        assert svc.schemas == ["voice_lock_facts", "voice_lock_beats"]
+        plan = result["plan"]
+        assert plan["fatal_beat_refs"] == {"船夫": "b03"}
+        assert production.admit_production_plan(plan, novel)["admitted"]
+        schedule, children = episodes.prepare_episodes(plan, novel, {}, "")
+        assert not children and schedule["episodes"][0]["beat_uids"] == ["b01", "b02", "b03"]
+    prepared = route.prepare(draft, novel, menu, CAP, BUDGET)
+    for code in ("stage2_fatal_beat_premature", "visual_binding_missing"):
+        bad = copy.deepcopy(stage2)
+        beats = bad["shot_beats"]
+        if code == "stage2_fatal_beat_premature":
+            beats[0]["fatal_victims"], beats[2]["fatal_victims"] = ["船夫"], []
+        else:
+            beats[2]["visual_ids"] = []
+        with pytest.raises(route.PickErrors) as caught:
+            route.bind(bad, prepared, menu, novel)
+        assert code in {issue[0] for issue in caught.value.issues}
+
+
+def test_wp5_wrong_speaker_has_candidates_but_no_reviewed_lock(monkeypatch):
+    _batch3_env(monkeypatch, planb=True, semantic=True)
+    novel = "助手在旁记录。" + ANON_NOVEL_24
+    menu = _run_menu(novel)
+    ref, = [k for k, (a, b) in menu.items() if novel[a:b] == ANON_QUOTE_24]
+    draft = _single_spoken_stage1(ref, "助手", "值班员说明核验流程。", "值班员交代核验流程。")
+    draft["characters"].append("值班员")
+    diag = route.diagnose_stage1(draft, novel, menu, CAP, BUDGET)
+    assert any(row["cross_shot_eligible"] and row["source_id"] == ref
+               for row in route.source_capability_catalog(novel, menu, CAP)["rows"])
+    assert any(u.cross_shot_spans for u in diag["prepared"].lock.units)
+    for runner in (lw.generate_lightweight_outline_result, lpt._run_two_stage_legacy_plan):
+        findings = []
+
+        def reject(packet):
+            answer = _review_payload(packet, golden_speakers={"R1": "值班员"})
+            findings.extend(answer["findings"])
+            return answer
+
+        svc = _SeqSvc([draft])
+        result = runner(novel, service=svc, budget_max=BUDGET, semantic_reviewer=reject)
+        assert [item["code"] for item in findings] == ["speaker_attribution_error"]
+        assert not result["executable"] and result.get("plan") is None
+        assert "voice_lock_beats" not in svc.schemas
+        assert "speaker_attribution_error" in result["revision"]["convergence"][0]["problem_codes"]
