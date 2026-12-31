@@ -2898,6 +2898,210 @@ def _spoken_checks(prepared, novel):
     return checks
 
 
+# ---------------------------------------------------------------------------
+# Deterministic roster-closure precheck (spoken / inner_monologue speakers)
+# ---------------------------------------------------------------------------
+# Speech-attribution grammar tokens (content-agnostic; never chapter names).
+_ROSTER_SPEECH_VERB_TOKENS = (
+    "厉声道", "低声道", "沉声道", "颤声道", "冷声道", "高声道", "扬声道", "漫声道",
+    "扬声问", "扬声说", "漫声说", "哄笑说", "笑着说", "笑说", "哭说", "怒说",
+    "低声说", "厉声说", "沉声说", "颤声说", "声说道", "声说", "声道",
+    "说道", "喊道", "问道", "答道", "喝道", "叫道", "骂道", "笑道", "哭道", "叹道",
+    "惊道", "暗道", "想道", "心道", "吟道", "唱道", "念道", "嚷道", "应道", "回道",
+    "哭喊", "叫嚷", "冷笑", "发问", "喝问", "追问", "反问", "尖叫",
+    "叫唤", "答应", "低语", "嘀咕", "开口", "回应", "吩咐", "命令", "自语", "怒喝",
+    "说", "道", "喊", "问", "答", "叫", "骂", "喝", "应", "曰",
+)
+_ROSTER_MODIFIER_TOKENS = (
+    "杀气腾腾", "沉住气", "恶狠狠", "内心惊", "内心", "暗自", "心里", "心中", "暗想",
+    "心想", "厉声", "低声", "高声", "扬声", "沉声", "颤声", "冷声", "轻声", "大声",
+    "小声", "尖声", "漫声", "怒声", "哄笑", "尖叫", "叫唤", "笑着", "哭着", "冷冷",
+    "淡淡", "缓缓", "慢慢", "连忙", "赶紧", "急忙", "立刻", "马上", "一边", "同时",
+    "接着", "随后", "然后", "于是", "忽然", "突然", "顿时", "当下", "当时", "这时",
+    "此时", "起来", "下去", "出来", "进来",
+    "地", "着", "的", "了", "却", "便", "就", "又", "也", "都", "才", "正", "已",
+    "忙", "连",
+)
+_ROSTER_LEADING_FILLERS = (
+    "这时", "此时", "当下", "当时", "随后", "然后", "于是", "接着", "只见", "只听",
+    "忽然", "突然", "顿时", "已经", "却", "便", "就", "又", "也", "都", "才", "正",
+)
+_ROSTER_ADDRESSEE_MARKS = ("对", "向", "朝", "冲")
+_ROSTER_PREDICATE_START = frozenset(
+    "对向朝冲说喊道问答叫骂喝应曰哭笑怒厉颤冷高扬漫低沉轻急缓尖赶走跑站坐转抬"
+    "拿放抓推拉跳起飞落停望看听想忙连便就又也都才正已忽突立马当此那这却将把被"
+    "在从到来了着过地得杀"
+)
+_ROSTER_GENERIC_SPEAKERS = frozenset({
+    "有人", "来人", "那人", "这人", "此人", "众人", "大家", "旁人", "对方", "他人",
+    "某人", "人们", "他们", "她们", "我们", "你们", "他", "她", "我", "你", "它",
+    "谁", "哪位",
+})
+# Location/descriptor prefix + generic person suffix (e.g. ``岸边有人``); plural
+# role nouns such as ``守夜人们`` are NOT generic suffixes and stay checkable.
+_ROSTER_GENERIC_SUFFIXES = ("有人", "来人", "那人", "这人", "此人", "某人")
+
+
+def _strip_roster_tokens(text: str, tokens) -> str:
+    text = str(text or "").strip()
+    ordered = sorted(tokens, key=len, reverse=True)
+    changed = True
+    while changed and text:
+        changed = False
+        for token in ordered:
+            if text.endswith(token):
+                text = text[:-len(token)].strip()
+                changed = True
+                break
+    return text
+
+
+def statement_attributed_speaker(statement) -> str:
+    """Deterministically extract the attributed speaker from a requirement statement.
+
+    Only the leading attribution clause before the first punctuation/colon/quote is
+    parsed, and only when it ends with an explicit speech verb (e.g. ``X对Y说：`` /
+    ``X喊道：`` / ``X们哄笑说：``).  Anything else (narration, action descriptions,
+    pronoun-only attributions such as ``有人``/``来人``) returns ``""`` so the check
+    never guesses and leaves semantic speaker attribution to semantic review.
+    """
+    text = str(statement or "").strip()
+    if not text:
+        return ""
+    boundary = re.search(r"[，,。；;！？!?：:、“”\"「」\n]", text)
+    head = (text[:boundary.start()] if boundary else text).strip()
+    if not head:
+        return ""
+    speech_verb = ""
+    for token in sorted(_ROSTER_SPEECH_VERB_TOKENS, key=len, reverse=True):
+        if head.endswith(token):
+            speech_verb = token
+            break
+    if not speech_verb:
+        return ""
+    stripped = head[:-len(speech_verb)]
+    stripped = _strip_roster_tokens(stripped, _ROSTER_MODIFIER_TOKENS)
+    for mark in _ROSTER_ADDRESSEE_MARKS:
+        idx = stripped.rfind(mark)
+        if idx > 0:
+            stripped = stripped[:idx]
+            break
+    stripped = _strip_roster_tokens(stripped, _ROSTER_MODIFIER_TOKENS)
+    for filler in sorted(_ROSTER_LEADING_FILLERS, key=len, reverse=True):
+        if stripped.startswith(filler):
+            stripped = stripped[len(filler):].strip()
+            break
+    stripped = stripped.strip()
+    if len(stripped) < 2:
+        return ""
+    for generic in _ROSTER_GENERIC_SUFFIXES:
+        if stripped.endswith(generic):
+            return generic
+        if generic in stripped:
+            return generic
+    if stripped in _ROSTER_GENERIC_SPEAKERS:
+        return stripped
+    if len(stripped) > 6:
+        return ""
+    for index in range(2, len(stripped)):
+        if stripped[index] in _ROSTER_PREDICATE_START:
+            stripped = stripped[:index].strip()
+            break
+    if len(stripped) < 2 or len(stripped) > 6:
+        return ""
+    return stripped
+
+
+def roster_closure_problems(data, *, menu=None, novel=None, cap=None) -> list[dict]:
+    """Pre-semantic-review deterministic roster closure check.
+
+    Every ``spoken`` / ``inner_monologue`` obligation whose statement explicitly
+    attributes the speech to a named speaker must have that speaker declared in
+    ``characters``.  A missing speaker yields an ``invalid_speaker`` problem that
+    names the missing speaker and the obligation id, routed through the existing
+    deterministic feedback / local-revision channel (``update_characters`` +
+    ``fix_requirement_speaker``) without consuming the semantic-review envelope.
+    """
+    if not isinstance(data, dict):
+        return []
+    raw_chars = data.get("characters")
+    characters = [
+        str(c).strip() for c in (raw_chars if isinstance(raw_chars, (list, tuple)) else ())
+        if isinstance(c, str) and str(c).strip()
+    ]
+    char_set = set(characters)
+    from step01_script_gen import plan_voice_revision as pvr
+
+    problems: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    roster_prefixes = tuple(sorted((c for c in char_set if c), key=len, reverse=True))
+    facts = data.get("facts")
+    for fact in facts if isinstance(facts, list) else ():
+        if not isinstance(fact, dict):
+            continue
+        fid = str(fact.get("id") or "")
+        requirements = fact.get("requirements")
+        for req in requirements if isinstance(requirements, list) else ():
+            if not isinstance(req, dict):
+                continue
+            if str(req.get("delivery") or "") not in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                continue
+            rid = str(req.get("id") or "")
+            if not rid:
+                continue
+            statement = str(req.get("statement") or "").strip()
+            if any(statement.startswith(name) for name in roster_prefixes):
+                continue
+            attributed = statement_attributed_speaker(statement)
+            if not attributed or attributed in _ROSTER_GENERIC_SPEAKERS:
+                continue
+            base_name = (
+                attributed[:-1]
+                if attributed.endswith("们") and len(attributed) >= 3
+                else attributed
+            )
+            if base_name in char_set or attributed in char_set:
+                continue
+            if len(base_name) >= 2 and any(
+                len(c) >= 2 and (base_name in c or c in base_name) for c in char_set
+            ):
+                # Short form / fuller form of a declared roster character.
+                continue
+            speaker = str(req.get("speaker") or "")
+            if attributed == speaker or base_name == speaker:
+                # Already reported by the existing invalid_speaker field check.
+                continue
+            missing = base_name or attributed
+            key = (rid, missing)
+            if key in seen:
+                continue
+            seen.add(key)
+            reason = (
+                f"义务 {rid} 的 spoken 说话人「{missing}」不在角色名册中"
+                f"（当前名册：{'、'.join(characters) or '空'}）；"
+                f"请将「{missing}」补入 characters 并核对该义务 speaker"
+            )
+            rec = {
+                "code": "invalid_speaker",
+                "path": rid,
+                "reason": reason,
+                "detail": reason,
+                "owner": "stage1",
+                "target_refs": {"requirement_ids": [rid]},
+                "structured_target_verified": True,
+                "evidence": {
+                    "requirement_id": rid,
+                    "fact_id": fid,
+                    "missing_speaker": missing,
+                    "current_characters": list(characters),
+                    "attribution_source": "statement",
+                    "attributed_speaker": attributed,
+                },
+            }
+            problems.append(pvr.enrich_problem(rec, data, menu=menu, novel=novel, cap=cap))
+    return problems
+
+
 def review_schema(packet):
     narration = packet.get("narration_checks")
     spoken = packet.get("spoken_checks")

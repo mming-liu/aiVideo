@@ -1691,7 +1691,25 @@ def test_r12_sem_reselect_guard_malformed_second_review_fails_closed(records, mo
     result, svc = _run(novel, bad, first, reject_review, first, {"findings": "bad"}, second)
     assert result["executable"] is False
     assert result["failure"]["code"] == "semantic_review_protocol_invalid"
-    assert len(svc.requests) == 5
+    # Protocol errors use a separate bounded retry counter (REVIEW_PROTOCOL_RETRY_LIMIT=1)
+    # instead of burning the substantive review/revision envelope: the malformed second
+    # review is retried once with the next stub payload and then fails closed.
+    assert len(svc.requests) == 6
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.FACT_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+        route.SEMANTIC_REVIEW_SCHEMA["name"],
+    ]
+    assert result["revision"]["review_envelope"] == {
+        "substantive_used": 1,
+        "substantive_limit": lpt.REVIEW_CALL_LIMIT,
+        "protocol_used": 2,
+        "protocol_retry_used": lpt.REVIEW_PROTOCOL_RETRY_LIMIT,
+        "protocol_retry_limit": lpt.REVIEW_PROTOCOL_RETRY_LIMIT,
+    }
     assert "semantic_review_protocol_error" in result["acceptance"]["codes"]
     assert records[-1]["next_action"] == "stop"
 
