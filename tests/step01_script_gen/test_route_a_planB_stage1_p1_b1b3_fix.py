@@ -725,7 +725,7 @@ def test_b3_deterministic_extension_rejection_controls():
     )
     assert over_budget["applied"] == [] and over_budget["stage1"] is None
     assert over_budget["rejected"][0]["reason"] == (
-        "extension_validation_failed:BUDGET_INFEASIBLE"
+        "extension_validation_failed:voice_budget_over"
     )
 
     # Cross speaker: extension overlaps another speaker's selected voice span.

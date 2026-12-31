@@ -2419,7 +2419,9 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
     if voice_route:
         if stage1:
             lines.append("依据原文表修正来源、信息义务或声音选材，保留全部关键信息和人物归属。返回完整 Stage 1 JSON。")
-            if _code_set(problems) & {"voice_unrepresentable", "BUDGET_INFEASIBLE"}:
+            if _code_set(problems) & {
+                "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_budget_over",
+            }:
                 lines.append("保留完整事实来源和逐字原文。备选仅供重新划分独立义务，先核实语义充分性，再同步选锚点和声段。"
                              "每项单一载体，仅可见动作可独立归画面，抽象意义保留声音。重叠或逗号相邻按整体计时。"
                              "同组多项义务可共用同一合法编号，并同步更新 fact.source_ids 与 anchor_id。")
@@ -2490,7 +2492,7 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
                 "必要时拆分主张，可见动作单列 visual，需听见的信息保留 voice。"
                 "连续原文只在真实句末分镜；若找不到充分替代，保留原证据供校验。"
             )
-        if "BUDGET_INFEASIBLE" in _code_set(problems):
+        if _code_set(problems) & {"BUDGET_INFEASIBLE", "voice_budget_over"}:
             lines.append("合并重复表达，重选同义且充分的精简原文，保留关键事实。")
     else:
         lines.append("以上方已锁定的事实、证据、人物和事件为准，只修订 Stage 2 节拍、声音及绑定等输出字段，返回完整 Stage 2 JSON。")
@@ -2500,7 +2502,8 @@ def _feedback_block(problems, *, stage1: bool, draft: dict | None, voice_route=F
         code = str(p.get("code") or "")
         semantic = code in vr2.SEMANTIC_ISSUE_CODES
         if i >= 8 and not semantic and code not in {
-            "stage1_evidence_unrepresentable", "BUDGET_INFEASIBLE", "carrier_visual_infeasible",
+            "stage1_evidence_unrepresentable", "BUDGET_INFEASIBLE", "voice_budget_over",
+            "carrier_visual_infeasible",
             "stage2_illegal_voice_split", "stage1_source_ref_invalid", "stage1_evidence_not_in_novel",
         }:
             continue
@@ -2732,7 +2735,9 @@ def _problem_owner(problem: dict, *, stage1: bool) -> str:
         return "semantic_review"
     if stage1:
         return "stage1"
-    if code in {"voice_contract_unsupported", "BUDGET_INFEASIBLE"} or code.startswith("stage1_"):
+    if code in {
+        "voice_contract_unsupported", "BUDGET_INFEASIBLE", "voice_budget_over",
+    } or code.startswith("stage1_"):
         return "stage1"
     if code == "stage2_v2_admission_failed":
         admission_code = str(problem.get("admission_code") or "").strip()
@@ -4095,16 +4100,23 @@ def _run_voice_route_two_stage_plan(
                 stop_reason = ""
                 stop_evidence = {}
                 detail_extra = ""
-                if "BUDGET_INFEASIBLE" in codes or _planb_no_solution_problems(stage1_problems):
+                _budget_fast_stop = vr2.budget_fast_stop_problems(stage1_problems)
+                if _budget_fast_stop or _planb_no_solution_problems(stage1_problems):
                     stop_reason = "no_legal_candidate"
                     stop_evidence = {
                         "reason": (
                             "确定性诊断确认无可行解（BUDGET_INFEASIBLE）"
-                            if "BUDGET_INFEASIBLE" in codes
+                            if _budget_fast_stop
                             else "确定性诊断确认无可行解（voice_unrepresentable）"
                         ),
                         "problem_signature": _problem_signature(stage1_problems),
                     }
+                    if _budget_fast_stop:
+                        stop_evidence["budget_adjudication"] = (
+                            (_budget_fast_stop[0].get("evidence") or {}).get(
+                                "budget_adjudication"
+                            )
+                        )
                     detail_extra = "；确定性诊断确认无可行解"
                 elif _unprotectable_baseline:
                     stop_reason = "baseline_unprotectable"
@@ -6024,18 +6036,27 @@ def _run_two_stage_legacy_plan(
             _lstop_evidence: dict = {}
             _ldetail_extra = ""
             _early_codes = _code_set(stage1_problems)
+            _legacy_budget_fast_stop = (
+                vr2.budget_fast_stop_problems(stage1_problems) if voice_route else []
+            )
             if (voice_route
-                    and ("BUDGET_INFEASIBLE" in _early_codes
+                    and (_legacy_budget_fast_stop
                          or _planb_no_solution_problems(stage1_problems))):
                 _lstop_reason = "no_legal_candidate"
                 _lstop_evidence = {
                     "reason": (
                         "确定性诊断确认无可行解（BUDGET_INFEASIBLE）"
-                        if "BUDGET_INFEASIBLE" in _early_codes
+                        if _legacy_budget_fast_stop
                         else "确定性诊断确认无可行解（voice_unrepresentable）"
                     ),
                     "problem_signature": _legacy_problem_signature(stage1_problems),
                 }
+                if _legacy_budget_fast_stop:
+                    _lstop_evidence["budget_adjudication"] = (
+                        (_legacy_budget_fast_stop[0].get("evidence") or {}).get(
+                            "budget_adjudication"
+                        )
+                    )
                 _ldetail_extra = "；确定性诊断确认无可行解"
             elif _legacy_unprotectable_baseline:
                 _lstop_reason = "baseline_unprotectable"

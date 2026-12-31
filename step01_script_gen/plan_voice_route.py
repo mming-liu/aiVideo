@@ -13,10 +13,11 @@ from step01_script_gen.plan_feasibility import find_legal_split, norm_carrier_te
 from step01_script_gen.timecode import _estimate_duration, active_shot_cap
 from step01_script_gen.plan_voice_compiler import (
     VISUAL, FactLock, Requirement, Span, VoiceCompileError, VoiceLock, VoicePick, VoiceTimingError,
-    ANCHOR_UNION_INFEASIBLE_CLASS, VOICE_BUDGET_RATIO_WARN,
+    ANCHOR_UNION_INFEASIBLE_CLASS, VOICE_BUDGET_OVER_CODE, VOICE_BUDGET_RATIO_WARN,
+    VoiceBudgetIssueMessage,
     _spans_merge_in_run, _voice_runs,
-    anchor_pair_catalog, collect_voice_compile_issues, compile_voice_units,
-    compute_voice_budget_watermark, evaluate_anchor_union,
+    anchor_pair_catalog, build_voice_budget_adjudication, collect_voice_compile_issues,
+    compile_voice_units, compute_voice_budget_watermark, evaluate_anchor_union,
     evaluate_span_pair_compatibility, plan_continuous_quote_spans, planb_cross_shot_enabled,
     quoted_inner_spans, source_union, validate_cross_shot_spans,
 )
@@ -1009,7 +1010,8 @@ def _resolve_issue_req_ids(path, reason, raw_data, req_lookup, *, code: str = ""
 
 
 def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
-                         raw_source_ids=None, raw_anchor_ids=None):
+                         raw_source_ids=None, raw_anchor_ids=None,
+                         budget_adjudication=None):
     """Attach unified StructuredProblem records with validator-produced evidence/legal_actions."""
     from step01_script_gen import plan_voice_revision as pvr
 
@@ -1064,7 +1066,10 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
             legal = {"allowed_ops": list(pvr.MINIMAL_OPS_BY_CODE["invalid_speaker"])}
             if uid in req_lookup:
                 target_refs = {"requirement_ids": [uid]}
-        elif code in ("voice_unrepresentable", "voice_source_conflict", "BUDGET_INFEASIBLE"):
+        elif code in (
+            "voice_unrepresentable", "voice_source_conflict",
+            "BUDGET_INFEASIBLE", VOICE_BUDGET_OVER_CODE,
+        ):
             ids = list(resolved_ids)
             if code == "voice_source_conflict" and raw_data and ids:
                 # Surface every obligation whose selected span merges with the
@@ -1136,6 +1141,9 @@ def _structured_problems(issues, data, menu, novel, cap, *, owner=None,
             budget_evidence = getattr(reason, "budget_evidence", None)
             if isinstance(budget_evidence, dict) and budget_evidence:
                 evidence.update(budget_evidence)
+            if (budget_adjudication is not None
+                    and code in ("BUDGET_INFEASIBLE", VOICE_BUDGET_OVER_CODE)):
+                evidence["budget_adjudication"] = copy.deepcopy(budget_adjudication)
             anchor_items = [
                 (uid, req.anchor, req.delivery)
                 for uid, req in requirements_obj.items() if uid in ids
@@ -1872,7 +1880,8 @@ def _legal_pair_candidates(novel, menu, requirements, ids, *, span, group_bases,
     return [(left, right, relation, True) for left, right, relation in fallback[:4]]
 
 
-def _timing_issues(error, data, novel, menu, requirements, *, budget_floor=None):
+def _timing_issues(error, data, novel, menu, requirements, *, budget_adjudication=None):
+    adjudication = budget_adjudication if isinstance(budget_adjudication, dict) else {}
     refs = {p["requirement_id"]: p["source_id"] for p in data["voice_picks"]}
     anchors = {q["id"]: q["anchor_id"] for f in data["facts"] for q in f["requirements"]}
     fact_by_req = {
@@ -2103,26 +2112,31 @@ def _timing_issues(error, data, novel, menu, requirements, *, budget_floor=None)
             if options:
                 options.sort(key=lambda item: item[0])
                 reason += "。备选 " + "、".join(label for _, label in options[:2])
-        issues.append((error.code, path, reason))
-    if (error.failed and isinstance(budget_floor, dict)
-            and budget_floor.get("floor_complete")
-            and budget_floor.get("floor_sec") is not None
-            and float(budget_floor["floor_sec"]) > float(error.budget) + 0.01):
-        floor_sec = round(float(budget_floor["floor_sec"]), 2)
-        units_ok_sec = round(float(budget_floor.get("units_ok_sec") or 0.0), 2)
+        if error.failed:
+            issue_code = error.code
+        elif adjudication.get("fast_stop_allowed") is True:
+            issue_code = "BUDGET_INFEASIBLE"
+        else:
+            issue_code = VOICE_BUDGET_OVER_CODE
+        issues.append((issue_code, path, reason))
+    if (error.failed and isinstance(adjudication, dict)
+            and adjudication.get("fast_stop_allowed") is True
+            and (adjudication.get("necessary_cost_lower_bound") or {}).get("complete") is True):
+        floor_sec = round(float(
+            (adjudication.get("necessary_cost_lower_bound") or {}).get("floor_sec") or 0.0
+        ), 2)
         evidence = {
-            "floor_sec": floor_sec,
+            "budget_adjudication": adjudication,
+            "necessary_cost_lower_bound_sec": floor_sec,
             "budget": float(error.budget),
-            "units_ok_sec": units_ok_sec,
-            "groups": list(budget_floor.get("groups") or ()),
-            "floor_complete": True,
+            "verdict": adjudication.get("verdict"),
+            "fast_stop_allowed": True,
         }
         issues.append((
             "BUDGET_INFEASIBLE", "units",
-            _StructuredIssueMessage(
-                f"BUDGET_INFEASIBLE at units（全章下界 {floor_sec:.2f}s / 预算 "
-                f"{error.budget:g}s；可编译单元 {units_ok_sec:.2f}s；含不可拆段乐观替换下界，"
-                "确定性预算不可行）",
+            VoiceBudgetIssueMessage(
+                f"BUDGET_INFEASIBLE at units（已证明必要成本下界 {floor_sec:.2f}s > 预算 "
+                f"{error.budget:g}s；候选空间与固定条件见 budget_adjudication）",
                 budget_evidence=evidence,
             ),
         ))
@@ -2423,7 +2437,7 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
 
 
 def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complete=True,
-                          *, floor_sec=None, floor_complete=False) -> dict:
+                          *, budget_adjudication=None) -> dict:
     """Deterministic concrete-unit timing identity for non-regression adoption checks."""
     unit_rows = []
     compiled_sec = 0.0
@@ -2471,16 +2485,32 @@ def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complet
         rid for row in failed_rows for rid in row["requirement_ids"]
     }
     all_ids = sorted({str(rid) for rid in (obligation_ids or ()) if str(rid)})
-    has_floor = bool(
-        floor_complete and isinstance(floor_sec, (int, float))
-        and not isinstance(floor_sec, bool)
-    )
+    adj = budget_adjudication if isinstance(budget_adjudication, dict) else {}
+    heuristic = adj.get("heuristic_repair_estimate")
+    lower = adj.get("necessary_cost_lower_bound")
+    heuristic = heuristic if isinstance(heuristic, dict) else {}
+    lower = lower if isinstance(lower, dict) else {}
+    heuristic_sec = heuristic.get("estimate_sec")
+    lower_sec = lower.get("floor_sec")
     return {
         "total_sec": round(compiled_sec + failed_sec, 3),
         "compiled_sec": round(compiled_sec, 3),
         "failed_sec": round(failed_sec, 3),
-        "floor_sec": round(float(floor_sec), 3) if has_floor else None,
-        "floor_complete": has_floor,
+        "heuristic_repair_estimate_sec": (
+            round(float(heuristic_sec), 3)
+            if isinstance(heuristic_sec, (int, float))
+            and not isinstance(heuristic_sec, bool) else None
+        ),
+        "heuristic_repair_estimate_complete": bool(heuristic.get("complete")),
+        "necessary_cost_lower_bound_sec": (
+            round(float(lower_sec), 3)
+            if isinstance(lower_sec, (int, float))
+            and not isinstance(lower_sec, bool) else None
+        ),
+        "necessary_cost_lower_bound_complete": bool(lower.get("complete")),
+        "budget_verdict": adj.get("verdict"),
+        "fast_stop_allowed": bool(adj.get("fast_stop_allowed")),
+        "budget_adjudication": copy.deepcopy(adj) if adj else None,
         "units": unit_rows,
         "failed_groups": failed_rows,
         "obligation_ids": all_ids,
@@ -2490,11 +2520,13 @@ def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complet
 
 def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
                      timing_failed=(), raw_data=None, catalog=None,
-                     budget_watermark=None, voice_metric=None):
+                     budget_watermark=None, voice_metric=None,
+                     budget_adjudication=None):
     problems = _structured_problems(
         issues, data if isinstance(data, dict) else None, menu, novel, cap,
         raw_source_ids=_raw_source_id_map(raw_data),
         raw_anchor_ids=_raw_anchor_id_map(raw_data),
+        budget_adjudication=budget_adjudication,
     )
     checked_set = frozenset(checked)
     unchecked_set = frozenset(x for x in unchecked if isinstance(x, str) and x)
@@ -2508,6 +2540,8 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
         coverage["budget_watermark"] = budget_watermark
     if voice_metric is not None:
         coverage["voice_metric"] = voice_metric
+    if budget_adjudication is not None:
+        coverage["budget_adjudication"] = budget_adjudication
     result = {
         "prepared": prepared,
         "issues": list(issues),
@@ -2520,6 +2554,8 @@ def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecke
         result["budget_watermark"] = budget_watermark
     if voice_metric is not None:
         result["voice_metric"] = voice_metric
+    if budget_adjudication is not None:
+        result["budget_adjudication"] = budget_adjudication
     if catalog is not None:
         result["selection_catalog"] = catalog
     return result
@@ -2797,7 +2833,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     route_covered = {
         "invalid_requirement_ref", "voice_owner_mismatch", "voice_outside_fact",
         "voice_quote_missing", "voice_missing_anchor", "voice_requirement_missing",
-        "voice_unrepresentable", "BUDGET_INFEASIBLE",
+        "voice_unrepresentable", "BUDGET_INFEASIBLE", VOICE_BUDGET_OVER_CODE,
     }
     for issue in collected.get("issues") or ():
         code, ipath, reason = issue
@@ -2808,11 +2844,52 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         if ipath.startswith("picks["):
             ipath = "voice_picks[" + ipath[len("picks["):]
         issues.append((code, ipath, reason))
+    budget_analysis = (
+        collected.get("budget_analysis")
+        if isinstance(collected.get("budget_analysis"), dict) else None
+    )
     timing_error = collected.get("timing_error")
+    budget_adjudication = None
+    if isinstance(budget_analysis, dict):
+        current_draft = budget_analysis.get("current_draft")
+        current_draft = current_draft if isinstance(current_draft, dict) else {}
+        fixed_anchor_groups = []
+        failed_runs = getattr(timing_error, "failed", None) or ()
+        if failed_runs:
+            quotes = [quote for quote, _ in quoted_ranges(novel)]
+            for failed_span, failed_ids, _seconds in failed_runs:
+                failed_ids = [str(uid) for uid in (failed_ids or ())]
+                if len(failed_ids) < 2:
+                    continue
+                items = []
+                for uid in failed_ids:
+                    req = requirements.get(uid)
+                    if req is not None and req.delivery != VISUAL:
+                        items.append((uid, req.anchor, req.delivery))
+                if len(items) != len(failed_ids):
+                    continue
+                analysis = evaluate_anchor_union(
+                    novel, items, cap=cap, quotes=quotes,
+                )
+                if analysis.get("classification") == ANCHOR_UNION_INFEASIBLE_CLASS:
+                    fixed_anchor_groups.append({
+                        "requirement_ids": failed_ids,
+                        "span": [int(failed_span.start), int(failed_span.end)],
+                        "classification": ANCHOR_UNION_INFEASIBLE_CLASS,
+                    })
+        budget_adjudication = build_voice_budget_adjudication(
+            current_total_sec=float(current_draft.get("total_sec") or 0.0),
+            compiled_sec=float(current_draft.get("compiled_sec") or 0.0),
+            failed_sec=float(current_draft.get("failed_sec") or 0.0),
+            budget_max=float(budget),
+            heuristic_estimate=budget_analysis.get("heuristic_repair_estimate"),
+            fixed_anchor_groups=fixed_anchor_groups,
+            current_basis=str(current_draft.get("basis") or ""),
+        )
     if timing_error is not None:
         issues.extend(_timing_issues(
             timing_error, data, novel, menu, requirements,
-            budget_floor=collected.get("budget_floor"),
+            budget_adjudication=budget_adjudication,
         ))
 
     units = tuple(collected.get("units") or ())
@@ -2823,16 +2900,11 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         for item in fact["requirements"]
         if item.get("delivery") != VISUAL and str(item.get("id") or "")
     }
-    collected_floor = (
-        collected.get("budget_floor")
-        if isinstance(collected.get("budget_floor"), dict) else {}
-    )
     timing_metric = _voice_metric_payload(
         units, getattr(timing_error, "failed", ()) or (),
         obligation_ids=non_visual_ids,
         timing_complete=("timing" in collected_checked),
-        floor_sec=collected_floor.get("floor_sec"),
-        floor_complete=bool(collected_floor.get("floor_complete")),
+        budget_adjudication=budget_adjudication,
     )
     timing_failed_ids: set[str] = set()
     if timing_error is not None:
@@ -2932,6 +3004,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             None, issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
             budget_watermark=budget_watermark, voice_metric=timing_metric,
+            budget_adjudication=budget_adjudication,
         )
 
     picks = []
@@ -2945,14 +3018,30 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             picks=tuple(picks), characters=characters, budget_max=budget, shot_cap=cap,
         )
     except VoiceTimingError as exc:
+        exc_adjudication = budget_adjudication
+        if exc_adjudication is None and isinstance(
+            getattr(exc, "budget_analysis", None), dict,
+        ):
+            exc_current = exc.budget_analysis.get("current_draft")
+            exc_current = exc_current if isinstance(exc_current, dict) else {}
+            exc_adjudication = build_voice_budget_adjudication(
+                current_total_sec=float(exc_current.get("total_sec") or 0.0),
+                compiled_sec=float(exc_current.get("compiled_sec") or 0.0),
+                failed_sec=float(exc_current.get("failed_sec") or 0.0),
+                budget_max=float(budget),
+                heuristic_estimate=exc.budget_analysis.get("heuristic_repair_estimate"),
+                current_basis=str(exc_current.get("basis") or ""),
+            )
+            budget_adjudication = exc_adjudication
         timing_issues = _timing_issues(
             exc, data, novel, menu, requirements,
-            budget_floor=collected.get("budget_floor"),
+            budget_adjudication=exc_adjudication,
         )
         return _diagnose_result(
             None, timing_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
             budget_watermark=budget_watermark, voice_metric=timing_metric,
+            budget_adjudication=exc_adjudication,
         )
     except VoiceCompileError as exc:
         issue = (exc.code, exc.path, str(exc))
@@ -2960,6 +3049,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             None, [issue], data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
             budget_watermark=budget_watermark, voice_metric=timing_metric,
+            budget_adjudication=budget_adjudication,
         )
     # Final full order verification on the atomic compiled units (fail closed).
     checked.add("post_order")
@@ -2969,6 +3059,7 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
             None, final_order_issues, data, menu, novel, cap, checked, unchecked,
             timing_failed=timing_failed_ids, raw_data=raw_input, catalog=catalog,
             budget_watermark=budget_watermark, voice_metric=timing_metric,
+            budget_adjudication=budget_adjudication,
         )
     quotes = [quote for quote, _ in quoted_ranges(novel)]
     alignment_changes = _derive_anchor_alignment_plan(lock, tuple(picks), novel, quotes)
@@ -3004,16 +3095,24 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     for row in snapshot.get("units") or ():
         if isinstance(row, dict) and row.get("cross_shot_spans") is None:
             row.pop("cross_shot_spans", None)
+    success_adjudication = build_voice_budget_adjudication(
+        current_total_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
+        compiled_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
+        failed_sec=0.0,
+        budget_max=float(budget),
+        heuristic_estimate=None,
+        current_basis="compiled_units",
+    )
     success_metric = _voice_metric_payload(
         lock.units, (), obligation_ids=non_visual_ids, timing_complete=True,
-        floor_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
-        floor_complete=True,
+        budget_adjudication=success_adjudication,
     )
     success_coverage = {
         "checked_phases": tuple(sorted(checked)),
         "unchecked_req_ids": tuple(sorted(unchecked)),
         "timing_failed_req_ids": tuple(sorted(timing_failed_ids)),
         "budget_watermark": budget_watermark,
+        "budget_adjudication": success_adjudication,
         "voice_metric": success_metric,
     }
     result = {
@@ -3026,12 +3125,41 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
         "checked_phases": frozenset(checked),
         "unchecked_req_ids": frozenset(unchecked),
         "budget_watermark": budget_watermark,
+        "budget_adjudication": success_adjudication,
         "voice_metric": success_metric,
         "coverage": success_coverage,
     }
     if catalog is not None:
         result["selection_catalog"] = catalog
     return result
+
+
+def budget_fast_stop_problems(problems) -> list[dict]:
+    """Shared fast-stop adjudication consumed by both route-A schedulers.
+
+    Only a structured proven-infeasibility verdict with a complete necessary
+    lower bound may fast-stop; a bare ``BUDGET_INFEASIBLE`` code or a
+    heuristic repair estimate never qualifies.
+    """
+    stopped: list[dict] = []
+    for problem in problems or ():
+        if not isinstance(problem, dict):
+            continue
+        if str(problem.get("code") or "") != "BUDGET_INFEASIBLE":
+            continue
+        evidence = problem.get("evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        adjudication = evidence.get("budget_adjudication")
+        adjudication = adjudication if isinstance(adjudication, dict) else {}
+        lower = adjudication.get("necessary_cost_lower_bound")
+        lower = lower if isinstance(lower, dict) else {}
+        if (
+            adjudication.get("verdict") == "proven_infeasible"
+            and adjudication.get("fast_stop_allowed") is True
+            and lower.get("complete") is True
+        ):
+            stopped.append(problem)
+    return stopped
 
 
 def prepare(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool = False, known_characters=None):

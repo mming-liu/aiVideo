@@ -1324,7 +1324,9 @@ def test_t5_single_requirement_compat_quote_filter_and_pure_budget_distinction()
     assert "备选 " in s_reason and "需重审锚点" in s_reason and ref1 in s_reason
     assert out_key not in s_reason
 
-    # 2) Pure BUDGET_INFEASIBLE on a legal multi-requirement shared <=15s unit does NOT report merge overflow.
+    # 2) Repairable current-draft budget overage on a legal multi-requirement
+    # shared <=15s unit is voice_budget_over (never deterministic
+    # BUDGET_INFEASIBLE) and does NOT report merge overflow.
     shared_ok = dict(
         characters=["巡检官"],
         events=[dict(id="E1", summary="巡检官宣读扣押。", kind="推进")],
@@ -1345,7 +1347,7 @@ def test_t5_single_requirement_compat_quote_filter_and_pure_budget_distinction()
     with pytest.raises(route.PickErrors) as budget_exc:
         route.prepare(shared_ok, novel, choices, 15, 5)
     b_code, _b_path, b_reason = budget_exc.value.issues[0]
-    assert b_code == "BUDGET_INFEASIBLE"
+    assert b_code == "voice_budget_over"
     assert "已按合法单元计时" in b_reason
     assert "重叠合并" not in b_reason and "逗号相邻合并" not in b_reason and "不可拆段" not in b_reason
 

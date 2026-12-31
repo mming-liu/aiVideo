@@ -1,9 +1,10 @@
 """Stage1 P0 S1-S6 closure (offline, zero live model calls).
 
 Frozen anonymous trial4-shaped fixture tests:
-- S1 whole-chapter deterministic budget floor when unsplittable runs exist,
-  ``BUDGET_INFEASIBLE`` zero-repair fast stop on both route-A schedulers, and
-  high-watermark scale send-back instead of a false fast stop.
+- S1 WP1 budget adjudication split: heuristic repair estimate is never a proof,
+  repairable over-budget drafts take the protected revision path on both
+  route-A schedulers, proven contract-floor infeasibility keeps zero-repair
+  fast stop, and high-watermark scale send-back avoids a false fast stop.
 - S2 pure anchor-union infeasibility judgment, per-obligation anchor pair
   catalog in feedback, permutation invariance, relation-preserving rewrite and
   counterexample rejections.
@@ -173,7 +174,7 @@ def _diagnosis_signature(diag: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("scheduler", ["main", "legacy"])
-def test_s1_frozen_budget_floor_evidence_and_zero_repair_fast_stop(monkeypatch, scheduler):
+def test_s1_repairable_budget_estimate_not_false_fast_stop(monkeypatch, scheduler):
     chapter, novel, menu = _chapter("primary")
     draft = chapter["stage1_draft"]
     probe = chapter["budget_floor_probe"]
@@ -181,39 +182,61 @@ def test_s1_frozen_budget_floor_evidence_and_zero_repair_fast_stop(monkeypatch, 
 
     diag = route.diagnose_stage1(draft, novel, menu, CAP, budget)
     codes = [code for code, _path, _reason in diag["issues"]]
-    assert codes.count("voice_unrepresentable") == 3
-    assert codes.count("BUDGET_INFEASIBLE") == 1
+    assert codes == ["voice_unrepresentable"] * 3
+    assert "BUDGET_INFEASIBLE" not in codes
     assert diag["prepared"] is None
-    budget_problem = next(
-        p for p in diag["problems"] if p["code"] == "BUDGET_INFEASIBLE"
+    metric = diag["voice_metric"]
+    assert metric["heuristic_repair_estimate_sec"] == pytest.approx(
+        probe["expected_floor_sec"], abs=0.01,
     )
-    evidence = budget_problem["evidence"]
-    assert evidence["floor_sec"] == pytest.approx(probe["expected_floor_sec"], abs=0.01)
-    assert evidence["floor_sec"] > budget
-    assert evidence["budget"] == pytest.approx(budget)
-    assert evidence["units_ok_sec"] > 0
-    assert evidence["units_ok_sec"] < evidence["floor_sec"]
-    assert evidence["floor_complete"] is True
-    assert len(evidence["groups"]) == 3
-    assert all(group["max_single_sec"] is not None for group in evidence["groups"])
-    assert "全章下界" in budget_problem["reason"]
+    assert metric["heuristic_repair_estimate_complete"] is True
+    assert metric["necessary_cost_lower_bound_sec"] == pytest.approx(3.0)
+    assert metric["necessary_cost_lower_bound_complete"] is True
+    assert metric["budget_verdict"] == "over_budget_repairable"
+    assert metric["fast_stop_allowed"] is False
+
+    adjudication = diag["budget_adjudication"]
+    assert adjudication["verdict"] == "over_budget_repairable"
+    assert adjudication["fast_stop_allowed"] is False
+    heuristic = adjudication["heuristic_repair_estimate"]
+    assert heuristic["estimate_sec"] == pytest.approx(
+        probe["expected_floor_sec"], abs=0.01,
+    )
+    assert heuristic["estimate_sec"] > budget
+    assert heuristic["is_proof"] is False
+    assert heuristic["usage"] == "candidate_ordering_and_pressure_feedback_only"
+    assert len(heuristic["groups"]) == 3
+    assert all(
+        group["heuristic_single_sec"] is not None for group in heuristic["groups"]
+    )
+    lower = adjudication["necessary_cost_lower_bound"]
+    assert lower["floor_sec"] == pytest.approx(3.0)
+    assert lower["complete"] is True
+    assert lower["basis"] == "contract_min_spoken_unit_duration"
+    assert lower["truncated_search_used"] is False
+    assert adjudication["fixed_anchor_infeasible"]["present"] is True
+    assert adjudication["fixed_anchor_infeasible"]["used_for_fast_stop"] is False
     watermark = diag["coverage"]["budget_watermark"]
     assert "voice_budget_ratio_high" in watermark["warnings"]
     assert "voice_budget_over" in watermark["warnings"]
 
-    # Both schedulers fast-stop with zero repair/Stage 2 calls (only the draft call).
+    # Repairable over-budget takes the protected revision path (never zero-repair
+    # fast stop); an identical repeated draft stops via the stagnation fuse.
     svc = _StubSvc([copy.deepcopy(draft), copy.deepcopy(draft)])
     res = _run_scheduler(scheduler, novel, svc, budget_max=budget)
     assert res["executable"] is False
-    assert res["failure"]["code"] == "BUDGET_INFEASIBLE"
-    assert res["revision"]["stop_reason"] == "no_legal_candidate"
-    assert svc.calls == svc.responses_consumed == len(svc.requests) == 1
+    assert res["failure"]["code"] == "stage1_lock_invalid"
+    assert res["revision"]["stop_reason"] == "stagnation_identical_outcome"
+    assert res["revision"]["stop_reason"] != "no_legal_candidate"
+    assert svc.calls == svc.responses_consumed == len(svc.requests) == 2
     assert svc.live_calls == 0
-    assert svc.schemas == [route.FACT_SCHEMA["name"]]
-    assert "BUDGET_INFEASIBLE" in res["acceptance"]["codes"]
-    assert "后次修复调用" not in json.dumps(res, ensure_ascii=False)
+    assert svc.schemas == [
+        route.FACT_SCHEMA["name"], "voice_lock_local_patch",
+    ]
+    assert "BUDGET_INFEASIBLE" not in res["acceptance"]["codes"]
+    assert "voice_unrepresentable" in res["acceptance"]["codes"]
     assert res["revision"]["stage_calls"]["stage2"] == 0
-    assert res["revision"]["stage1_envelope"]["mechanical_used"] == 1
+    assert res["revision"]["stage1_envelope"]["mechanical_used"] == 2
 
 
 def test_s1_high_watermark_scale_sendback_not_fast_stop_both_schedulers(monkeypatch):
@@ -806,8 +829,16 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
     )
     assert watermark["per_event"][0]["remaining_sec"] < 0
     assert diag45["coverage"]["voice_metric"]["complete_obligations"] is True
-    assert diag45["coverage"]["voice_metric"]["floor_complete"] is True
-    assert diag45["coverage"]["voice_metric"]["floor_sec"] == pytest.approx(40.08, abs=0.01)
+    assert diag45["coverage"]["voice_metric"]["heuristic_repair_estimate_complete"] is True
+    assert diag45["coverage"]["voice_metric"]["heuristic_repair_estimate_sec"] == pytest.approx(
+        40.08, abs=0.01,
+    )
+    assert diag45["coverage"]["voice_metric"]["necessary_cost_lower_bound_complete"] is True
+    assert diag45["coverage"]["voice_metric"]["necessary_cost_lower_bound_sec"] == pytest.approx(
+        3.0, abs=0.01,
+    )
+    assert diag45["coverage"]["voice_metric"]["budget_verdict"] == "over_budget_repairable"
+    assert diag45["coverage"]["voice_metric"]["fast_stop_allowed"] is False
 
     # Adoption guard: same timing-domain obligations, clean compiled baseline,
     # clone total time rises under high watermark -> reject by concrete unit identity.
@@ -955,44 +986,36 @@ def test_s4_watermark_catalog_feedback_and_adoption_non_regression():
     )
     assert failed_low_water["adopt"] is True
 
-    # Floor-only regression: compiled total stays equal but the complete budget
-    # lower bound rises under high watermark -> reject by floor delta.
-    floor_base_coverage = {
+    # Heuristic-only delta (including legacy floor_* keys): compiled total stays
+    # equal while a heuristic repair estimate / old floor marker rises -> must
+    # NOT reject; heuristic estimates are never a regression floor proof.
+    heuristic_base_coverage = {
         "checked_phases": ["facts", "picks", "timing"],
         "voice_metric": {
             **_metric(100.0, failed_sec=20.0),
+            "heuristic_repair_estimate_sec": 40.0,
+            "heuristic_repair_estimate_complete": True,
             "floor_sec": 40.0, "floor_complete": True,
         },
     }
-    floor_clone_coverage = {
+    heuristic_clone_coverage = {
         "checked_phases": ["facts", "picks", "timing"],
         "voice_metric": {
             **_metric(100.0),
+            "heuristic_repair_estimate_sec": 45.0,
+            "heuristic_repair_estimate_complete": True,
             "floor_sec": 45.0, "floor_complete": True,
         },
     }
-    floor_rejected = pvr.adoption_decision(
+    heuristic_only = pvr.adoption_decision(
         [base_problem], [],
-        baseline_coverage=floor_base_coverage,
-        clone_coverage=floor_clone_coverage,
+        baseline_coverage=heuristic_base_coverage,
+        clone_coverage=heuristic_clone_coverage,
         budget_max=110.0,
     )
-    assert floor_rejected["adopt"] is False
-    assert floor_rejected["code"] == "local_revision_voice_budget_regressed"
-    assert floor_rejected["voice_budget"]["delta_sec"] == 0.0
-    assert floor_rejected["voice_budget"]["baseline_floor_sec"] == 40.0
-    assert floor_rejected["voice_budget"]["clone_floor_sec"] == 45.0
-    assert floor_rejected["voice_budget"]["floor_delta_sec"] == 5.0
-    assert floor_rejected["voice_budget"]["regressed_units"] == []
-    assert "预算下界由 40.00s 上升至 45.00s" in floor_rejected["reason"]
-    assert "总估时由" not in floor_rejected["reason"]
-    floor_low_water = pvr.adoption_decision(
-        [base_problem], [],
-        baseline_coverage=floor_base_coverage,
-        clone_coverage=floor_clone_coverage,
-        budget_max=680.0,
-    )
-    assert floor_low_water["adopt"] is True
+    assert heuristic_only["adopt"] is True
+    assert "voice_budget" not in heuristic_only
+    assert "预算下界" not in heuristic_only["reason"]
 
 
 def test_s4_low_water_conflict_repair_adopted_in_both_schedulers():
@@ -1163,7 +1186,9 @@ def test_s4_high_water_voice_unrepresentable_regression_rejected_in_both_schedul
     base_metric = diag["coverage"]["voice_metric"]
     assert base_metric["failed_sec"] > 0.01
     assert base_metric["complete_obligations"] is True
-    assert base_metric["floor_complete"] is True
+    assert base_metric["heuristic_repair_estimate_complete"] is True
+    assert base_metric["necessary_cost_lower_bound_complete"] is True
+    assert base_metric["necessary_cost_lower_bound_sec"] == pytest.approx(3.0)
     assert base_metric["total_sec"] < budget
     watermark = diag["coverage"]["budget_watermark"]
     assert watermark["ratio"] > 0.75
@@ -1197,9 +1222,12 @@ def test_s4_high_water_voice_unrepresentable_regression_rejected_in_both_schedul
     assert pvr.problem_signature(clone_diag["problems"][0]) == base_sig
     clone_metric = clone_diag["coverage"]["voice_metric"]
     assert clone_metric["complete_obligations"] is True
-    assert clone_metric["floor_complete"] is True
+    assert clone_metric["heuristic_repair_estimate_complete"] is True
     assert clone_metric["failed_sec"] > base_metric["failed_sec"]
-    assert clone_metric["floor_sec"] > base_metric["floor_sec"]
+    assert (
+        clone_metric["heuristic_repair_estimate_sec"]
+        > base_metric["heuristic_repair_estimate_sec"]
+    )
     assert clone_metric["total_sec"] > base_metric["total_sec"]
     assert clone_metric["total_sec"] > budget
 
@@ -1217,9 +1245,9 @@ def test_s4_high_water_voice_unrepresentable_regression_rejected_in_both_schedul
     assert regression["baseline_total_sec"] == base_metric["total_sec"]
     assert regression["clone_total_sec"] == clone_metric["total_sec"]
     assert regression["delta_sec"] > 0
-    assert regression["baseline_floor_sec"] == base_metric["floor_sec"]
-    assert regression["clone_floor_sec"] == clone_metric["floor_sec"]
-    assert regression["floor_delta_sec"] > 0
+    assert "baseline_floor_sec" not in regression
+    assert "clone_floor_sec" not in regression
+    assert "floor_delta_sec" not in regression
     base_row = base_metric["failed_groups"][0]
     clone_row = clone_metric["failed_groups"][0]
     assert regression["regressed_units"] == [{
@@ -1257,7 +1285,11 @@ def test_s4_high_water_voice_unrepresentable_regression_rejected_in_both_schedul
         ]
         assert rejection_problems
         rejection_text = json.dumps(rejection_problems, ensure_ascii=False)
-        assert "预算下界由 12.70s 上升至 17.46s" in rejection_text
+        assert (
+            f"总估时由 {base_metric['total_sec']:.2f}s 上升至 "
+            f"{clone_metric['total_sec']:.2f}s"
+        ) in rejection_text
+        assert "预算下界" not in rejection_text
         assert "R1" in rejection_text
         outcomes.append((svc.schemas, sorted(codes), res["revision"]["stop_reason"]))
     assert outcomes[0] == outcomes[1]

@@ -77,8 +77,8 @@ def category_for_code(code: str) -> str:
     if "event_order" in code or code in {"stage2_beat_event_order_conflict"}:
         return "order_feasibility"
     if code in {
-        "voice_unrepresentable", "BUDGET_INFEASIBLE", "stage1_evidence_unrepresentable",
-        "voice_cross_quote_conflict",
+        "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_budget_over",
+        "stage1_evidence_unrepresentable", "voice_cross_quote_conflict",
     }:
         return "timing_compatibility"
     if code in _SEMANTIC_CODES or code in {"stage1_semantic_insufficient", "stage1_semantic_protocol_error"}:
@@ -101,7 +101,8 @@ def owner_for_code(code: str, *, default: str = "stage1") -> str:
     }:
         return "stage2"
     if code.startswith("stage1_") or code in {
-        "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_contract_unsupported",
+        "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_budget_over",
+        "voice_contract_unsupported",
         "voice_cross_quote_conflict", "voice_source_conflict",
         "invalid_speaker", "invalid_requirement", "invalid_pick", "invalid_fact",
         "voice_contract_fields", "voice_contract_array", "voice_contract_value",
@@ -7076,7 +7077,8 @@ _DIAGNOSE_PHASE_BY_CODE = {
     "voice_requirement_missing": "picks", "voice_event_conflict": "picks",
     "voice_source_conflict": "timing", "voice_unrepresentable": "timing",
     "voice_cross_quote_conflict": "timing",
-    "BUDGET_INFEASIBLE": "timing", "stage1_evidence_unrepresentable": "timing",
+    "BUDGET_INFEASIBLE": "timing", "voice_budget_over": "timing",
+    "stage1_evidence_unrepresentable": "timing",
     "plan_no_dialogue_lines": "post_dialogue", "stage1_voice_event_order_conflict": "post_order",
     "death_evidence_missing": "post", "stage1_character_unknown": "post",
     "stage1_event_duplicate_summary": "post", "stage1_fatal_victims_invalid": "post",
@@ -7141,7 +7143,8 @@ def _masked_by_resolved_conflict(
 
 
 _VOICE_REGRESSION_DOMAIN_CODES = frozenset({
-    "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_source_conflict",
+    "voice_unrepresentable", "BUDGET_INFEASIBLE", "voice_budget_over",
+    "voice_source_conflict",
 })
 
 
@@ -7170,29 +7173,21 @@ def _coverage_voice_budget(coverage) -> float | None:
     return _voice_budget_seconds(watermark.get("budget_sec"))
 
 
-def _voice_metric_floor(metric) -> float | None:
-    if not isinstance(metric, dict) or metric.get("floor_complete") is not True:
-        return None
-    seconds = _finite_seconds(metric.get("floor_sec"))
-    if seconds is None or seconds < 0:
-        return None
-    return seconds
-
-
 def _voice_metric_regression(
     baseline_metric, clone_metric, *, baseline_problems=(), clone_problems=(),
     budget_max=None,
 ) -> dict | None:
-    """Identity-based voice timing/budget non-regression guard.
+    """Identity-based concrete timing non-regression guard.
 
     Only compares timing-domain repair patches when both sides have a complete
     timing measurement over the same obligation identity set.  Under budget
-    pressure (high watermark or over budget) neither the compiled total nor the
-    complete budget lower bound may rise, and the concrete unit/failed-group
-    identities that grew are always reported (never just a count).  Legitimate
-    repairs are exempt: a clone that stays inside the safe low-water zone, or
-    one that clears every ``voice_source_conflict`` while remaining within the
-    effective budget, is never rejected for a normal timing increase.
+    pressure (high watermark or over budget) the concrete compiled/failed total
+    may not rise, and the concrete unit/failed-group identities that grew are
+    always reported (never just a count).  Heuristic repair estimates are never
+    used as a proven budget floor here.  Legitimate repairs are exempt: a clone
+    that stays inside the safe low-water zone, or one that clears every
+    ``voice_source_conflict`` while remaining within the effective budget, is
+    never rejected for a normal timing increase.
     """
     baseline_probs = [p for p in (baseline_problems or ()) if isinstance(p, dict)]
     clone_probs = [p for p in (clone_problems or ()) if isinstance(p, dict)]
@@ -7213,25 +7208,15 @@ def _voice_metric_regression(
     clone_total = _finite_seconds(clone_metric.get("total_sec"))
     if base_total is None or clone_total is None:
         return None
-    base_floor = _voice_metric_floor(baseline_metric)
-    clone_floor = _voice_metric_floor(clone_metric)
     total_rose = clone_total > base_total + 0.01
-    floor_rose = (
-        base_floor is not None and clone_floor is not None
-        and clone_floor > base_floor + 0.01
-    )
-    if not (total_rose or floor_rose):
+    if not total_rose:
         return None
     budget = _voice_budget_seconds(budget_max)
     if budget is not None:
-        clone_effective = max(
-            clone_total, clone_floor if clone_floor is not None else clone_total,
-        )
-        floor_within_budget = clone_floor is None or clone_floor <= budget + 0.01
-        within_budget = clone_total <= budget + 0.01 and floor_within_budget
+        within_budget = clone_total <= budget + 0.01
         safe_low_water = (
             within_budget
-            and clone_effective <= budget * VOICE_BUDGET_RATIO_WARN + 0.01
+            and clone_total <= budget * VOICE_BUDGET_RATIO_WARN + 0.01
         )
         conflict_cleared = (
             "voice_source_conflict" in base_codes
@@ -7312,10 +7297,6 @@ def _voice_metric_regression(
         "regressed_units": regressed_units[:12],
         "regressed_unit_count": len(regressed_units),
     }
-    if base_floor is not None and clone_floor is not None:
-        result["baseline_floor_sec"] = round(base_floor, 3)
-        result["clone_floor_sec"] = round(clone_floor, 3)
-        result["floor_delta_sec"] = round(clone_floor - base_floor, 3)
     return result
 
 
@@ -7524,23 +7505,11 @@ def adoption_decision(
             f"{item['from_sec'] if item['from_sec'] is not None else 'new'}->{item['to_sec']}s"
             for item in (voice_regression.get("regressed_units") or ())[:4]
         )
-        regression_parts = []
-        if float(voice_regression.get("delta_sec") or 0.0) > 0.01:
-            regression_parts.append(
-                f"总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
-                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s）"
-            )
-        if float(voice_regression.get("floor_delta_sec") or 0.0) > 0.01:
-            regression_parts.append(
-                f"预算下界由 {voice_regression['baseline_floor_sec']:.2f}s 上升至 "
-                f"{voice_regression['clone_floor_sec']:.2f}s"
-                f"（+{voice_regression['floor_delta_sec']:.2f}s）"
-            )
-        if not regression_parts:
-            regression_parts.append(
-                f"总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
-                f"{voice_regression['clone_total_sec']:.2f}s（+{voice_regression['delta_sec']:.2f}s）"
-            )
+        regression_parts = [
+            f"总估时由 {voice_regression['baseline_total_sec']:.2f}s 上升至 "
+            f"{voice_regression['clone_total_sec']:.2f}s"
+            f"（+{voice_regression['delta_sec']:.2f}s）"
+        ]
         return {
             **base,
             "adopt": False,

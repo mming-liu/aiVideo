@@ -19,11 +19,17 @@ from step01_script_gen.plan_feasibility import (
     norm_carrier_text,
 )
 from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidence_quotes
-from step01_script_gen.timecode import _estimate_duration, active_shot_cap
+from step01_script_gen.timecode import MIN_SHOT_DURATION, _estimate_duration, active_shot_cap
 
 VISUAL = "visual"
 VOICE_BUDGET_RATIO_WARN = 0.75
 ANCHOR_UNION_INFEASIBLE_CLASS = "anchor_union_unrepresentable"
+VOICE_BUDGET_ADJUDICATION_SCHEMA = "step01.voice_budget_adjudication.v1"
+VOICE_BUDGET_VERDICT_WITHIN = "within_budget"
+VOICE_BUDGET_VERDICT_REPAIRABLE = "over_budget_repairable"
+VOICE_BUDGET_VERDICT_UNKNOWN = "over_budget_unknown"
+VOICE_BUDGET_VERDICT_PROVEN = "proven_infeasible"
+VOICE_BUDGET_OVER_CODE = "voice_budget_over"
 PLANB_CROSS_SHOT_ENV = "STEP01_ROUTE_A_PLANB_CROSS_SHOT"
 _PAUSE_CUT_CHARS = "，；、—。！？…"
 _PAIRED_DELIMS = {
@@ -259,19 +265,19 @@ class VoiceCompileError(ValueError):
 class VoiceTimingError(VoiceCompileError):
     """Timing evidence before lock. Failed runs contribute their unsplit estimate."""
 
-    def __init__(self, failed, units, cap, budget, budget_floor=None):
+    def __init__(self, failed, units, cap, budget, budget_analysis=None):
         super().__init__("voice_unrepresentable" if failed else "BUDGET_INFEASIBLE",
                          failed[0][1][0] if failed else "units")
         self.failed = failed
         self.units = units
         self.cap = cap
         self.budget = budget
-        self.budget_floor = budget_floor
+        self.budget_analysis = budget_analysis
         self.total = sum(u.duration_sec for u in units) + sum(seconds for _, _, seconds in failed)
 
 
 class VoiceBudgetIssueMessage(str):
-    """Structured issue text carrying deterministic whole-chapter budget floor evidence."""
+    """Structured issue text carrying structured budget adjudication evidence."""
 
     def __new__(cls, value, *, budget_evidence=None):
         obj = super().__new__(cls, value)
@@ -831,7 +837,7 @@ def anchor_pair_catalog(
     }
 
 
-def voice_budget_floor(
+def voice_repair_heuristic_estimate(
     novel: str,
     failed,
     units,
@@ -840,23 +846,26 @@ def voice_budget_floor(
     owners=None,
     selected_refs_by_req=None,
     cap: float | None = None,
-    budget_max: float | None = None,
 ) -> dict:
-    """Deterministic optimistic whole-chapter floor when unsplittable runs exist.
+    """Observational heuristic repair estimate for failed groups (never a proof).
 
-    ``units_ok_sec`` is the sum of already compilable unit estimates.  Each failed
-    run is optimistically replaced by a single legal <=cap candidate inside its
-    menu group/merged span; taking the longest such single gives a conservative
-    repair cost.  If any failed group has no legal single candidate, the floor is
-    incomplete and never claims whole-chapter infeasibility.
+    For each failed run it picks the longest legal <=cap candidate inside the
+    same menu group or merged span.  The result is only a heuristic for candidate
+    ordering and budget-pressure feedback: it neither enumerates the legal
+    repair space nor proves that every complete repair exceeds the budget.
     """
     units_ok_sec = round(sum(float(u.duration_sec) for u in units or ()), 2)
     groups: list[dict] = []
     incomplete = False
     if not isinstance(novel, str) or not novel:
         return {
-            "floor_sec": None, "units_ok_sec": units_ok_sec, "floor_complete": False,
-            "groups": [], "budget": budget_max,
+            "estimate_sec": None,
+            "complete": False,
+            "units_ok_sec": units_ok_sec,
+            "groups": [],
+            "basis": "max_single_leq_cap_candidate_per_failed_group",
+            "usage": "candidate_ordering_and_pressure_feedback_only",
+            "is_proof": False,
         }
     shot_cap = float(cap) if cap is not None else float(active_shot_cap())
     quotes = [quote for quote, _ in quoted_inner_spans(novel)]
@@ -920,23 +929,117 @@ def voice_budget_floor(
             "requirement_ids": [str(uid) for uid in ids],
             "span": [int(span.start), int(span.end)],
             "original_sec": round(estimate, 2),
-            "max_single_sec": round(best_single, 2) if best_single is not None else None,
+            "heuristic_single_sec": round(best_single, 2) if best_single is not None else None,
         })
-    floor_sec = None
+    estimate_sec = None
     if not incomplete:
-        floor_sec = round(units_ok_sec + sum(
-            float(g["max_single_sec"] or 0.0) for g in groups
+        estimate_sec = round(units_ok_sec + sum(
+            float(g["heuristic_single_sec"] or 0.0) for g in groups
         ), 2)
     return {
-        "floor_sec": floor_sec,
+        "estimate_sec": estimate_sec,
+        "complete": not incomplete,
         "units_ok_sec": units_ok_sec,
-        "floor_complete": not incomplete,
         "groups": groups,
-        "budget": float(budget_max) if budget_max is not None else None,
-        "infeasible": bool(
-            floor_sec is not None and budget_max is not None
-            and floor_sec > float(budget_max) + 0.01
+        "basis": "max_single_leq_cap_candidate_per_failed_group",
+        "usage": "candidate_ordering_and_pressure_feedback_only",
+        "is_proof": False,
+    }
+
+
+def build_voice_budget_adjudication(
+    *,
+    current_total_sec: float,
+    budget_max: float | None,
+    compiled_sec: float = 0.0,
+    failed_sec: float = 0.0,
+    heuristic_estimate: dict | None = None,
+    fixed_anchor_groups=(),
+    min_unit_sec: float | None = None,
+    current_basis: str | None = None,
+) -> dict:
+    """Separate current-draft timing, heuristic repair estimate and proven floor.
+
+    The only proven necessary-cost lower bound is the contract floor: every
+    accepted Stage 1 plan must contain at least one ``spoken`` voice unit
+    (``plan_no_dialogue_lines`` gate) and every compiled unit uses
+    ``_estimate_duration`` whose floor is ``MIN_SHOT_DURATION``.  This proof is
+    analytic (no candidate search, no truncated optimum, no mutable compiled
+    units locked as immutable cost, shared/merged units counted once).
+    """
+    total = round(float(current_total_sec), 3)
+    compiled = round(float(compiled_sec), 3)
+    failed = round(float(failed_sec), 3)
+    budget = float(budget_max) if budget_max is not None else None
+    over_budget = bool(budget is not None and total > budget + 0.01)
+    floor = round(float(min_unit_sec if min_unit_sec is not None else MIN_SHOT_DURATION), 3)
+    lower_bound_complete = True
+    fast_stop_allowed = bool(
+        over_budget and budget is not None and floor > budget + 0.01
+    )
+    if not over_budget:
+        verdict = VOICE_BUDGET_VERDICT_WITHIN
+        reason = f"当前稿总估时 {total:.2f}s 未超过预算 {budget:g}s。"
+    elif fast_stop_allowed:
+        verdict = VOICE_BUDGET_VERDICT_PROVEN
+        reason = (
+            f"当前稿总估时 {total:.2f}s 超预算 {budget:g}s，且已证明必要成本下界 "
+            f"{floor:.2f}s > 预算 {budget:g}s：任意完整合法 Stage 1 计划至少包含一个 "
+            f">={floor:.2f}s 的 spoken 声音单元（plan_no_dialogue_lines 与 "
+            "MIN_SHOT_DURATION 下限）。"
+        )
+    elif lower_bound_complete:
+        verdict = VOICE_BUDGET_VERDICT_REPAIRABLE
+        reason = (
+            f"当前稿总估时 {total:.2f}s 超预算 {budget:g}s，但已证明必要成本下界 "
+            f"{floor:.2f}s 未超过预算；属于可修复当前稿超限，禁止据此宣告无解。"
+        )
+    else:
+        verdict = VOICE_BUDGET_VERDICT_UNKNOWN
+        reason = (
+            f"当前稿总估时 {total:.2f}s 超预算 {budget:g}s，必要成本下界尚未证明；"
+            "搜索/证明未完成，明确记录未知，不宣告无解。"
+        )
+    return {
+        "schema_version": VOICE_BUDGET_ADJUDICATION_SCHEMA,
+        "budget_sec": budget,
+        "verdict": verdict,
+        "fast_stop_allowed": fast_stop_allowed,
+        "reason": reason,
+        "current_draft": {
+            "total_sec": total,
+            "compiled_sec": compiled,
+            "failed_sec": failed,
+            "over_budget": over_budget,
+            "basis": current_basis or (
+                "compiled_units_plus_unsplit_failed_runs" if failed > 0
+                else "compiled_units"
+            ),
+        },
+        "heuristic_repair_estimate": (
+            dict(heuristic_estimate) if isinstance(heuristic_estimate, dict) else None
         ),
+        "necessary_cost_lower_bound": {
+            "floor_sec": floor,
+            "complete": lower_bound_complete,
+            "basis": "contract_min_spoken_unit_duration",
+            "candidate_space": "all legal complete Stage 1 plans accepted by the production diagnostic gate",
+            "fixed_conditions": [
+                "plan_no_dialogue_lines requires at least one spoken VoiceUnit in every accepted plan",
+                "every compiled VoiceUnit duration uses _estimate_duration whose floor is MIN_SHOT_DURATION",
+            ],
+            "unit_count_lower_bound": 1,
+            "min_unit_sec": floor,
+            "search_status": "analytic_no_candidate_search",
+            "truncated_search_used": False,
+        },
+        "fixed_anchor_infeasible": {
+            "present": bool(fixed_anchor_groups),
+            "groups": [dict(group) for group in fixed_anchor_groups or ()],
+            "scope": "fixed_anchor_selection_space_only",
+            "meaning": "固定锚点选材空间内仅换 source_id 无法修复；不能据此推断全部允许修订空间无解",
+            "used_for_fast_stop": False,
+        },
     }
 
 
@@ -1347,7 +1450,7 @@ def collect_voice_compile_issues(
             "timing_error": None,
             "units": (),
             "owners": {},
-            "budget_floor": None,
+            "budget_analysis": None,
         }
     if shot_cap is not None:
         cap = min(cap, shot_cap)
@@ -1439,47 +1542,38 @@ def collect_voice_compile_issues(
                 delivery, speaker, seconds, linked, (),
             ))
     total = sum(u.duration_sec for u in units)
-    budget_floor = None
-    if failed:
-        budget_floor = voice_budget_floor(
+    failed_sec = sum(float(entry[2]) for entry in failed)
+    current_total = round(total + failed_sec, 3)
+    heuristic = (
+        voice_repair_heuristic_estimate(
             novel, failed, units, menu=menu, owners=owners,
-            selected_refs_by_req=selected_refs_by_req, cap=cap, budget_max=budget_max,
-        )
-        if budget_floor.get("infeasible"):
-            floor_evidence = {
-                "floor_sec": budget_floor["floor_sec"],
-                "budget": float(budget_max),
-                "units_ok_sec": budget_floor["units_ok_sec"],
-                "groups": list(budget_floor.get("groups") or ()),
-                "floor_complete": bool(budget_floor.get("floor_complete")),
-            }
-            timing_issues.append((
-                "BUDGET_INFEASIBLE", "units",
-                VoiceBudgetIssueMessage(
-                    f"BUDGET_INFEASIBLE at units（全章下界 {budget_floor['floor_sec']:.2f}s / 预算 "
-                    f"{budget_max:g}s；可编译单元 {budget_floor['units_ok_sec']:.2f}s；"
-                    "含不可拆段乐观替换下界）",
-                    budget_evidence=floor_evidence,
-                ),
-            ))
-    else:
-        budget_floor = {
-            "floor_sec": round(total, 2),
-            "units_ok_sec": round(total, 2),
-            "floor_complete": True,
-            "groups": [],
-            "budget": float(budget_max),
-            "infeasible": bool(total > budget_max + 0.01),
-        }
+            selected_refs_by_req=selected_refs_by_req, cap=cap,
+        ) if failed else None
+    )
+    budget_analysis = {
+        "current_draft": {
+            "total_sec": current_total,
+            "compiled_sec": round(total, 3),
+            "failed_sec": round(failed_sec, 3),
+            "over_budget": bool(current_total > budget_max + 0.01),
+            "basis": (
+                "compiled_units_plus_unsplit_failed_runs" if failed
+                else "compiled_units"
+            ),
+        },
+        "heuristic_repair_estimate": heuristic,
+    }
     timing_error = None
-    if failed or total > budget_max + 0.01:
+    if failed or current_total > budget_max + 0.01:
         timing_error = VoiceTimingError(
-            failed, units, cap, budget_max, budget_floor=budget_floor,
+            failed, units, cap, budget_max, budget_analysis=budget_analysis,
         )
         if not failed:
+            # Current-draft over-budget without a proven necessity bound is a
+            # repairable problem, never the deterministic BUDGET_INFEASIBLE code.
             timing_issues.append((
-                "BUDGET_INFEASIBLE", "units",
-                f"BUDGET_INFEASIBLE at units（总估时 {total:.2f}s / 预算 {budget_max:g}s）",
+                VOICE_BUDGET_OVER_CODE, "units",
+                f"{VOICE_BUDGET_OVER_CODE} at units（总估时 {total:.2f}s / 预算 {budget_max:g}s）",
             ))
     issues.extend(timing_issues)
     checked.add("timing")
@@ -1491,5 +1585,5 @@ def collect_voice_compile_issues(
         "timing_error": timing_error,
         "units": tuple(units),
         "owners": owners,
-        "budget_floor": budget_floor,
+        "budget_analysis": budget_analysis,
     }

@@ -1686,7 +1686,8 @@ def test_f4_anonymous_partial_order_visible_under_timing_and_budget_failures(
     no_long["facts"] = no_long["facts"][:2] + [no_long["facts"][3]]
     budget_diag = route.diagnose_stage1(no_long, novel, menu, CAP, 5.0)
     budget_codes = [c for c, _path, _reason in budget_diag["issues"]]
-    assert "BUDGET_INFEASIBLE" in budget_codes, budget_diag["issues"]
+    assert "voice_budget_over" in budget_codes, budget_diag["issues"]
+    assert "BUDGET_INFEASIBLE" not in budget_codes, budget_diag["issues"]
     assert any(
         p["code"] == "stage1_voice_event_order_conflict"
         for p in budget_diag["problems"]

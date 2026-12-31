@@ -211,36 +211,73 @@ def test_wp0_minimal_18s_frozen_baseline_and_legal_counterfactual():
     assert budget == 18.0
 
     diag = route.diagnose_stage1(base, novel, menu, CAP, budget)
-    assert [problem["code"] for problem in diag["problems"]] == expected["base_problem_codes"]
-    assert [code for code, _path, _reason in diag["issues"]] == expected["base_problem_codes"]
+    # WP1: the frozen 21.63s value is a heuristic repair estimate, not a proven
+    # necessary cost floor; a repairable failed group must not emit the
+    # deterministic BUDGET_INFEASIBLE problem.
+    expected_repairable_codes = [
+        code for code in expected["base_problem_codes"] if code != "BUDGET_INFEASIBLE"
+    ]
+    assert expected_repairable_codes == ["voice_unrepresentable"]
+    assert [problem["code"] for problem in diag["problems"]] == expected_repairable_codes
+    assert [code for code, _path, _reason in diag["issues"]] == expected_repairable_codes
+    assert "BUDGET_INFEASIBLE" not in [problem["code"] for problem in diag["problems"]]
     assert diag["prepared"] is None
     metric = diag["voice_metric"]
     assert metric["total_sec"] == pytest.approx(expected["base_total_sec"], abs=0.001)
     assert metric["compiled_sec"] == pytest.approx(expected["base_compiled_sec"], abs=0.001)
     assert metric["failed_sec"] == pytest.approx(expected["base_failed_sec"], abs=0.001)
-    assert metric["floor_sec"] == pytest.approx(expected["base_floor_sec"], abs=0.001)
-    assert metric["floor_complete"] is expected["base_floor_complete"]
-    budget_problem = next(
-        problem for problem in diag["problems"] if problem["code"] == "BUDGET_INFEASIBLE"
+    assert metric["heuristic_repair_estimate_sec"] == pytest.approx(
+        expected["base_floor_sec"], abs=0.001,
     )
-    evidence = budget_problem["evidence"]
-    assert evidence["floor_sec"] == pytest.approx(21.63, abs=0.01)
-    assert evidence["budget"] == pytest.approx(18.0)
-    assert evidence["units_ok_sec"] == pytest.approx(6.95, abs=0.01)
-    assert evidence["floor_complete"] is True
-    assert evidence["groups"] == [{
+    assert metric["heuristic_repair_estimate_complete"] is expected["base_floor_complete"]
+    assert metric["necessary_cost_lower_bound_sec"] == pytest.approx(3.0, abs=0.001)
+    assert metric["necessary_cost_lower_bound_complete"] is True
+    assert metric["budget_verdict"] == "over_budget_repairable"
+    assert metric["fast_stop_allowed"] is False
+    adjudication = diag["budget_adjudication"]
+    assert adjudication["schema_version"] == "step01.voice_budget_adjudication.v1"
+    assert adjudication["verdict"] == "over_budget_repairable"
+    assert adjudication["fast_stop_allowed"] is False
+    assert adjudication["current_draft"]["total_sec"] == pytest.approx(
+        expected["base_total_sec"], abs=0.001,
+    )
+    assert adjudication["current_draft"]["over_budget"] is True
+    heuristic = adjudication["heuristic_repair_estimate"]
+    assert heuristic["estimate_sec"] == pytest.approx(21.63, abs=0.01)
+    assert heuristic["units_ok_sec"] == pytest.approx(6.95, abs=0.01)
+    assert heuristic["complete"] is True
+    assert heuristic["is_proof"] is False
+    assert heuristic["usage"] == "candidate_ordering_and_pressure_feedback_only"
+    assert heuristic["groups"] == [{
         "requirement_ids": ["R5", "R6"],
         "span": [107, 204],
         "original_sec": 22.09,
-        "max_single_sec": 14.68,
+        "heuristic_single_sec": 14.68,
     }]
+    lower = adjudication["necessary_cost_lower_bound"]
+    assert lower["floor_sec"] == pytest.approx(3.0, abs=0.001)
+    assert lower["complete"] is True
+    assert lower["basis"] == "contract_min_spoken_unit_duration"
+    assert lower["candidate_space"] and lower["fixed_conditions"]
+    assert lower["truncated_search_used"] is False
+    fixed_anchor = adjudication["fixed_anchor_infeasible"]
+    assert fixed_anchor["present"] is True
+    assert fixed_anchor["scope"] == "fixed_anchor_selection_space_only"
+    assert fixed_anchor["used_for_fast_stop"] is False
+    assert [
+        tuple(group["requirement_ids"]) for group in fixed_anchor["groups"]
+    ] == [("R5", "R6")]
 
     legal_diag = route.diagnose_stage1(legal, novel, menu, CAP, budget)
     assert legal_diag["issues"] == [] and legal_diag["prepared"] is not None
     legal_metric = legal_diag["voice_metric"]
     assert legal_metric["total_sec"] == pytest.approx(expected["legal_total_sec"], abs=0.001)
-    assert legal_metric["floor_sec"] == pytest.approx(expected["legal_floor_sec"], abs=0.001)
-    assert legal_metric["floor_complete"] is True
+    assert legal_metric["heuristic_repair_estimate_sec"] is None
+    assert legal_metric["heuristic_repair_estimate_complete"] is False
+    assert legal_metric["necessary_cost_lower_bound_sec"] == pytest.approx(3.0, abs=0.001)
+    assert legal_metric["necessary_cost_lower_bound_complete"] is True
+    assert legal_metric["budget_verdict"] == "within_budget"
+    assert legal_metric["fast_stop_allowed"] is False
     assert legal_metric["failed_sec"] == 0.0
     prepared = legal_diag["prepared"]
     compiled_r6 = "".join(
@@ -288,7 +325,7 @@ def test_wp0_minimal_18s_frozen_baseline_and_legal_counterfactual():
         budget_max=budget,
     )
     assert decision["adopt"] is True
-    assert decision["resolved_count"] == 2
+    assert decision["resolved_count"] == len(diag["problems"]) == 1
 
     stage2 = _build_stage2_with_visuals_and_fatal(prepared, menu)
     for scheduler in ("main", "legacy"):
@@ -308,41 +345,38 @@ def test_wp0_minimal_18s_frozen_baseline_and_legal_counterfactual():
         assert result["revision"]["stage_calls"]["stage2"] == 1
 
 
-def test_wp0_minimal_18s_observed_false_fast_stop_baseline():
+def test_wp1_minimal_18s_repairable_draft_not_fast_stopped():
     fixture = _load_fixture()
     chapter = fixture["minimal_18s"]
     novel = chapter["novel_text"]
     menu = _menu(novel)
     base = chapter["stage1_base"]
-    legal = chapter["stage1_legal"]
     budget = float(chapter["budget_sec"])
-    patch = _repair_patch(base, legal)
-    prepared = route.diagnose_stage1(legal, novel, menu, CAP, budget)["prepared"]
-    assert prepared is not None
-    stage2 = _build_stage2_with_visuals_and_fatal(prepared, menu)
+    diag = route.diagnose_stage1(base, novel, menu, CAP, budget)
+    assert "BUDGET_INFEASIBLE" not in [p["code"] for p in diag["problems"]]
+    assert diag["budget_adjudication"]["verdict"] == "over_budget_repairable"
+    assert diag["budget_adjudication"]["fast_stop_allowed"] is False
 
     for scheduler in ("main", "legacy"):
-        svc = _StubSvc([
-            copy.deepcopy(base), copy.deepcopy(patch), copy.deepcopy(stage2),
-        ])
+        svc = _StubSvc([copy.deepcopy(base), copy.deepcopy(base)])
         result = _run_scheduler(
             scheduler, novel, svc, budget_max=budget,
             semantic_reviewer=lambda packet: _review_payload(packet, []),
         )
         assert result["executable"] is False
-        assert result["failure"]["code"] == "BUDGET_INFEASIBLE"
-        assert result["revision"]["stop_reason"] == "no_legal_candidate"
-        assert svc.calls == svc.responses_consumed == len(svc.requests) == 1
-        assert svc.schemas == [route.FACT_SCHEMA["name"]]
+        assert result["failure"]["code"] == "stage1_lock_invalid"
+        assert result["revision"]["stop_reason"] == "stagnation_identical_outcome"
+        assert result["revision"]["stop_reason"] != "no_legal_candidate"
+        assert svc.calls == svc.responses_consumed == len(svc.requests) == 2
+        assert svc.schemas == [
+            route.FACT_SCHEMA["name"], "voice_lock_local_patch",
+        ]
         assert svc.live_calls == 0
         assert result["revision"]["stage_calls"]["stage2"] == 0
-        assert "BUDGET_INFEASIBLE" in result["acceptance"]["codes"]
+        assert "BUDGET_INFEASIBLE" not in result["acceptance"]["codes"]
+        assert "voice_unrepresentable" in result["acceptance"]["codes"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="WP1 pending: 18s repairable draft currently zero-repair fast-stops on the 21.63s heuristic floor",
-)
 def test_wp1_minimal_18s_repairable_draft_requests_and_applies_legal_patch():
     fixture = _load_fixture()
     chapter = fixture["minimal_18s"]
@@ -403,15 +437,26 @@ def test_wp0_t5_three_groups_frozen_relations_and_incomplete_short_counterexampl
         )
 
     diag = route.diagnose_stage1(draft, novel, menu, CAP, budget)
-    assert [problem["code"] for problem in diag["problems"]] == expected["draft_problem_codes"]
-    assert [code for code, _path, _reason in diag["issues"]] == expected["draft_problem_codes"]
+    expected_repairable_codes = [
+        code for code in expected["draft_problem_codes"] if code != "BUDGET_INFEASIBLE"
+    ]
+    assert expected_repairable_codes == ["voice_unrepresentable"] * 3
+    assert [problem["code"] for problem in diag["problems"]] == expected_repairable_codes
+    assert [code for code, _path, _reason in diag["issues"]] == expected_repairable_codes
+    assert "BUDGET_INFEASIBLE" not in [problem["code"] for problem in diag["problems"]]
     assert diag["prepared"] is None
     metric = diag["voice_metric"]
     assert metric["total_sec"] == pytest.approx(expected["draft_total_sec"], abs=0.001)
     assert metric["compiled_sec"] == pytest.approx(expected["draft_compiled_sec"], abs=0.001)
     assert metric["failed_sec"] == pytest.approx(expected["draft_failed_sec"], abs=0.001)
-    assert metric["floor_sec"] == pytest.approx(expected["draft_floor_sec"], abs=0.001)
-    assert metric["floor_complete"] is expected["draft_floor_complete"]
+    assert metric["heuristic_repair_estimate_sec"] == pytest.approx(
+        expected["draft_floor_sec"], abs=0.001,
+    )
+    assert metric["heuristic_repair_estimate_complete"] is expected["draft_floor_complete"]
+    assert metric["necessary_cost_lower_bound_sec"] == pytest.approx(3.0, abs=0.001)
+    assert metric["necessary_cost_lower_bound_complete"] is True
+    assert metric["budget_verdict"] == "over_budget_repairable"
+    assert metric["fast_stop_allowed"] is False
     voice_problems = [
         problem for problem in diag["problems"]
         if problem["code"] == "voice_unrepresentable"
@@ -419,22 +464,38 @@ def test_wp0_t5_three_groups_frozen_relations_and_incomplete_short_counterexampl
     assert len(voice_problems) == len(chapter["groups"])
     for problem in voice_problems:
         assert problem["evidence"]["infeasibility_class"] == "anchor_union_unrepresentable"
-    budget_problem = next(
-        problem for problem in diag["problems"] if problem["code"] == "BUDGET_INFEASIBLE"
+    adjudication = diag["budget_adjudication"]
+    assert adjudication["verdict"] == "over_budget_repairable"
+    assert adjudication["fast_stop_allowed"] is False
+    assert adjudication["current_draft"]["total_sec"] == pytest.approx(
+        expected["draft_total_sec"], abs=0.001,
     )
-    evidence = budget_problem["evidence"]
-    assert evidence["floor_sec"] == pytest.approx(43.0, abs=0.01)
-    assert evidence["budget"] == pytest.approx(35.0)
-    assert evidence["units_ok_sec"] == pytest.approx(
+    assert adjudication["current_draft"]["over_budget"] is True
+    heuristic = adjudication["heuristic_repair_estimate"]
+    assert heuristic["estimate_sec"] == pytest.approx(43.0, abs=0.01)
+    assert heuristic["units_ok_sec"] == pytest.approx(
         expected["draft_units_ok_sec"], abs=0.001,
     )
-    assert evidence["floor_complete"] is True
+    assert heuristic["complete"] is True
+    assert heuristic["is_proof"] is False
     assert [
-        (group["requirement_ids"], group["max_single_sec"])
-        for group in evidence["groups"]
+        (group["requirement_ids"], group["heuristic_single_sec"])
+        for group in heuristic["groups"]
     ] == [
         (group["requirement_ids"], pytest.approx(group["expected_max_single_sec"], abs=0.01))
         for group in chapter["groups"]
+    ]
+    lower = adjudication["necessary_cost_lower_bound"]
+    assert lower["floor_sec"] == pytest.approx(3.0, abs=0.001)
+    assert lower["complete"] is True
+    assert lower["basis"] == "contract_min_spoken_unit_duration"
+    assert lower["truncated_search_used"] is False
+    fixed_anchor = adjudication["fixed_anchor_infeasible"]
+    assert fixed_anchor["present"] is True
+    assert fixed_anchor["used_for_fast_stop"] is False
+    assert fixed_anchor["scope"] == "fixed_anchor_selection_space_only"
+    assert [tuple(group["requirement_ids"]) for group in fixed_anchor["groups"]] == [
+        tuple(group["requirement_ids"]) for group in chapter["groups"]
     ]
 
     short_diag = route.diagnose_stage1(short, novel, menu, CAP, budget)
@@ -442,6 +503,8 @@ def test_wp0_t5_three_groups_frozen_relations_and_incomplete_short_counterexampl
     assert short_diag["voice_metric"]["total_sec"] == pytest.approx(
         expected["short_total_sec"], abs=0.001,
     )
+    assert short_diag["budget_adjudication"]["verdict"] == "within_budget"
+    assert short_diag["budget_adjudication"]["fast_stop_allowed"] is False
     prepared = short_diag["prepared"]
     assert len(prepared.lock.units) == expected["short_unit_count"]
     assert [
@@ -490,7 +553,7 @@ def test_wp0_t5_three_groups_frozen_relations_and_incomplete_short_counterexampl
     assert expected_issue_pairs <= actual_issue_pairs
 
 
-def test_wp0_t5_observed_false_budget_fast_stop_baseline():
+def test_wp1_t5_repairable_draft_not_fast_stopped():
     fixture = _load_fixture()
     chapter = fixture["t5_three_groups"]
     novel = chapter["novel_text"]
@@ -501,19 +564,19 @@ def test_wp0_t5_observed_false_budget_fast_stop_baseline():
         svc = _StubSvc([copy.deepcopy(draft), copy.deepcopy(draft)])
         result = _run_scheduler(scheduler, novel, svc, budget_max=budget)
         assert result["executable"] is False
-        assert result["failure"]["code"] == "BUDGET_INFEASIBLE"
-        assert result["revision"]["stop_reason"] == "no_legal_candidate"
-        assert svc.calls == svc.responses_consumed == len(svc.requests) == 1
-        assert svc.schemas == [route.FACT_SCHEMA["name"]]
+        assert result["failure"]["code"] == "stage1_lock_invalid"
+        assert result["revision"]["stop_reason"] == "stagnation_identical_outcome"
+        assert result["revision"]["stop_reason"] != "no_legal_candidate"
+        assert svc.calls == svc.responses_consumed == len(svc.requests) == 2
+        assert svc.schemas == [
+            route.FACT_SCHEMA["name"], "voice_lock_local_patch",
+        ]
         assert svc.live_calls == 0
         assert result["revision"]["stage_calls"]["stage2"] == 0
-        assert "BUDGET_INFEASIBLE" in result["acceptance"]["codes"]
+        assert "BUDGET_INFEASIBLE" not in result["acceptance"]["codes"]
+        assert "voice_unrepresentable" in result["acceptance"]["codes"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="WP1 pending: max-single heuristic floor must not prove deterministic BUDGET_INFEASIBLE",
-)
 def test_wp1_t5_shape_not_declared_deterministically_budget_infeasible():
     fixture = _load_fixture()
     chapter = fixture["t5_three_groups"]
@@ -523,6 +586,57 @@ def test_wp1_t5_shape_not_declared_deterministically_budget_infeasible():
     )
     codes = [problem["code"] for problem in diag["problems"]]
     assert "BUDGET_INFEASIBLE" not in codes, codes
+    assert codes == ["voice_unrepresentable"] * 3
+    adjudication = diag["budget_adjudication"]
+    assert adjudication["verdict"] == "over_budget_repairable"
+    assert adjudication["fast_stop_allowed"] is False
+    assert adjudication["current_draft"]["over_budget"] is True
+    assert adjudication["heuristic_repair_estimate"]["estimate_sec"] == pytest.approx(
+        chapter["expected"]["draft_floor_sec"], abs=0.01,
+    )
+    assert adjudication["necessary_cost_lower_bound"]["floor_sec"] == pytest.approx(3.0)
+    assert adjudication["necessary_cost_lower_bound"]["complete"] is True
+    assert adjudication["fixed_anchor_infeasible"]["used_for_fast_stop"] is False
+
+
+def test_wp1_proven_infeasible_budget_still_zero_repair_fast_stops():
+    fixture = _load_fixture()
+    chapter = fixture["minimal_18s"]
+    novel = chapter["novel_text"]
+    menu = _menu(novel)
+    legal = chapter["stage1_legal"]
+    budget = 1.0
+    diag = route.diagnose_stage1(legal, novel, menu, CAP, budget)
+    assert [problem["code"] for problem in diag["problems"]] == [
+        "BUDGET_INFEASIBLE",
+    ] * len(diag["problems"])
+    assert diag["prepared"] is None
+    adjudication = diag["budget_adjudication"]
+    assert adjudication["verdict"] == "proven_infeasible"
+    assert adjudication["fast_stop_allowed"] is True
+    assert adjudication["heuristic_repair_estimate"] is None
+    lower = adjudication["necessary_cost_lower_bound"]
+    assert lower["complete"] is True
+    assert lower["floor_sec"] == pytest.approx(3.0)
+    assert lower["candidate_space"] and lower["fixed_conditions"]
+    assert all(
+        problem["evidence"]["budget_adjudication"]["verdict"] == "proven_infeasible"
+        for problem in diag["problems"]
+    )
+    for scheduler in ("main", "legacy"):
+        svc = _StubSvc([copy.deepcopy(legal), copy.deepcopy(legal)])
+        result = _run_scheduler(scheduler, novel, svc, budget_max=budget)
+        assert result["executable"] is False
+        assert result["failure"]["code"] == "BUDGET_INFEASIBLE"
+        assert result["revision"]["stop_reason"] == "no_legal_candidate"
+        assert svc.calls == svc.responses_consumed == len(svc.requests) == 1
+        assert svc.schemas == [route.FACT_SCHEMA["name"]]
+        assert svc.live_calls == 0
+        assert result["revision"]["stage_calls"]["stage2"] == 0
+        assert "BUDGET_INFEASIBLE" in result["acceptance"]["codes"]
+        assert result["revision"]["stop_evidence"]["budget_adjudication"]["verdict"] == (
+            "proven_infeasible"
+        )
 
 
 def test_wp0_semantic_counterexamples_keep_ids_and_expose_target_defects():
