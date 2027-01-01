@@ -445,15 +445,34 @@ def test_three_episodes_dispatch_and_readback(records, tmp_path, monkeypatch):
     identity = dict(book_index=1, book_name="测试卷", chapter_index=1)
     out = {}
 
-    def capture(path, schedule, plans, *args):
+    def capture(path, schedule, plans, source, budget, *_args, prior_actors=None):
         out.update(schedule=schedule, plans=plans)
+        from step01_v2.chapter_capacity import ensure_capacity_review
+        proof = episodes.ensure_identity_review(path, schedule, source, budget, prior_actors=prior_actors)
+        ensure_capacity_review(path, schedule, source, budget, proof)
         return {"status": "offline"}
 
     monkeypatch.setattr(episodes, "dispatch", capture)
+    from types import SimpleNamespace
+    import _text_gen
+    from step01_v2.actor_identity import load_identity_proof
+    reviewed = []
+    def identity_generate(req):
+        reviewed.append(req)
+        identity = req.json_schema["name"] == "director_actor_identity_review"
+        return SimpleNamespace(success=True, truncated=False,
+                               call_id="offline_identity_review" if identity else "offline_capacity_review",
+                               text='{"groups":[]}' if identity else '{"version":2,"vehicles":[]}')
+    monkeypatch.setattr(_text_gen, "create_service", lambda: SimpleNamespace(generate=identity_generate))
     production.run_v2_chapter_pipeline(identity=identity, novel_text=novel, chapter_dir=tmp_path / "chapter_001",
-                                       plan=base, expected_plan_sha256=plan_digest(base), max_total_calls=1)
+                                       plan=base, expected_plan_sha256=plan_digest(base), max_total_calls=2)
     plans = out["plans"]
     schedule = out["schedule"]
+    assert [req.json_schema["name"] for req in reviewed] == [
+        "director_actor_identity_review", "director_chapter_capacity_region_review"]
+    assert load_identity_proof(tmp_path / "chapter_001", base, novel)["review_call_id"] == "offline_identity_review"
+    for child in plans:
+        assert load_identity_proof(tmp_path / "chapter_001", child, novel)["groups"] == []
     assert len(plans) == 3 and schedule["v2"]["plan_sha256"] == plan_digest(base)
     assert [p["hook_carrier"] for p in plans] == ["", "", "B28/台词1"]
     assert plans[2]["hook_spoken"] == [base["dialogue_lines"][2]]
@@ -1822,6 +1841,31 @@ def test_clipped_narration_requires_bound_review():
     first["voice_picks"].append(dict(requirement_id="D", source_id=ids[tail + "。"]))
     compiled = route.prepare(first, novel, menu, 15, 680)
     assert [u.text for u in compiled.lock.units][-2:] == [head, tail + "。"]
+
+
+def test_skeleton_semantic_patch_exposes_exact_per_target_source(monkeypatch):
+    from step01_script_gen import plan_voice_revision as revision
+
+    monkeypatch.setattr(route, "carrier_skeleton_enabled", lambda: True)
+    novel, draft, _ = _case()
+    picks = {p["requirement_id"]: p["source_id"] for p in draft.pop("voice_picks")}
+    for req in draft["facts"][0]["requirements"]:
+        req["source_id"] = picks.get(req["id"], "")
+    _, menu = lpt._source_menu(novel, 15)
+    excerpt = "只有复核完成后才能放行。"
+    problem = {"code": "anchor_omits_key_conclusion", "target_refs": {"requirement_ids": ["C"]},
+               "evidence": {"source_excerpt": excerpt}}
+    text = revision.build_local_revision_prompt(
+        novel, draft, [problem], {"affected_fact_ids": ["F"]},
+        menu=menu, cap=15, budget=680, contract_version="v2.1",
+        allowed_ops=["resplit_affected_requirements"], target_req_ids=["C"],
+    )
+    assert "逐目标遗漏分工核对表" in text
+    assert '"requirement_id":"C"' in text
+    assert '"reviewer_source_excerpt":"' + excerpt + '"' in text
+    assert '"current_broadcast":"此前从未有船获准通行。"' in text
+    assert "每项至少一数组非空" in text
+    assert "不要再用 patch_requirements 重复编辑" in text
 
 
 def test_conclusion_patch_explains_audible_span_and_split():

@@ -117,6 +117,23 @@ def test_r9_2_p1_3_preaudit_catches_offscreen_leak_missing_intent_and_result_sup
     assert "result_action_support" in codes
 
 
+def test_preaudit_does_not_confuse_contained_present_actor_names():
+    def leaks(desc, present, absent):
+        rows = [{"name": name, "on_screen": True, "presence": "present"} for name in present]
+        rows += [{"name": name, "on_screen": False, "presence": "absent"} for name in absent]
+        script = {"shots": [{"index": 1, "duration_sec": 5.0, "ff_desc": desc,
+                             "frame_layouts": {"ff": rows}}]}
+        return {row["entity_id"] for row in prod_mod.check_compiled_preaudit_readiness(script)
+                if row["code"] == "offscreen_character_name_leak"}
+
+    assert leaks("南方商人和商人同伙坐在桌旁。", ["南方商人", "商人同伙"], ["商人"]) == set()
+    assert leaks("南方商人望向画外的商人。", ["南方商人"], ["商人"]) == {"商人"}
+    assert leaks("南方商人走来。", ["商人"], ["南方商人"]) == {"南方商人"}
+    assert leaks("南方商人走来。", ["旁人"], ["商人", "南方商人"]) == {"商人", "南方商人"}
+    assert leaks("甲乙丙丁戊", ["甲乙丙丁"], ["丙丁戊"]) == {"丙丁戊"}
+    assert leaks("南方商人挂起商人的画像。", ["南方商人"], ["商人"]) == set()
+
+
 def test_r9_2_p1_5_anonymized_run2_fixture_pipeline_exposes_preaudit_findings(tmp_path):
     """End-to-end offline fixture returns preaudit_findings without any real model call."""
     ir, plan = fresh_director2()

@@ -106,7 +106,15 @@ def _compute_rule_source_fingerprint(*, director: bool = False) -> str:
             files.extend(p for p in sorted(_dir.rglob("*.py")) if p.is_file())
     if director:
         files.extend((root / "director_projection.py",
-                      project / "step01_v2" / "handoff_evidence.py"))
+                      root / "director_attire_closure.py",
+                      project / "step01_v2" / "handoff_evidence.py",
+                      project / "shared" / "director_timeline.py",
+                      project / "step01_v2" / "source_placement.py",
+                      project / "step01_v2" / "source_placement_review.py",
+                      project / "step01_v2" / "native_placement.py",
+                      project / "step01_v2" / "frame_subject_contract.py",
+                      project / "step01_v2" / "compiler.py",
+                      project / "step01_v2" / "chapter.py"))
     digest = hashlib.sha256()
     for path in files:
         # 2026-11-28 O2：此前是 `path.read_bytes()` 整文件字节哈希——改一句注释、
@@ -2050,6 +2058,22 @@ def _speech_duration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
         repairable=True)]
 
 
+def has_physical_character_mention(text: str, name: str, *, allow_optical_depictions: bool = False) -> bool:
+    """Only a tightly bound depiction can be removed from entity-name detection.
+
+    Every other occurrence remains a potential actual character mention.
+    Optical depictions remain a legacy-only exception; a real visible person
+    may cast a shadow or reflection.
+    """
+    if not name or name not in text:
+        return False
+    suffixes = "遗像|画像|肖像|牌位|灵位|雕像|塑像|铜像|石像"
+    if allow_optical_depictions:
+        suffixes += "|剪影|倒影"
+    depiction = re.compile(rf"{re.escape(name)}的?(?:{suffixes})")
+    return name in depiction.sub("", text)
+
+
 def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
     """S1-4：未上镜/画外角色名泄漏进视觉描述或 prompt → visual_risk.
 
@@ -2113,8 +2137,7 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                 continue
             if name not in masked_text:
                 continue
-            _dep_re = re.compile(rf"{re.escape(name)}的?(?:遗像|画像|肖像|牌位|灵位|雕像|塑像|铜像|石像|剪影|倒影)")
-            if not _dep_re.sub("", masked_text).count(name):
+            if not has_physical_character_mention(masked_text, name, allow_optical_depictions=True):
                 continue
             seen_entities.add(entity)
             issues.append(Issue(
@@ -2144,8 +2167,7 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                 continue
             if name not in masked_prompt:
                 continue
-            _dep_re = re.compile(rf"{re.escape(name)}的?(?:遗像|画像|肖像|牌位|灵位|雕像|塑像|铜像|石像|剪影|倒影)")
-            if not _dep_re.sub("", masked_prompt).count(name):
+            if not has_physical_character_mention(masked_prompt, name, allow_optical_depictions=True):
                 continue
             seen_prompt_entities.add(entity)
             issues.append(Issue(
@@ -3456,8 +3478,21 @@ def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
     prev_shot: dict | None = None
 
     lane_epoch = 0
+    from shared.director_timeline import reviewed_illustration_contexts
+    try:
+        illustration_contexts = reviewed_illustration_contexts(script)
+    except ValueError:
+        illustration_contexts = {}  # world gate separately rejects invalid binding
+    saved_present = None
     for s_idx, shot in enumerate(shots):
-        if temporal_reset_transition(shot.get("spatial_continuity")):
+        phase = illustration_contexts.get(s_idx + 1)
+        if phase == "enter":
+            saved_present = (active, prev_shot, lane_epoch)
+            active, prev_shot, lane_epoch = {}, None, s_idx
+        elif phase == "return" and saved_present is not None:
+            active, prev_shot, lane_epoch = saved_present
+            saved_present = None
+        elif temporal_reset_transition(shot.get("spatial_continuity")):
             lane_epoch = s_idx
         shot_id = shot.get("index", s_idx + 1)
         if prev_shot is not None:
@@ -3576,7 +3611,8 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
     if not isinstance(chars, list) or not chars:
         return issues
 
-    roster = set(_build_character_canonical_map(chars).keys())
+    canon_map = _build_character_canonical_map(chars)
+    roster = set(canon_map.keys())
 
     excluded = set(_CROWD_ROSTER_WHITELIST) | roster
     scene_objs = script.get("scene_objects") or {}
@@ -3669,6 +3705,7 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                     if cand not in seen_resolved:
                         seen_resolved.add(cand)
                         resolved_entities.append(cand)
+            layout_entities = {canon_map.get(name, name) for name in all_layout_names}
             for tok in resolved_entities:
                 if tok in shot_names:
                     subject_named.add(tok)
@@ -3682,7 +3719,7 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                         )
                     )
                 )
-                if explicit_entity and isinstance(fl, dict) and tok not in all_layout_names:
+                if explicit_entity and isinstance(fl, dict) and canon_map.get(tok, tok) not in layout_entities:
                     issues.append(Issue(
                         code="frame_layout_subject_missing",
                         severity="hard",

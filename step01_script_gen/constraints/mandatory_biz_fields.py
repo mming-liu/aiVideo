@@ -63,12 +63,10 @@ def _bridge_from_prev(prev_shot: dict | None) -> str:
     lf_desc = str((prev_shot or {}).get("lf_desc") or "").strip()
     if not lf_desc:
         return _DEFAULTS["context_bridge"]
-    for ending in ("。", "！", "？"):
-        pos = lf_desc.rfind(ending)
-        if pos > 0:
-            tail = lf_desc[:pos + 1].strip()[-60:]
-            return f"承接上一镜头：{tail}"
-    return f"承接上一镜头：{lf_desc[-60:]}"
+    # LF is already the bounded frame description. Retain its actual final
+    # state, including the subject and any unpunctuated final clause; slicing
+    # an arbitrary suffix can sever a name, negation, or state qualification.
+    return f"承接上一镜头：{lf_desc}"
 
 
 class MandatoryBizFieldsConstraint(Constraint):

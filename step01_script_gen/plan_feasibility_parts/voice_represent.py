@@ -617,7 +617,7 @@ def plan_voice_cross_shot_spans(plan, *, voice_id=None, text=None, cap=None):
     current single-shot cap.  Invalid or missing authorization returns ``None``
     so every consumer stays fail-closed and never guesses a comma cut.
     """
-    from step01_script_gen.plan_voice_compiler import planb_cross_shot_enabled
+    from step01_script_gen.plan_voice_compiler import planb_cross_shot_enabled, cross_shot_authorization_kind
     if not planb_cross_shot_enabled():
         return None
     units = _frozen_lock_units(plan)
@@ -639,6 +639,8 @@ def plan_voice_cross_shot_spans(plan, *, voice_id=None, text=None, cap=None):
         return None
     unit_text = target.get("text")
     raw_spans = target.get("cross_shot_spans")
+    if not cross_shot_authorization_kind(target.get("delivery"), target.get("cross_shot_kind")):
+        return None
     if not isinstance(unit_text, str) or not raw_spans:
         return None
     if isinstance(text, str) and text != unit_text:

@@ -177,3 +177,33 @@ def test_director_speaker_review_uses_actual_windows_without_fact_or_inferred_vo
     prompt = build_audit_prompt("原文", plan, script, audit_shot_indices={1})
     assert "实际对白窗口" in prompt and "回答者的声音不能代替提问者的问话" in prompt
     assert "实际对白窗口" not in build_audit_prompt("原文", plan, script, audit_shot_indices={2})
+
+
+def test_single_strict_window_preserves_leading_punctuation_in_shared_consumer():
+    from copy import deepcopy
+    from shared.audio_identity import dialogue_speech_text, speech_signature
+    from shared.plan_cache import plan_digest
+    from step01_script_gen.plan_feasibility import shot_voice_parts
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    for leading in ("，", "……", "——"):
+        ir, plan = fresh_director2()
+        first = plan["dialogue_lines"][0]
+        text = leading + first
+        plan["dialogue_lines"][0] = plan["voice_units"][0]["echo_text"] = text
+        plan["required_facts"] = ["值班员询问封条｜承载：B1/台词1"]
+        ir["plan_sha256"] = plan_digest(plan)
+        ir["shots"][0]["speech"][0]["text_span"] = [0, len(text)]
+        script = compile_chapter(ir, plan)
+        shot = script["shots"][0]
+        parts = shot_voice_parts(shot, plan)
+        assert parts["split_ok"] and parts["dialogue"] == text and parts["prefix"] == "值班员甲："
+        assert dialogue_speech_text(shot, plan)[1] == text
+        assert speech_signature(text, {"id": "speaker"}) != speech_signature(first, {"id": "speaker"})
+        assert not verify_audience_information(script, plan, text)
+        for mutation in ("值班员甲：“" + first + "”", "他人：“" + text + "”", "值班员甲：“" + leading + "封条不在。”", ""):
+            bad = deepcopy(script);bad["shots"][0]["narration_segment"] = mutation
+            assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))
+        bad = deepcopy(script);bad["shots"][0]["speech"]["windows"][0]["text_span"] = [0, len(text) + 1]
+        assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))

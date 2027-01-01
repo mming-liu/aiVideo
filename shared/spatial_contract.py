@@ -617,7 +617,7 @@ def _spatial_shots(script: dict) -> tuple[list[tuple[object, dict]], dict]:
     return shots, by_index
 
 
-def _shot_timeline(shot_id, shot, by_index, *, proof=False) -> list[tuple[str, dict]]:
+def _shot_timeline(shot_id, shot, by_index, *, proof=False, return_predecessors=None) -> list[tuple[str, dict]]:
     timeline: list[tuple[str, dict]] = []
     cont = shot.get("spatial_continuity")
     ok_prev = (isinstance(cont, dict) and cont.get("mode") == "continuous"
@@ -625,8 +625,9 @@ def _shot_timeline(shot_id, shot, by_index, *, proof=False) -> list[tuple[str, d
                and not isinstance(cont.get("prev_shot"), bool)
                and cont.get("prev_shot") in by_index
                and isinstance(shot_id, int) and cont["prev_shot"] < shot_id)
-    if ok_prev:
-        prev = by_index[cont["prev_shot"]]
+    restored = (return_predecessors or {}).get(shot_id)
+    if ok_prev or restored in by_index:
+        prev = by_index[cont["prev_shot"] if ok_prev else restored]
         prev_states = (_states_of_frame(dict(frame_entries_of(prev)).get("lf", []))
                        if proof else _last_frame_states(prev))
         if prev_states is not None:
@@ -667,6 +668,13 @@ def spatial_contract_findings(script: dict) -> list[dict]:
     spaces = _register_spaces(script, findings)
 
     shots, by_index = _spatial_shots(script)
+    from shared.director_timeline import reviewed_return_predecessors
+    try:
+        return_predecessors = reviewed_return_predecessors(script)
+    except ValueError as exc:
+        return_predecessors = {}
+        findings.append(_finding("spatial_continuity_invalid", "hard", str(exc),
+                                 field_path="spatial_continuity"))
 
     for shot_id, shot in shots:
         excluded, modes = _check_coverage(shot, shot_id, spaces, findings)
@@ -677,7 +685,7 @@ def spatial_contract_findings(script: dict) -> list[dict]:
         _check_continuity_fields(shot, shot_id, by_index, findings)
 
     for shot_id, shot in shots:
-        timeline = _shot_timeline(shot_id, shot, by_index)
+        timeline = _shot_timeline(shot_id, shot, by_index, return_predecessors=return_predecessors)
         coverage = shot.get("frame_coverage")
         assets = shot.get("frame_assets")
         framing = {}
@@ -710,13 +718,18 @@ def verified_spatial_transition_indexes(script: dict) -> dict[int | str, frozens
     shots, by_index = _spatial_shots(script)
     spaces = _register_spaces(script, [])
     verified = {}
+    from shared.director_timeline import reviewed_return_predecessors
+    try:
+        return_predecessors = reviewed_return_predecessors(script)
+    except ValueError:
+        return_predecessors = {}
     for shot_id, shot in shots:
         if not isinstance(shot_id, (int, str)) or isinstance(shot_id, bool):
             continue
         transitions = shot.get("spatial_transitions")
         if not isinstance(transitions, list) or not transitions:
             continue
-        timeline = _shot_timeline(shot_id, shot, by_index, proof=True)
+        timeline = _shot_timeline(shot_id, shot, by_index, proof=True, return_predecessors=return_predecessors)
         indexes = frozenset(i for i, _, _, _ in
                             _verified_transition_ranges(shot_id, timeline, transitions, [], spaces))
         if indexes:

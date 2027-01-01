@@ -935,6 +935,21 @@ def build_motion_segments(shot: dict) -> list[MotionSegment]:
     ]
 
 
+def join_timed_motion_labels(labels: list[str]) -> str:
+    """Separate timed labels without duplicating an existing atom boundary.
+
+    Preserve authored words, punctuation and clocks. The legacy parser already
+    splits at Chinese periods and either semicolon, so no extra delimiter is
+    needed there. Other endings still need the normal separator.
+    """
+    parts: list[str] = []
+    for label in labels:
+        if parts and not parts[-1].rstrip().endswith(("。", "；", ";")):
+            parts.append("；")
+        parts.append(label)
+    return "".join(parts)
+
+
 def format_motion_segments(segments: list[MotionSegment], style: str = "zh") -> str:
     """把分段列表格式化为可拼到 prompt 的字符串.
 
@@ -960,7 +975,7 @@ def format_motion_segments(segments: list[MotionSegment], style: str = "zh") -> 
             parts.append(f"{a}-{b}s: {text}")
         else:  # zh / 默认
             parts.append(f"{a}-{b}秒：{text}")
-    return "；".join(parts)
+    return join_timed_motion_labels(parts)
 
 
 def count_effective_segments(segments: list[MotionSegment]) -> int:

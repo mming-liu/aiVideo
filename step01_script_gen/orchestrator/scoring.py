@@ -376,6 +376,8 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
         Issue(
             code=d["code"], severity=d["severity"], message=d["message"],
             shot_id=d.get("shot_id"), frame_id=str(d.get("frame_id") or ""),
+            entity_id=str(d.get("entity_id") or ""), field_path=str(d.get("field_path") or ""),
+            evidence=str(d.get("evidence") or ""), repairable=bool(d.get("repairable")),
             repair_targets=d.get("repair_targets"),
         )
         for d in handoff_gate_problems(script, _handoff_ch)

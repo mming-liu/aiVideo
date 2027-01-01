@@ -108,25 +108,25 @@ def _layouts(unit: dict) -> dict:
     return layouts if isinstance(layouts, dict) else {}
 
 
-def _visible_names(unit: dict) -> list[str]:
-    names: list[str] = []
-    for frame in ("ff", "lf", "kfs"):
-        for entry in (_layouts(unit).get(frame) or []):
-            if not isinstance(entry, dict) or entry.get("on_screen") is False:
-                continue
-            name = _text(entry.get("name") or entry.get("character"))
-            if name and name not in names:
-                names.append(name)
-    return names
+def _visible_names(unit: dict, characters: list[dict] | None = None) -> list[str]:
+    # The frame-facts projection is the same exact identity resolver used to
+    # build render prompts. It also traverses the nested kf frame layouts.
+    from shared.prompt_facts import project_video_facts
+    facts = project_video_facts(unit, characters)
+    return list(dict.fromkeys(_text(e.get("name")) for e in facts.get("entities") or []
+                              if _text(e.get("name"))))
 
 
 def _visible_props(unit: dict) -> list[str]:
+    from shared.frame_spec import inspect_frame_spec, is_on_screen
     props: list[str] = []
-    for frame in ("ff", "lf", "kfs"):
-        for entry in (_layouts(unit).get(frame) or []):
-            if not isinstance(entry, dict):
+    frames = [("first_frame", None), ("last_frame", None)]
+    frames.extend(("keyframe", i) for i in range(len(unit.get("keyframes") or [])))
+    for kind, kf_idx in frames:
+        for entry in inspect_frame_spec(unit, kind, kf_idx).get("entries") or []:
+            if not isinstance(entry, dict) or not is_on_screen(entry):
                 continue
-            for prop in (entry.get("props") or []):
+            for prop in entry.get("props") or []:
                 name = _text(prop)
                 if name and name not in props:
                     props.append(name)
@@ -363,11 +363,18 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
             issues.append({"code": "frame_description_missing", "shot_index": idx,
                            "path": f"shots[{idx}].{'ff_desc' if kind == 'ff' else 'lf_desc'}",
                            "message": f"{kind} 帧描述为空，无法构建可核对的画面计划"})
-    names = _visible_names(unit)
+    from shared.prompt_facts import _character_lookup, _resolve_character
+    names = _visible_names(unit, characters)
     subject = _text(unit.get("main_subject"))
+    registry, aliases = _character_lookup(characters)
     known = {_text(c.get("identifier") or c.get("name"))
              if isinstance(c, dict) else _text(c) for c in characters}
-    if subject and subject in known and subject not in names:
+    identity, _, match_kind, alias_issue = _resolve_character(subject, registry, aliases)
+    if subject and alias_issue:
+        issues.append({"code": "frame_contract_invalid", "shot_index": idx,
+                       "path": f"shots[{idx}].main_subject", "issues": [alias_issue],
+                       "message": f"主主体 {subject!r} 身份别名不唯一"})
+    elif subject and (match_kind in {"exact", "alias"} or subject in known) and identity not in names:
         issues.append({"code": "required_character_missing", "shot_index": idx,
                        "path": f"shots[{idx}].main_subject",
                        "message": f"主主体 {subject!r} 不在任何可见布局中"})
@@ -478,10 +485,15 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
          "message": "未找到唯一可复用的道具参考图，保留文字描述。"}
         for o in prop_omissions
     ]
+    frame_visible_characters: list[str] = []
+    frame_visible_props: list[str] = []
     try:
         from shared.prompt_facts import project_frame_facts
         _fk = {"ff": "first_frame", "lf": "last_frame", "kf": "keyframe"}[kind]
         _proj = project_frame_facts(unit, _fk, characters, kf_index=kf_index)
+        entities = _proj.get("entities") or []
+        frame_visible_characters = list(dict.fromkeys(_text(e.get("name")) for e in entities if _text(e.get("name"))))
+        frame_visible_props = list(dict.fromkeys(_text(p) for e in entities for p in (e.get("current") or {}).get("props", []) if _text(p)))
         for adv in (_proj.get("spec_advisories") or []):
             if isinstance(adv, dict):
                 frame_advisories.append({
@@ -493,8 +505,9 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
                     "entity": adv.get("entity"),
                     "message": adv.get("message") or adv.get("token") or "",
                 })
-    except Exception:
-        pass
+    except Exception as exc:
+        unresolved.append({"code": "frame_contract_invalid", "path": f"shots[{idx}].{label}",
+                           "message": str(exc)[:500]})
     return {
         "shot_index": idx,
         "frame": label,
@@ -506,8 +519,8 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
         "model": model,
         "content_hash": content_hash,
         "references": refs,
-        "visible_characters": _visible_names(unit),
-        "visible_props": _visible_props(unit),
+        "visible_characters": frame_visible_characters,
+        "visible_props": frame_visible_props,
         "status": "blocked" if unresolved else "planned",
         "unresolved": unresolved,
         "advisories": frame_advisories,
@@ -592,7 +605,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         entry = {
             "shot_index": idx,
             "main_subject": _text(unit.get("main_subject")),
-            "visible_characters": _visible_names(unit),
+            "visible_characters": _visible_names(unit, chars),
             "visible_props": _visible_props(unit),
             "necessary_props": _visible_props(unit),
             "offscreen_speakers": sorted({
@@ -670,6 +683,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         props_bank=_effective_pb,
         scenes_bank=_effective_sb,
         assembled_prompts=_assembled_for_scale,
+        render_scope_only=True,
     )
     for _hard_item in (_scale_preflight.get("hard_issues") or []):
         _pref_issue = {

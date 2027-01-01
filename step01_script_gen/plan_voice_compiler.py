@@ -7,9 +7,12 @@ The compiler proves coverage of those anchors, not semantic entailment.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from hashlib import sha256
 import json
-from math import isfinite
+from math import ceil, isfinite
 import os
 
 from shared.speech_execution import DELIVERIES, DELIVERY_INNER, DELIVERY_NARRATION, DELIVERY_SPOKEN
@@ -42,6 +45,71 @@ _PAIRED_DELIMS = {
 def planb_cross_shot_enabled() -> bool:
     """Default-off compatibility switch for Route A v2 Plan B cross-shot voice."""
     return str(os.getenv(PLANB_CROSS_SHOT_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def continuous_narration_enabled() -> bool:
+    """Separate opt-in contract; the older closed-quote path is unchanged."""
+    return planb_cross_shot_enabled() and str(os.getenv(
+        "STEP01_PLANB_CONTINUOUS_NARRATION", "",
+    )).strip().lower() in ("1", "true", "yes", "on")
+
+
+VOICE_COST_SPLIT_WINDOW = "split_window_ms.v1"
+_voice_cost_override = ContextVar("voice_cost_override", default=None)
+
+
+def exact_voice_cost_enabled() -> bool:
+    override = _voice_cost_override.get()
+    if override is not None:
+        return override
+    return planb_cross_shot_enabled() and str(os.getenv("STEP01_PLANB_EXACT_SPLIT_COST", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+@contextmanager
+def voice_cost_basis_override(exact: bool):
+    """Recompile a frozen contract under its own version, not today's switch."""
+    token = _voice_cost_override.set(exact)
+    try:
+        yield
+    finally:
+        _voice_cost_override.reset(token)
+
+
+def split_voice_need_ms(pieces) -> int:
+    """Authoritative physical per-window speech cost; also used by episode packing."""
+    return sum(max(1, ceil(float(_estimate_duration(piece)) * 1000)) for piece in pieces)
+
+
+def execution_voice_seconds(novel, span, delivery, cap):
+    """Exact scheduler voice cost for a mechanically legal source/run."""
+    text = novel[span.start:span.end]
+    estimate = float(_estimate_duration(text))
+    if estimate <= cap + 0.01:
+        return round(estimate, 3)
+    cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
+    if cuts:
+        return sum(round(float(_estimate_duration(text[l:r])), 3) for l, r in cuts)
+    cuts = plan_continuous_voice_spans(novel, span, delivery, cap=cap, max_parts=4)
+    if cuts:
+        return split_voice_need_ms(text[l:r] for l, r in cuts) / 1000
+    return None
+
+
+def attributed_voice_enabled() -> bool:
+    """Opt-in exceptional source evidence, never an ordinary quote exemption."""
+    return (planb_cross_shot_enabled()
+            and str(os.getenv("STEP01_PLANB_ATTRIBUTED_VOICE", "")).strip().lower() in ("1", "true", "yes", "on")
+            and str(os.getenv("LIGHTWEIGHT_PLAN_SEMANTIC_REVIEW", "")).strip().lower() in ("1", "true", "yes", "on"))
+
+
+def cross_shot_authorization_kind(delivery, kind=None):
+    if not planb_cross_shot_enabled():
+        return None
+    if delivery in (DELIVERY_SPOKEN, DELIVERY_INNER) and kind in (None, ""):
+        return "closed_quote"
+    if delivery == DELIVERY_NARRATION and kind == "continuous_narration" and continuous_narration_enabled():
+        return kind
+    return None
 
 
 def quoted_inner_spans(novel: str):
@@ -149,6 +217,36 @@ def plan_continuous_quote_spans(novel: str, span: Span, *, cap: float,
         return None
     if not any(quote.contains(span) for quote, _ in quoted_inner_spans(novel)):
         return None
+    return _plan_natural_voice_pause_split(text, cap=cap, max_parts=max_parts)
+
+
+def plan_continuous_narration_spans(novel: str, span: Span, *, cap: float,
+                                    max_parts: int = 4) -> tuple[tuple[int, int], ...] | None:
+    """One exact continuous non-quote narrator run, never a spoken quote.
+
+    Event and actor identity are established by the compiler run; all shots
+    must keep the same story timeline and the full voice cost downstream.
+    """
+    if not (continuous_narration_enabled() and isinstance(novel, str) and _is_valid_single_span(novel, span)):
+        return None
+    text = novel[span.start:span.end]
+    if float(_estimate_duration(text)) <= float(cap) + 0.01:
+        return None
+    if any(q.start < span.end and span.start < q.end for q, _ in quoted_inner_spans(novel)):
+        if not embedded_narration_term_witnesses(novel, span):
+            return None
+    return _plan_natural_voice_pause_split(text, cap=cap, max_parts=max_parts)
+
+
+def plan_continuous_voice_spans(novel, span, delivery, *, cap, max_parts=4):
+    if delivery in (DELIVERY_SPOKEN, DELIVERY_INNER) and planb_cross_shot_enabled():
+        return plan_continuous_quote_spans(novel, span, cap=cap, max_parts=max_parts)
+    if delivery == DELIVERY_NARRATION:
+        return plan_continuous_narration_spans(novel, span, cap=cap, max_parts=max_parts)
+    return None
+
+
+def _plan_natural_voice_pause_split(text, *, cap, max_parts):
     # Prefer sentence-end cuts; continuous natural-pause cuts are the fallback.
     if find_legal_split(text, cap=cap, max_parts=max_parts, source_spans=True):
         return None
@@ -208,6 +306,171 @@ class Span:
 
 
 @dataclass(frozen=True)
+class AttributionWitness:
+    """Provisional, source-exact speaker evidence; independent review is still required."""
+    kind: str
+    body: Span
+    context: Span
+    attribution: str
+    speaker: str
+
+
+@lru_cache(maxsize=16)
+def _paragraph_spans(novel: str) -> tuple[Span, ...]:
+    spans = []
+    offset = 0
+    for raw in novel.splitlines(keepends=True):
+        start = offset + len(raw) - len(raw.lstrip())
+        end = offset + len(raw.rstrip())
+        if start < end:
+            spans.append(Span(start, end))
+        offset += len(raw)
+    return tuple(spans)
+
+
+_RETROSPECTIVE_SPEECH_CUES = ("说到这儿", "说到这里", "说到此处", "话说到这里", "话说到这儿")
+_ATTRIBUTED_SPEECH_SUFFIXES = ("忽然", "突然", "顿", "停", "转", "抬", "觉得", "笑", "发现", "意识", "又", "接着", "便", "却", "才", "道", "说", "，", "。", "：", ",", ":")
+_THOUGHT_CUES = ("心想", "暗想", "心道", "寻思", "想到", "想道", "自问", "明白", "知道", "思忖", "思量")
+_THOUGHT_CONFLICTS = ("开口", "说道", "说话", "自言自语", "喊道", "喃喃道", "写道", "念道", "书信", "信上", "信中")
+_QUOTE_CHARS = "“”‘’「」『』\""
+
+
+@lru_cache(maxsize=16)
+def _open_quote_paragraphs(novel: str) -> tuple[tuple[Span, Span, str], ...]:
+    """Locate narrow malformed direct-quote candidates, not closed quotes."""
+    result = []
+    paragraphs = _paragraph_spans(novel)
+    closed = tuple(q for q, _ in quoted_inner_spans(novel))
+    for current, following in zip(paragraphs, paragraphs[1:]):
+        text = novel[current.start:current.end]
+        next_text = novel[following.start:following.end]
+        if not (text.startswith("“") and len(text) > 1 and not any(ch in text[1:] for ch in _QUOTE_CHARS)):
+            continue
+        body = Span(current.start + 1, current.end)
+        if any(q.start < body.end and body.start < q.end for q in closed):
+            continue
+        cue = next((cue for cue in _RETROSPECTIVE_SPEECH_CUES if next_text.startswith(cue)), None)
+        if cue and next_text[len(cue):].startswith(("，", ",", "、")):
+            result.append((body, following, cue))
+    return tuple(result)
+
+
+def exceptional_open_quote_source_spans(novel: str) -> tuple[Span, ...]:
+    """Menu-only intervals. They have no dialogue authority without a speaker witness."""
+    return tuple(body for body, _context, _cue in _open_quote_paragraphs(novel)) if attributed_voice_enabled() else ()
+
+
+@lru_cache(maxsize=64)
+def _attribution_witnesses(novel: str, delivery: str, speaker: str) -> tuple[AttributionWitness, ...]:
+    if not isinstance(speaker, str) or not speaker.strip():
+        return ()
+    witnesses = []
+    if delivery == DELIVERY_SPOKEN:
+        for body, context, cue in _open_quote_paragraphs(novel):
+            text = novel[context.start:context.end]
+            prefix = text[:len(cue) + 1] + speaker
+            # Avoid substring/prefix identities. The name must be followed by a
+            # recognizable continuation, never an arbitrary extra name character.
+            if text.startswith(prefix) and text[len(prefix):].startswith(_ATTRIBUTED_SPEECH_SUFFIXES):
+                witnesses.append(AttributionWitness("attributed_unclosed_quote", body, context, prefix, speaker))
+    elif delivery == DELIVERY_INNER:
+        paragraphs = _paragraph_spans(novel)
+        for previous, current, following in zip(paragraphs, paragraphs[1:], paragraphs[2:]):
+            text = novel[current.start:current.end]
+            before = novel[previous.start:previous.end]
+            after = novel[following.start:following.end][:160]
+            # Only a complete standalone first-person question with named
+            # psychological framing and continuation; punctuation alone is not proof.
+            if (not text.endswith(("？", "?")) or "我" not in text[:24] or "我" not in after
+                    or any(ch in text + after for ch in _QUOTE_CHARS)
+                    or any(marker in before + text + after for marker in _THOUGHT_CONFLICTS)):
+                continue
+            cue = next((speaker + marker for marker in _THOUGHT_CUES if speaker + marker in before), None)
+            if cue:
+                witnesses.append(AttributionWitness("attributed_direct_thought", current,
+                                                    Span(previous.start, following.end), cue, speaker))
+        # A terminal question can be explicitly attributed in the immediately
+        # following paragraph. Keep the whole question and exact named cue;
+        # no quotation/first-person inference or narration reclassification.
+        # Existing witness precedence is retained for already frozen proofs.
+        retrospective_cue = "这是" + speaker + "想到的"
+        for current, following in zip(paragraphs, paragraphs[1:]):
+            text = novel[current.start:current.end]
+            after = novel[following.start:following.end][:160]
+            if (not text.endswith(("？", "?")) or not after.startswith(retrospective_cue)
+                    or not after[len(retrospective_cue):].startswith(("，", "。", "：", "；", ",", ":", ";"))
+                    or any(ch in text + after for ch in _QUOTE_CHARS)
+                    or any(marker in text + after for marker in _THOUGHT_CONFLICTS)):
+                continue
+            boundary = max(text.rfind(stop, 0, len(text) - 1) for stop in "。！？!?;") + 1
+            question = text[boundary:]
+            start = current.start + boundary + len(question) - len(question.lstrip())
+            body = Span(start, current.end)
+            if not norm_carrier_text(novel[body.start:body.end]) or any(w.body == body for w in witnesses):
+                continue
+            witnesses.append(AttributionWitness("attributed_retrospective_thought", body,
+                                                Span(current.start, following.end), retrospective_cue, speaker))
+    return tuple(witnesses)
+
+
+def exceptional_voice_witness(novel: str, span: Span, delivery: str, speaker: str) -> AttributionWitness | None:
+    if not attributed_voice_enabled() or delivery not in (DELIVERY_SPOKEN, DELIVERY_INNER):
+        return None
+    hits = [w for w in _attribution_witnesses(novel, delivery, speaker) if w.body.contains(span)
+            and (delivery != DELIVERY_INNER or span == w.body)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def embedded_narration_term_witnesses(novel: str, span: Span) -> tuple[AttributionWitness, ...]:
+    """Narrow opt-in candidate for grammatical short quoted terms, not dialogue.
+
+    Every overlapped quote must satisfy the same evidence rule. Natural-pause
+    splitting still verifies exact full coverage; independent review must affirm
+    the term is not actual speech before the plan may be attached.
+    """
+    if not attributed_voice_enabled() or not continuous_narration_enabled():
+        return ()
+    rows = []
+    markers = ("所谓", "称为", "称作", "叫作", "号称", "给", "被", "把")
+    for quoted, text in quoted_inner_spans(novel):
+        if not (quoted.start < span.end and span.start < quoted.end):
+            continue
+        quote_start, quote_end = quoted.start - 1, quoted.end + 1
+        if not (span.start < quote_start < quote_end < span.end and 1 <= len(text) <= 4
+                and text == novel[quoted.start:quoted.end] and all(ch.isalpha() for ch in text)):
+            return ()
+        before = novel[max(span.start, quote_start - 24):quote_start]
+        after = novel[quote_end:min(span.end, quote_end + 24)]
+        marker = next((item for item in markers if before.endswith(item)), None)
+        # The explicit comparative frame 用“词”一般/似的/... modifies the
+        # following visible description, rather than introducing a spoken line.
+        comparative = next((suffix for suffix in ("一般", "似的", "般的", "一样")
+                            if before.endswith("用") and after.startswith(suffix)
+                            and not after[len(suffix):].startswith(("。", "！", "？", "，", "；", "!", "?", "\r", "\n"))
+                            and len(norm_carrier_text(after[len(suffix):])) >= 3), "")
+        if comparative:
+            marker = "用"
+        # Complete embedded words need visible grammatical frame on both sides.
+        # Reject next-sentence speech, explicit speech verbs, and quote-only spans.
+        if (not marker or len(norm_carrier_text(before)) < (5 if comparative else 8) or len(norm_carrier_text(after)) < 3
+                or after.startswith(("。", "！", "？", "!", "?", "\r", "\n"))
+                or any(cue in before[-8:] for cue in ("说道", "问道", "喊道", "叫道", "开口", "轻声说"))):
+            return ()
+        context = Span(max(span.start, quote_start - 24), min(span.end, quote_end + 24))
+        rows.append(AttributionWitness("embedded_narration_term", span, context,
+                                       novel[quote_start - len(marker):quote_end + len(comparative)], ""))
+    return tuple(rows)
+
+
+def voice_source_eligible(novel: str, span: Span, delivery: str, speaker: str, *, quotes=None) -> bool:
+    """Ordinary quote provenance unchanged; exceptional evidence is typed and speaker-bound."""
+    if delivery not in (DELIVERY_SPOKEN, DELIVERY_INNER):
+        return True
+    closed = quotes if quotes is not None else [q for q, _ in quoted_inner_spans(novel)]
+    return any(q.contains(span) for q in closed) or exceptional_voice_witness(novel, span, delivery, speaker) is not None
+
+
+@dataclass(frozen=True)
 class Requirement:
     uid: str
     anchor: Span
@@ -245,6 +508,7 @@ class VoiceUnit:
     requirement_ids: tuple[str, ...]
     fact_uids: tuple[str, ...]
     cross_shot_spans: tuple[tuple[int, int], ...] | None = None
+    cross_shot_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -593,8 +857,12 @@ def evaluate_anchor_union(novel: str, items, *, cap: float, quotes=None) -> dict
         quote_ok = (not needs_quote) or any(q.contains(span) for q in quotes)
         legal = bool(ok and quote_ok)
         cross_spans = None
-        if not legal and needs_quote and planb_cross_shot_enabled():
-            planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+        if not legal and (needs_quote and planb_cross_shot_enabled()
+                          or deliveries and all(d == DELIVERY_NARRATION for d in deliveries)
+                          and continuous_narration_enabled()):
+            planned = plan_continuous_voice_spans(
+                novel, span, DELIVERY_SPOKEN if needs_quote else DELIVERY_NARRATION, cap=cap, max_parts=4,
+            )
             if planned:
                 legal = True
                 parts = len(planned)
@@ -1145,7 +1413,10 @@ def compute_voice_budget_watermark(
                         runs[-1] = Span(prev.start, max(prev.end, span.end))
                         continue
                 runs.append(span)
-            total += sum(float(_estimate_duration(novel[s.start:s.end])) for s in runs)
+            for span in runs:
+                seconds = (execution_voice_seconds(novel, span, ident[1], cap)
+                           if exact_voice_cost_enabled() else None)
+                total += seconds if seconds is not None else float(_estimate_duration(novel[span.start:span.end]))
         return total
 
     total_sec = round(_merged_total(rows), 2)
@@ -1235,14 +1506,14 @@ def compile_voice_units(novel: str, *, source_revision: str, facts: tuple[FactLo
         event, delivery, speaker = identity
         text = novel[span.start:span.end]
         if planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
-            _require(any(quote.contains(span) for quote in closed_quotes),
+            _require(voice_source_eligible(novel, span, delivery, speaker, quotes=closed_quotes),
                      "voice_cross_quote_conflict", ids[0])
         cuts = [(0, len(text))]
         estimate = float(_estimate_duration(text))
         if estimate > cap + 0.01:
             cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
-        if not cuts and planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
-            continuous = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+        if not cuts and planb:
+            continuous = plan_continuous_voice_spans(novel, span, delivery, cap=cap, max_parts=4)
             if continuous:
                 linked = tuple(sorted(ids))
                 _require(linked, "voice_part_without_requirement", ids[0])
@@ -1253,8 +1524,13 @@ def compile_voice_units(novel: str, *, source_revision: str, facts: tuple[FactLo
                 )
                 units.append(VoiceUnit(
                     "v_" + sha256(key.encode()).hexdigest(), len(units) + 1, event, span, text,
-                    delivery, speaker, estimate, linked,
+                    delivery, speaker,
+                    (split_voice_need_ms(text[l:r] for l, r in continuous) / 1000
+                     if exact_voice_cost_enabled() else
+                     max(estimate, sum(float(_estimate_duration(text[l:r])) for l, r in continuous))
+                     if delivery == DELIVERY_NARRATION else estimate), linked,
                     tuple(sorted({owners[uid][0] for uid in linked})), continuous,
+                    "continuous_narration" if delivery == DELIVERY_NARRATION else None,
                 ))
                 continue
         parts = []
@@ -1265,7 +1541,7 @@ def compile_voice_units(novel: str, *, source_revision: str, facts: tuple[FactLo
             if not norm_carrier_text(body) or not 0 < seconds <= cap + 0.01:
                 parts.clear()
                 break
-            parts.append((part, body, seconds))
+            parts.append((part, body, round(seconds, 3) if exact_voice_cost_enabled() else seconds))
         if not parts:
             failed.append((span, ids, estimate))
             continue
@@ -1489,7 +1765,7 @@ def collect_voice_compile_issues(
         event, delivery, speaker = identity
         text = novel[span.start:span.end]
         if planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
-            if not any(quote.contains(span) for quote in closed_quotes):
+            if not voice_source_eligible(novel, span, delivery, speaker, quotes=closed_quotes):
                 timing_issues.append((
                     "voice_cross_quote_conflict",
                     ids[0] if ids else f"[{span.start}:{span.end}]",
@@ -1501,8 +1777,8 @@ def collect_voice_compile_issues(
         continuous = None
         if estimate > cap + 0.01:
             cuts = find_legal_split(text, cap=cap, max_parts=4, source_spans=True)
-            if not cuts and planb and delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
-                continuous = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+            if not cuts and planb:
+                continuous = plan_continuous_voice_spans(novel, span, delivery, cap=cap, max_parts=4)
         if continuous:
             linked = tuple(sorted(ids))
             key = json.dumps(
@@ -1512,7 +1788,12 @@ def collect_voice_compile_issues(
             )
             units.append(VoiceUnit(
                 "v_" + sha256(key.encode()).hexdigest(), len(units) + 1, event, span, text,
-                delivery, speaker, estimate, linked, (), continuous,
+                delivery, speaker,
+                (split_voice_need_ms(text[l:r] for l, r in continuous) / 1000
+                 if exact_voice_cost_enabled() else
+                 max(estimate, sum(float(_estimate_duration(text[l:r])) for l, r in continuous))
+                 if delivery == DELIVERY_NARRATION else estimate), linked, (), continuous,
+                "continuous_narration" if delivery == DELIVERY_NARRATION else None,
             ))
             continue
         parts = []
@@ -1523,7 +1804,7 @@ def collect_voice_compile_issues(
             if not norm_carrier_text(body) or not 0 < seconds <= cap + 0.01:
                 parts.clear()
                 break
-            parts.append((part, body, seconds))
+            parts.append((part, body, round(seconds, 3) if exact_voice_cost_enabled() else seconds))
         if not parts:
             failed.append((span, ids, estimate))
             timing_issues.append((

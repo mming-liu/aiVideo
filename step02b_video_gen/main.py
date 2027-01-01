@@ -902,6 +902,7 @@ def _run_asset_scale_preflight(
         props_bank=eff_pb,
         scenes_bank=eff_sb,
         assembled_prompts=assembled_prompts,
+        render_scope_only=True,
     )
 
 

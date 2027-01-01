@@ -225,6 +225,7 @@ def test_r10_10_f1_skeleton_flashback_premature_return_primary_space_id():
             {"id": "courtyard", "name": "庭院", "kind": "outdoor", "regions": [{"id": "gate"}]},
         ],
         "scene_objects": [],
+        "initial": {"actors": {"a": {"space_id": "hall", "region_id": "center"}}, "props": {}},
         "flashbacks": [{"id": "fb_1", "return_timeline": "present"}],
         "shots": [
             {

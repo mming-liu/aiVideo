@@ -202,7 +202,7 @@ _CORPSE_NOUNS = ("尸体", "尸身", "尸首", "遗骸")
 _CORPSE_NOUN_PAT = r"(?:尸体|尸身|尸首|遗骸)"
 #: 旁观/处置类动词（自身姿态的「躺/卧/坐/站/立」单列：它们接「尸体」时
 #: 多半是在说**本人**是尸体，只有带方位后缀才按他人尸体剥离）。
-_CORPSE_OBSERVE_VERB_PAT = r"(?:跪|站|坐|立|蹲|伏|趴|靠|倚|守|扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉)"
+_CORPSE_OBSERVE_VERB_PAT = r"(?:跪|站|坐|立|蹲|伏|趴|靠|倚|守|扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|见到|看到|看见|望见|瞥见|目睹)"
 _CORPSE_LOC_PAT = r"(?:旁|旁边|旁侧|一侧|边上|附近|左右)"
 #: 「<某人>的尸体 + 方位」（`杨旭的尸体旁`）——带方位后缀的才必然是**他人**的；
 #: 不带方位的「<X>的尸体」可能是本条自己的尸身叙写，不剥。
@@ -218,10 +218,11 @@ _CORPSE_OBSERVE_LOC_RE = re.compile(
     + _CORPSE_NOUN_PAT + _CORPSE_LOC_PAT)
 #: 交互动词直接带尸体（`扶着尸体` / `抬着尸体`）——自身姿态动词不在此列。
 _CORPSE_HANDLE_RE = re.compile(
-    r"(?:扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|守)(?:着|起)?" + _CORPSE_NOUN_PAT)
+    r"(?:(?:扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|守)(?:着|起)?|见到|看到|看见|望见|瞥见|目睹)"
+    + _CORPSE_NOUN_PAT)
 #: 句内旁观/方位动词（`_attribute` 判名词类标记是否在指他人）。
 _CORPSE_OBSERVER_CONTEXT_RE = re.compile(
-    _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)")
+    r"(?:" + _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)|见到|看到|看见|望见|瞥见|目睹)")
 
 
 def _strip_observed_corpse(text: str) -> str:
@@ -240,6 +241,7 @@ def _strip_observed_corpse(text: str) -> str:
 def _corpse_points_at_other(clause: str, marker_start: int) -> bool:
     """名词类死亡标记前是否紧邻旁观/方位动词（= 该「尸体」是别人的）."""
     head = clause[max(0, marker_start - 14):marker_start]
+    head = re.split(r"[，。；！？,;]", head)[-1]
     return bool(_CORPSE_OBSERVER_CONTEXT_RE.search(head))
 
 
@@ -414,6 +416,14 @@ def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
         # 的遗体（"听香跪在冰冷的尸体旁"），不归给句内最近人名——返回空串交
         # `pending_death_review`，不误杀活人（2026-12-06 复核 P1）。
         if clause[start:end] in _CORPSE_NOUNS and _corpse_points_at_other(clause, start):
+            # A directly named possessive corpse remains death evidence for
+            # its owner, not for the perceiver. Repeated/self names are
+            # ambiguous; retain them for independent review.
+            owners = {(i, n) for i, e, n in occ if clause[e:start] == "的"}
+            if len(owners) == 1:
+                owner_at, owner = next(iter(owners))
+                if not any(n == owner and i < owner_at for i, _e, n in occ):
+                    return owner
             return ""
         inside = [(i, n) for i, e, n in occ if i >= 0 and e > start and i < end]
         if inside:
@@ -627,7 +637,7 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
 
     if not is_v1(script):
         return None
-    present = set(present_timeline_shot_positions(shots))
+    present = set(present_timeline_shot_positions(shots, script=script))
     ledger_present = False
     last: dict = {}
     carried_offscreen: set = set()
@@ -776,7 +786,7 @@ def _handoff_present_positions(script, shots):
     from shared.spatial_contract import is_v1
     from step01_script_gen.constraints.world_state import present_timeline_shot_positions
 
-    base = tuple(present_timeline_shot_positions(shots) if is_v1(script) else range(len(shots)))
+    base = tuple(present_timeline_shot_positions(shots, script=script) if is_v1(script) else range(len(shots)))
     present_places: set[str] = set()
     in_flashback = False
     kept: list[int] = []
@@ -1205,6 +1215,67 @@ def _issue(code: str, severity: str, message: str, *,
     return out
 
 
+def _director_corpse_at_frame(entry, shot, frame, cast, actor_aliases=None):
+    """V2 has a compiler-owned location row, not an invented legacy pose.
+
+    Require the exact named actor's passive/dead frame depiction (or its
+    explicit state) and reject explicit active actions by that same actor.
+    Use only compiler-projected identity aliases, never inferred names.
+    """
+    name = str(entry.get("name") or "")
+    if not name:
+        return False
+    aliases = actor_aliases or {}
+    identity = (aliases.get(name) or {}).get("actor_id")
+    own_labels = {name} | {label for label, row in aliases.items()
+                           if identity and row.get("actor_id") == identity}
+    other_labels = (set(cast) | set(aliases)) - own_labels
+    field = "ff_desc" if frame == "ff" else "lf_desc"
+    clauses = [c for c in _clauses(str(shot.get(field) or "")) if any(n in c for n in own_labels)]
+    explicit_named_body = False
+    for clause in clauses:
+        for start, end, _ in _name_occurrences(clause, own_labels):
+            before, tail = clause[:start], clause[end:]
+            # A different named subject moving *from* the deceased's body is
+            # not the body's own action. Restrict this to the explicit
+            # possessive/location construction; another appearance of the
+            # deceased's name in this clause is still independently checked.
+            observer = before.endswith(("从", "从已故")) and any(
+                n and n in before for n in other_labels
+            ) and any(tail.startswith(f"{de}{body}{side}")
+                      for de in ("", "的") for body in ("遗体", "尸身", "尸体")
+                      for side in ("旁", "身侧", "一侧", "附近"))
+            if observer:
+                continue
+            other_starts = [tail.find(n) for n in other_labels if n and n in tail]
+            if other_starts:
+                tail = tail[:min(other_starts)]
+            if _ACTIVE_LIVING_ACTION_RE.search(tail):
+                return False
+            # The prior handoff already proves the identity is dead. Recognize
+            # a direct named passive body clause, including a location prefix;
+            # do not treat an observer's reference or an absence as depiction.
+            if (before.endswith("已故") and not any(n and n in before for n in other_labels)
+                    and not re.search(r"未|不见|没有|并非|不是|假装", before)
+                    and tail.startswith(("的遗体", "遗体", "的尸身", "尸身"))
+                    and ("静卧" in tail or "静躺" in tail or _PASSIVE_CORPSE_POSE_RE.search(tail))):
+                explicit_named_body = True
+    return explicit_named_body or _is_dead(entry, cast) or any(
+        _is_dead({"name": name, "pose": c}, cast) for c in clauses
+    )
+
+
+def _director_dead_entry_problem(shot, frame, name, shot_id):
+    field = "ff_desc" if frame == "ff" else "lf_desc"
+    problem = _issue("dead_on_screen", "hard",
+                     f"已故角色 {name} 在镜头{shot_id} {frame} 结构化入画，但该帧未可靠表现遗体；保留合法尸身位置，写明真实被动尸身，不得新增活人动作。",
+                     shot_id=shot_id, frame_id=frame,
+                     repair_targets=[{"shot_id": str(shot_id), "field_path": field},
+                                     {"shot_id": str(shot_id), "field_path": "prompt"}])
+    problem.update(entity_id=name, field_path=field, evidence=str(shot.get(field) or ""), repairable=True)
+    return problem
+
+
 def check_entry_detailed(handoff: dict, script: dict) -> list:
     """第 N+1 章开篇校验，返回结构化问题 `{code, severity, message}`。
 
@@ -1236,6 +1307,8 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
         return [_issue("no_shots", "hard", "next chapter has no shots")]
     first = shots[0]
     first_id = first.get("index", 1)
+    source_sha = script.get("step01_v2_source_sha256")
+    director = isinstance(source_sha, str) and len(source_sha) == 64 and isinstance(first.get("director_state_delta"), dict)
     # 开篇镜的「同一事实」有两个载体：出镜表（ff 桶）与渲染文本。两条都要授权，
     # 因为合法修法可以是改条目，也可以是把它写成画外/闪回（贴图模型看的是文本）。
     _text_targets = [
@@ -1268,7 +1341,11 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
         for _i, e in enumerate(ff):
             name = str(e.get("name") or "")
             # 尸身连续入镜是连续性正确；只有写成活着的样子才是穿帮
-            if name in dead and e.get("on_screen") is not False and not _is_dead(e, cast):
+            corpse = _director_corpse_at_frame(e, first, "ff", cast, script.get("director_actor_aliases")) if director else _is_dead(e, cast)
+            if name in dead and e.get("on_screen") is not False and not corpse:
+                if director:
+                    problems.append(_director_dead_entry_problem(first, "ff", name, first_id))
+                    continue
                 problems.append(_issue(
                     "dead_on_screen", "hard",
                     "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name,
@@ -1309,19 +1386,21 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
                     and _is_passive_corpse_pose(_ent)
                     and not _named_living_action_in_text(_s_text, _ename)
                 )
-                if (_ename in dead and _ent.get("on_screen") is not False
-                        and not _is_dead(_ent, _f_cast)
-                        and not _corpse_in_text
-                        and not _corpse_by_pose):
-                    _targets = [{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.on_screen"}]
-                    _msg = "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid)
-                    if _shot_has_corpse_noun:
-                        _targets.insert(0, {"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.states"})
-                        _msg += "（若为遗体出镜，请在 states 补齐「尸身」状态而非删除角色）"
-                    problems.append(_issue(
-                        "dead_on_screen", "hard", _msg,
-                        shot_id=_sid, frame_id=_fid,
-                        repair_targets=_targets))
+                corpse = (_director_corpse_at_frame(_ent, _s, _fid, _f_cast, script.get("director_actor_aliases")) if director
+                          else _is_dead(_ent, _f_cast) or _corpse_in_text or _corpse_by_pose)
+                if (_ename in dead and _ent.get("on_screen") is not False and not corpse):
+                    if director:
+                        problems.append(_director_dead_entry_problem(_s, _fid, _ename, _sid))
+                    else:
+                        _targets = [{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.on_screen"}]
+                        _msg = "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid)
+                        if _shot_has_corpse_noun:
+                            _targets.insert(0, {"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.states"})
+                            _msg += "（若为遗体出镜，请在 states 补齐「尸身」状态而非删除角色）"
+                        problems.append(_issue(
+                            "dead_on_screen", "hard", _msg,
+                            shot_id=_sid, frame_id=_fid,
+                            repair_targets=_targets))
                 for _prop in (_ent.get("props") or []):
                     if str(_prop) in lost and not any(
                         str(_prop) in _c and _affirmed(_c, REACQUIRE_MARKERS) for _c in _clauses(_s_text)
@@ -1879,10 +1958,13 @@ def handoff_gate_problems(script: dict, chapter_dir) -> list:
         return out
     for p in check_entry_detailed(info["handoff"], script):
         if p["severity"] == "hard":
-            out.append(_issue(
+            problem = _issue(
                 "handoff_entry_conflict", "visual_risk", p["message"],
                 shot_id=p.get("shot_id"), frame_id=str(p.get("frame_id") or ""),
-                repair_targets=p.get("repair_targets")))
+                repair_targets=p.get("repair_targets"))
+            if p.get("repairable") is True and p.get("code") == "dead_on_screen":
+                problem.update({k: p[k] for k in ("entity_id", "field_path", "evidence", "repairable")})
+            out.append(problem)
         else:
             out.append(_issue(p["code"], "advisory", p["message"]))
     return out

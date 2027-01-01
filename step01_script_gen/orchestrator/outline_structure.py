@@ -519,7 +519,8 @@ def _voice_carrier_truncation_records(
 
 def plan_acceptance_problems(plan, novel_text: str = "", *,
                              budget_max: float | None = None,
-                             evidence_locked: bool = False) -> list:
+                             evidence_locked: bool = False,
+                             _verified_narration_episode: bool = False) -> list:
     """**唯一的计划验收入口**（复核第 31 轮第 2 条）：结构 / 原文 / 承载 / 预算.
 
     首版、缓存、规范化、契约修订、预算重选的产物**都从这一处过**；只有返回空表才算
@@ -568,7 +569,10 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     _out.extend(_voice_carrier_truncation_records(
         plan, novel_text=novel_text, evidence_locked=evidence_locked))
     _out = _with_protocol_fields(_out)
-    _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max)
+    feasibility_options = {}
+    if _verified_narration_episode and evidence_locked:
+        feasibility_options["_verified_narration_episode"] = True
+    _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max, **feasibility_options)
     # ---- R3：给每条记录补上**实体稳定身份**（编号域明确时才补，不猜）----
     #
     # `index` 是**当前版本的展示编号**（B3/D2…），`uid` 是**稳定身份**——两者不是一回事：

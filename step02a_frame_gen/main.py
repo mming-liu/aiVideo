@@ -1178,6 +1178,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         props_bank=getattr(pbank, "_data", None),
         scenes_bank=getattr(sbank, "_data", None),
         assembled_prompts=_flat_assembled_prompts,
+        render_scope_only=True,
     )
 
     pre_shot_asset_gate: dict = {}

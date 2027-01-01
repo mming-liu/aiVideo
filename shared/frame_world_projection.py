@@ -149,6 +149,20 @@ def frame_lost_accessories(props):
 
 
 
+def frame_worn_accessories(props):
+    return [(row["worn_by"], tag) for key, row in props.items()
+            if isinstance(row, dict) and row.get("state") == "worn" and row.get("worn_by")
+            and (tag := _label(key, row))]
+
+
+def frame_detached_accessories(props):
+    """Verified former wearer; detachment need not imply the object is lost."""
+    return [(row["former_worn_by"], tag) for key, row in props.items()
+            if isinstance(row, dict) and row.get("former_worn_by")
+            and row.get("former_worn_by") != row.get("worn_by")
+            and (tag := _label(key, row))]
+
+
 def _label(prop_id, row):
     if re.search(r"[\u4e00-\u9fff]", str(prop_id)):
         return str(prop_id).strip()
@@ -177,7 +191,14 @@ def owned_world_appearance(static, dynamic, aliases, props, *, states=()):
         if not isinstance(row, dict):
             continue
         holder = str(row.get("holder") or "").strip()
-        if row.get("state") == "lost":
+        label = _label(prop_id, row)
+        former = row.get("former_worn_by")
+        if former in aliases and former != row.get("worn_by") and label:
+            lost.add(label)
+            current.append(f"不得重新佩戴已脱离的{label}")
+        if row.get("state") == "worn" and row.get("worn_by") in aliases and label:
+            current.append(f"当前佩戴{label}")
+        elif row.get("state") == "lost":
             owner = row.get("worn_by")
             label = _label(prop_id, row)
             if owner in aliases and label:

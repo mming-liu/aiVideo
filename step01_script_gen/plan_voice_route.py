@@ -1,7 +1,7 @@
 """Route A v2 wire contracts and adapters. No service or orchestration imports."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import copy
 import hashlib
 import json
@@ -19,8 +19,11 @@ from step01_script_gen.plan_voice_compiler import (
     anchor_pair_catalog, build_voice_budget_adjudication, collect_voice_compile_issues,
     compile_voice_units, compute_voice_budget_watermark, evaluate_anchor_union,
     evaluate_span_pair_compatibility, menu_group_compatibility, plan_continuous_quote_spans,
-    planb_cross_shot_enabled,
-    quoted_inner_spans, source_union, validate_cross_shot_spans,
+    plan_continuous_voice_spans, plan_continuous_narration_spans, cross_shot_authorization_kind,
+    planb_cross_shot_enabled, continuous_narration_enabled,
+    quoted_inner_spans, source_union, validate_cross_shot_spans, voice_source_eligible,
+    exceptional_voice_witness, embedded_narration_term_witnesses,
+    exact_voice_cost_enabled, execution_voice_seconds, voice_cost_basis_override, VOICE_COST_SPLIT_WINDOW,
 )
 
 ENV = "LIGHTWEIGHT_PLAN_VOICE_LOCK"
@@ -326,7 +329,7 @@ def quoted_ranges(novel):
     return quoted_inner_spans(novel)
 
 
-def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quotes=None):
+def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quotes=None, speaker=""):
     """Pure carrier/timing/cross-shot feasibility matching the compiler contract."""
     if not (isinstance(novel, str) and 0 <= span.start < span.end <= len(novel)):
         return False, None
@@ -338,17 +341,30 @@ def _voice_feasibility(novel: str, span: Span, delivery: str, cap: float, *, quo
         else [quote for quote, _ in quoted_ranges(novel)]
     )
     quoted_delivery = delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
-    if quoted_delivery and not any(q.contains(span) for q in quote_spans):
+    if quoted_delivery and not voice_source_eligible(novel, span, delivery, speaker, quotes=quote_spans):
         return False, None
     if float(_estimate_duration(text)) <= cap + 0.01:
         return True, None
     if find_legal_split(text, cap=cap, max_parts=4, source_spans=True):
         return True, None
-    if quoted_delivery and planb_cross_shot_enabled():
-        planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+    if planb_cross_shot_enabled():
+        planned = plan_continuous_voice_spans(novel, span, delivery, cap=cap, max_parts=4)
         if planned:
             return True, [[int(left), int(right)] for left, right in planned]
     return False, None
+
+
+def _voice_mechanical_cost(novel, span, delivery, cap, *, quotes=None, speaker=""):
+    ok, cuts = _voice_feasibility(novel, span, delivery, cap, quotes=quotes, speaker=speaker)
+    if not ok:
+        return None
+    if exact_voice_cost_enabled():
+        return execution_voice_seconds(novel, span, delivery, cap)
+    body = novel[span.start:span.end]
+    cost = float(_estimate_duration(body))
+    if delivery == DELIVERY_NARRATION and cuts:
+        cost = max(cost, sum(float(_estimate_duration(body[l:r])) for l, r in cuts))
+    return cost
 
 
 def stage1_budget_profile(budget_max, target_sec=None) -> dict:
@@ -1393,6 +1409,7 @@ class Prepared:
     snapshot: dict
     catalog: dict | None = None
     anchor_alignments: tuple = ()
+    attributed_voice_proofs: tuple = ()
 
 
 class PickErrors(VoiceCompileError):
@@ -2418,7 +2435,7 @@ def _pick_issues(data, requirements, menu, novel, cap, facts, declared_req_ids=N
             return
         selected = Span(*menu[ref])
         quoted = req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
-        outside = quoted and not any(q.contains(selected) for q in quotes)
+        outside = quoted and not voice_source_eligible(novel, selected, req.delivery, req.speaker, quotes=quotes)
         if req.delivery == VISUAL:
             issues.append((
                 "voice_owner_mismatch", path,
@@ -2440,7 +2457,7 @@ def _pick_issues(data, requirements, menu, novel, cap, facts, declared_req_ids=N
         code = "voice_quote_missing" if outside else "voice_missing_anchor"
         if quoted:
             # Only show in-fact, timed options. A bad anchor needs semantic reassessment.
-            valid_anchor = any(q.contains(req.anchor) for q in quotes)
+            valid_anchor = voice_source_eligible(novel, req.anchor, req.delivery, req.speaker, quotes=quotes)
             qdiag = _quote_candidate_diagnosis(
                 fact["source_ids"], menu, novel, cap, quotes,
                 req_anchor=req.anchor, anchor_inherited=anchor_inherited,
@@ -3427,8 +3444,8 @@ def _build_selection_catalog(data, raw_input, requirements, menu, novel, cap, *,
                     if parts_ok:
                         feasible = True
                         legal_split_spans = [[int(left), int(right)] for left, right in cuts]
-                if (not feasible and req.delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)):
-                    planned = plan_continuous_quote_spans(novel, span, cap=cap, max_parts=4)
+                if not feasible:
+                    planned = plan_continuous_voice_spans(novel, span, req.delivery, cap=cap, max_parts=4)
                     if planned:
                         feasible = True
                         cross_shot_spans = [[int(left), int(right)] for left, right in planned]
@@ -3702,7 +3719,7 @@ def _voice_metric_payload(units=(), failed=(), obligation_ids=(), timing_complet
 
 
 def _attach_episode_pressure(result, data) -> None:
-    """Expose Stage1 packability pressure without converting estimates to a hard gate."""
+    """Keep unknown visual costs advisory; only a proved fixed mount floor may block."""
     from shared.config import episode_split_enabled, episode_split_settings
     if not episode_split_enabled():
         return
@@ -3718,6 +3735,41 @@ def _attach_episode_pressure(result, data) -> None:
     pressure = diagnose_stage1_episode_pressure(data, metric, cfg)
     result["episode_pressure"] = pressure
     result["coverage"]["episode_pressure"] = pressure
+    if pressure.get("hard_reject") and result.get("prepared") is not None and not result.get("issues"):
+        from step01_script_gen.plan_voice_revision import make_problem
+
+        locked = result["prepared"].lock
+        selected_ids = {rid for unit in locked.units for rid in unit.requirement_ids}
+        affected = [f for f in locked.facts if any(q.uid in selected_ids for q in f.requirements)]
+        mount_floor = float(pressure["mandatory_voice_mount_floor_sec"])
+        limit = float(pressure["chapter_capacity_sec"])
+        event_floor = pressure.get("mandatory_voice_event_floor_sec")
+        use_event_floor = mount_floor <= limit + 1e-6 and isinstance(event_floor, (int, float)) and event_floor > limit
+        floor = float(event_floor) if use_event_floor else mount_floor
+        boundary = (f"及{pressure['required_event_boundary_count']}个已锁定发声事件的固定边界留量，"
+                    if use_event_floor else "")
+        reason = (f"当前所选声音已用{pressure['voice_sec']:.3f}秒，"
+                  f"{pressure['required_voice_mount_count']}个必挂声音各需固定挂载留量，"
+                  f"{boundary}最小分集成本{floor:.3f}秒已超过{limit:g}秒；"
+                  "此结论仅针对当前锁定方案，不证明本章原文无解。"
+                  "按实际来源和语义职责重新规划，禁止删减必要原话、身份或关键结论。")
+        problem = make_problem(
+            "stage1_episode_capacity_overflow", "episodes", reason,
+            owner="stage1", category="episode_capacity",
+            stable_refs={"fact_ids": [f.uid for f in affected], "requirement_ids": sorted(selected_ids),
+                         "event_ids": list(dict.fromkeys(f.event_id for f in affected))},
+            evidence={"basis": ("exact_selected_voice_mount_and_event_floor" if use_event_floor
+                                else "exact_selected_voice_and_required_mount_floor"),
+                      "required_reduction_sec": round(floor - limit, 3),
+                      "mandatory_voice_mount_floor_sec": mount_floor,
+                      "mandatory_voice_event_floor_sec": event_floor,
+                      "chapter_capacity_sec": limit, "actual": floor, "expected": limit},
+            legal_actions={"allowed_ops": ["replace_affected_facts", "resplit_affected_requirements", "refine_affected_picks"],
+                           "resplit_required": True},
+        )
+        result["prepared"] = None
+        result["issues"] = [(problem["code"], problem["path"], reason)]
+        result["problems"] = [problem]
 
 
 def _diagnose_result(prepared, issues, data, menu, novel, cap, checked, unchecked,
@@ -4298,8 +4350,16 @@ def diagnose_stage1(data, novel, menu, cap, budget, *, allow_legacy_fatal: bool 
     projected["facts"] = rows
     snapshot = json.loads(json.dumps(asdict(lock), ensure_ascii=False))
     for row in snapshot.get("units") or ():
-        if isinstance(row, dict) and row.get("cross_shot_spans") is None:
-            row.pop("cross_shot_spans", None)
+        if isinstance(row, dict):
+            if row.get("cross_shot_spans") is None:
+                row.pop("cross_shot_spans", None)
+            if row.get("cross_shot_kind") is None:
+                row.pop("cross_shot_kind", None)
+    if exact_voice_cost_enabled():
+        snapshot["voice_cost_basis"] = VOICE_COST_SPLIT_WINDOW
+    attributed = _attributed_voice_records(lock, novel)
+    if attributed:
+        snapshot["attributed_voice_evidence"] = attributed
     success_adjudication = build_voice_budget_adjudication(
         current_total_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
         compiled_sec=round(sum(float(u.duration_sec) for u in lock.units), 3),
@@ -4420,14 +4480,14 @@ SEMANTIC_REVIEW_PROMPT = """独立核验已编译来源、义务与固定声音�
 按三维度对照原文与锁定记录，只复核影响剧情推进、因果转折、主体、受事、否定、条件、时间、说话人与载体准确性的实质缺口，装饰性环境描写与重复修饰维持原样：
 1. 维度 source_to_fact（原文 → 核心事实）：核对事实遗漏主线核心剧情（fact_omits_key_plot）、否定或条件极性（negation_polarity_error）、确定死亡依据（death_evidence_missing）。
 2. 维度 fact_to_requirement（核心事实 → 必达义务）：核对义务遗漏关键信息（requirement_omits_key_obligation）、否定或条件极性（negation_polarity_error）、死亡依据（death_evidence_missing）；跨说话人对话配对（命令与回应、提问与回答、前提与结论）须完整保留两半信息。
-3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken/inner_monologue 的 speaker 对齐原文发声者）、delivery_mode_mismatch（引号内出口台词标 spoken，引号内角色直接内心原话标 inner_monologue，旁白及第三人称叙述人物心理、判断或认知标 narration，仅凭动作结果可见标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。含 revision_diffs（修订前后对照）时，逐项核对修订后的载体、说话人、锚点、选材与义务表述是否完整保留原义务的关键结论、否定、条件、主体与因果借口。
+3. 维度 requirement_to_carrier（必达义务 → 实际载体）：核对 speaker_attribution_error（每条 spoken/inner_monologue 的 speaker 对齐原文发声者）、delivery_mode_mismatch（引号内出口台词标 spoken（包括喃喃自语、自言自语、低声自语等实际出声自我讲话，即使没有听众也不是内心独白），引号内角色直接内心原话标 inner_monologue（仅限明确未出声的心理原话），旁白及第三人称叙述人物心理、判断或认知标 narration，仅凭动作结果可见标 visual）、anchor_omits_key_conclusion（锚点及编译声音覆盖核心结论，标为 visual 的义务能仅由画面锚点独立承载）、negation_polarity_error。含 revision_diffs（修订前后对照）时，逐项核对修订后的载体、说话人、锚点、选材与义务表述是否完整保留原义务的关键结论、否定、条件、主体与因果借口。
 每条 finding 写全 7 字段：
 dimension 取 source_to_fact / fact_to_requirement / requirement_to_carrier；
 code 取 fact_omits_key_plot / requirement_omits_key_obligation / speaker_attribution_error / delivery_mode_mismatch / anchor_omits_key_conclusion / negation_polarity_error / death_evidence_missing；
 fact_id 为锁定事实编号；requirement_id 为锁定义务编号，仅 source_to_fact 维度的事实级缺口可填空串；整章遗漏整条核心情节时，该 code 可将 fact_id 与 requirement_id 都填空串，并在 source_excerpt 写逐字原文依据；
 source_excerpt 为原文逐字依据；reason 为缺陷说明；suggestion 为正向修订依据。
 若有 selection_catalog，结合 covered/omitted_before/omitted_after 逐项核对缺口并说明遗漏代价；含 content_fidelity 时核对 content_incomplete_requirement_ids 与 omitted_spans。含 carrier_fidelity 时逐项核对 statement 与实播 text/锚点原文：visual 义务核对仅凭锚点画面能否让观众获知该抽象事实，缺失时按 delivery_mode_mismatch 或 anchor_omits_key_conclusion 报告；omitted_spans 列出被遗漏的原文区间。含 revision_diffs 的 content_fidelity 时，核对锚点或选材变更后被遗漏的旧义务原文是否仍由新载体完整承载。
-若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 与 anchor_vs_voice 供对照，声音证据以本项实播 text 为准，锚点与实播范围差异不单独构成实播遗漏。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；两类 proofs 的 voice_excerpt 逐字落在对应 voice_id 的实播 text 内）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。若包内含 extension_annotations，它们只是程序标注的可延长候选、代价与剩余预算，不是语义缺口结论；是否关键结论仍按上文判断。
+直接对白/内心独白核对引号内原话是否完整、其说话人和发声方式是否准确。引号外动作、位置或表演依据由视觉或必要其他载体独立承担；按外部必要义务核验其覆盖，完整引语按本项实播原话核验。若有 narration_checks 或 spoken_checks，逐项把 statement 各分句与本项实播 text 对齐；omitted_before/after 与 anchor_vs_voice 供对照，声音证据以本项实播 text 为准，锚点与实播范围差异不单独构成实播遗漏。只播经历没播结果、时间或评价时必须报 requirement_to_carrier 的 anchor_omits_key_conclusion，source_excerpt 写缺失原文，suggestion 明确保留前提并补播缺失分句，必要时拆分。另返回 narration_proofs 与 spoken_proofs 数组，分列对应 checks 中未报 finding 的 requirement_id，每项恰好一条，其余 ID 省略，写 requirement_id、voice_id、voice_excerpt、explanation（说明何处交代各结论与条件；两类 proofs 的 voice_excerpt 逐字落在对应 voice_id 的实播 text 内）。全部受检项均有问题则两类 proofs 填空数组，同时返回 findings。若包内含 extension_annotations，它们只是程序标注的可延长候选、代价与剩余预算，不是语义缺口结论；是否关键结论仍按上文判断。
 没有 narration_checks、spoken_checks 且全部核验通过返回 {"findings":[]}。结构示例（占位值按本章替换）：
 {"findings":[{"dimension":"requirement_to_carrier","code":"speaker_attribution_error","fact_id":"F1","requirement_id":"R1","source_excerpt":"原文片段","reason":"缺陷说明","suggestion":"正向修订依据"}]}"""
 
@@ -4468,9 +4528,10 @@ def _anchor_voice_relation(anchor, unit_span) -> str:
     return "partial"
 
 
-def _narration_checks(prepared, novel):
+def _narration_checks(prepared, novel, *, required_review_ids=()):
     if not novel:
         return {}
+    forced = set(required_review_ids or ())
     statements = {r["id"]: r["claim"] for r in prepared.projected["facts"]}
     req_context = {
         q.uid: (f.sources, q.anchor)
@@ -4479,6 +4540,10 @@ def _narration_checks(prepared, novel):
     }
     boundary = r"[。！？!?；;\r\n]"
     checks = {}
+    embedded = {}
+    for record in _attributed_voice_records(prepared.lock, novel):
+        if record["proof_group"] == "narration_proofs":
+            embedded.setdefault((record["requirement_id"], record["voice_id"]), []).append(record)
     for unit in prepared.lock.units:
         if unit.delivery != DELIVERY_NARRATION:
             continue
@@ -4491,7 +4556,8 @@ def _narration_checks(prepared, novel):
         comma_after = re.split(boundary, suffix, maxsplit=1)[0] if right else ""
         for rid in unit.requirement_ids:
             statement = statements[rid]
-            if norm_carrier_text(statement) in norm_carrier_text(unit.text):
+            term_witnesses = embedded.get((rid, f"V{unit.sequence}"), [])
+            if not term_witnesses and rid not in forced and norm_carrier_text(statement) in norm_carrier_text(unit.text):
                 continue
             sources, anchor = req_context.get(rid, ((), None))
             src_before = ""
@@ -4508,12 +4574,13 @@ def _narration_checks(prepared, novel):
                     src_after = cand_after
             omitted_before = src_before if len(src_before) > len(comma_before) else comma_before
             omitted_after = src_after if len(src_after) > len(comma_after) else comma_after
-            if not omitted_before and not omitted_after:
+            if not term_witnesses and rid not in forced and not omitted_before and not omitted_after:
                 continue
             checks.setdefault(rid, []).append(dict(
                 voice_id=f"V{unit.sequence}", text=unit.text,
                 omitted_before=omitted_before,
                 omitted_after=omitted_after,
+                **({"attribution_witnesses": term_witnesses} if term_witnesses else {}),
             ))
     return _sorted_checks(checks)
 
@@ -4533,6 +4600,42 @@ def _spoken_context_span(unit_span, anchor_span, quotes):
     return unit_span
 
 
+def _attributed_voice_records(lock, novel):
+    rows = []
+    for unit in lock.units:
+        exceptional = exceptional_voice_witness(novel, unit.span, unit.delivery, unit.speaker)
+        witnesses = (exceptional,) if exceptional is not None else ()
+        if unit.delivery == DELIVERY_NARRATION and unit.cross_shot_spans:
+            witnesses = embedded_narration_term_witnesses(novel, unit.span)
+        for witness in witnesses:
+            for rid in unit.requirement_ids:
+                rows.append({"requirement_id": rid, "voice_id": f"V{unit.sequence}", "delivery": unit.delivery,
+                             "speaker": unit.speaker, "kind": witness.kind,
+                             "proof_group": "narration_proofs" if unit.delivery == DELIVERY_NARRATION else "spoken_proofs",
+                             "unit_span": [unit.span.start, unit.span.end],
+                             "body_span": [witness.body.start, witness.body.end],
+                             "context_span": [witness.context.start, witness.context.end],
+                             "attribution": witness.attribution,
+                             "context_excerpt": novel[witness.context.start:witness.context.end]})
+    return rows
+
+
+def _audible_self_speech_context(novel, span, quotes):
+    """Expose exact audible self-address cues; never infer speaker from a name."""
+    found = [quote for quote in quotes if quote.contains(span)]
+    if len(found) != 1:
+        return None
+    quote = found[0]
+    start = max(0, quote.start - 36)
+    prefix = novel[start:quote.start].rstrip(" \t\r\n：:，,\"“‘「『")
+    cue = next((cue for cue in ("低声自言自语道", "喃喃自语道", "自言自语道", "低声自语道", "喃喃地说", "喃喃道")
+                if prefix.endswith(cue)), None)
+    if not cue or any(marker in prefix[-18:] for marker in ("心中", "心里", "心底", "暗自", "默想")):
+        return None
+    return {"cue": cue, "source_context": novel[start:quote.start], "delivery": DELIVERY_SPOKEN,
+            "semantic_approval": False}
+
+
 def _spoken_checks(prepared, novel):
     if not planb_cross_shot_enabled() or not novel:
         return {}
@@ -4541,6 +4644,8 @@ def _spoken_checks(prepared, novel):
     }
     quotes = [quote for quote, _ in quoted_ranges(novel)]
     checks = {}
+    attributed = {(row["requirement_id"], row["voice_id"]): row
+                  for row in _attributed_voice_records(prepared.lock, novel)}
     for unit in prepared.lock.units:
         if unit.delivery not in (DELIVERY_SPOKEN, DELIVERY_INNER):
             continue
@@ -4557,13 +4662,18 @@ def _spoken_checks(prepared, novel):
                     )
             omitted_before = novel[context.start:unit.span.start]
             omitted_after = novel[unit.span.end:context.end]
-            if unit.delivery == DELIVERY_INNER and not (omitted_before.strip() or omitted_after.strip()):
+            witness = attributed.get((rid, f"V{unit.sequence}"))
+            self_speech = _audible_self_speech_context(novel, unit.span, quotes)
+            if unit.delivery == DELIVERY_INNER and witness is None and not self_speech and not (omitted_before.strip() or omitted_after.strip()):
                 continue
-            checks.setdefault(rid, []).append(dict(
-                voice_id=f"V{unit.sequence}", text=unit.text, speaker=unit.speaker,
-                omitted_before=omitted_before, omitted_after=omitted_after,
-                anchor_vs_voice=_anchor_voice_relation(anchor, unit.span),
-            ))
+            row = dict(voice_id=f"V{unit.sequence}", text=unit.text, speaker=unit.speaker,
+                       omitted_before=omitted_before, omitted_after=omitted_after,
+                       anchor_vs_voice=_anchor_voice_relation(anchor, unit.span))
+            if witness is not None:
+                row["attribution_witness"] = witness
+            if self_speech is not None:
+                row["audible_self_speech_context"] = self_speech
+            checks.setdefault(rid, []).append(row)
     return _sorted_checks(checks)
 
 
@@ -4877,7 +4987,9 @@ def roster_closure_problems(data, *, menu=None, novel=None, cap=None) -> list[di
 def review_schema(packet):
     narration = packet.get("narration_checks")
     spoken = packet.get("spoken_checks")
-    if not narration and not spoken:
+    event_merges = packet.get("event_merge_checks")
+    partitions = packet.get("fact_partition_checks")
+    if not narration and not spoken and not event_merges and not partitions:
         return SEMANTIC_REVIEW_SCHEMA
     schema = copy.deepcopy(SEMANTIC_REVIEW_SCHEMA)
     root = schema["schema"]
@@ -4889,6 +5001,18 @@ def review_schema(packet):
         root["properties"]["spoken_proofs"] = _many(_obj(
             requirement_id=_TEXT, voice_id=_TEXT, voice_excerpt=_TEXT, explanation=_TEXT))
         root["required"].append("spoken_proofs")
+    if event_merges:
+        root["properties"]["event_merge_proofs"] = _many(_obj(
+            from_event_ids=_IDS, to_event_id=_TEXT, approved={"type": "boolean"},
+            left_excerpt=_TEXT, right_excerpt=_TEXT, explanation=_TEXT,
+        ))
+        root["required"].append("event_merge_proofs")
+    if partitions:
+        root["properties"]["fact_partition_proofs"] = _many(_obj(
+            from_fact_id=_TEXT, to_fact_ids=_IDS, approved={"type": "boolean"},
+            early_excerpt=_TEXT, late_excerpt=_TEXT, explanation=_TEXT,
+        ))
+        root["required"].append("fact_partition_proofs")
     return schema
 
 
@@ -4965,8 +5089,8 @@ def _evaluate_proof_group(payload, checks, finding_ids, proof_key, matcher):
     return [], normalizations, sorted(pending - proved)
 
 
-def _narration_proof_details(payload, prepared, novel, findings):
-    checks = _narration_checks(prepared, novel)
+def _narration_proof_details(payload, prepared, novel, findings, *, required_review_ids=()):
+    checks = _narration_checks(prepared, novel, required_review_ids=required_review_ids)
     finding_ids = {
         str(item.get("requirement_id") or "")
         for item in findings if isinstance(item, dict)
@@ -4977,12 +5101,64 @@ def _narration_proof_details(payload, prepared, novel, findings):
             v["voice_id"] == proof["voice_id"]
             and norm_carrier_text(proof["voice_excerpt"])
             and proof["voice_excerpt"] in v["text"]
+            and _attributed_proof_matches(v, proof)
             for v in checks[rid]
         )
 
     return _evaluate_proof_group(
         payload, checks, finding_ids, "narration_proofs", _matches,
     )
+
+
+def _attributed_proof_matches(check, proof):
+    witnesses = list(check.get("attribution_witnesses") or ())
+    if check.get("attribution_witness"):
+        witnesses.append(check["attribution_witness"])
+    explanation = str(proof.get("explanation") or "")
+    for witness in witnesses:
+        if witness["kind"] == "embedded_narration_term":
+            modes = ("术语", "强调", "称谓", "非对白", "叙述")
+        elif witness["delivery"] == DELIVERY_INNER:
+            modes = ("内心", "心理", "默想", "自问")
+        else:
+            modes = ("发声", "说话", "原话", "对白")
+        if witness["attribution"] not in explanation or not any(mode in explanation for mode in modes):
+            return False
+    return True
+
+
+def _attributed_review_proofs(prepared, novel, payload):
+    """Select actual independent review proofs for exceptional units only."""
+    records = _attributed_voice_records(prepared.lock, novel)
+    if not records:
+        return ()
+    checks_by_group = {"spoken_proofs": _spoken_checks(prepared, novel),
+                       "narration_proofs": _narration_checks(prepared, novel)}
+    targets = {(row["proof_group"], row["requirement_id"]) for row in records}
+    accepted = []
+    for group, rid in sorted(targets):
+        checks = checks_by_group[group]
+        proofs = payload.get(group) if isinstance(payload, dict) else None
+        if not isinstance(proofs, list):
+            raise VoiceCompileError("attributed_voice_review_missing", group)
+        rows = [p for p in proofs if isinstance(p, dict) and p.get("requirement_id") == rid]
+        if len(rows) != 1:
+            raise VoiceCompileError("attributed_voice_review_missing", rid)
+        proof = rows[0]
+        witnesses = [c for c in checks[rid] if c.get("attribution_witness") or c.get("attribution_witnesses")]
+        if not any(c["voice_id"] == proof.get("voice_id") and isinstance(proof.get("voice_excerpt"), str)
+                   and proof["voice_excerpt"] and proof["voice_excerpt"] in c["text"]
+                   and _attributed_proof_matches(c, proof) for c in witnesses):
+            raise VoiceCompileError("attributed_voice_review_invalid", rid)
+        if not all(_attributed_proof_matches(c, proof) for c in witnesses):
+            raise VoiceCompileError("attributed_voice_review_invalid", rid)
+        accepted.append({**copy.deepcopy(proof), "proof_group": group})
+    return tuple(accepted)
+
+
+def bind_attributed_review(prepared, novel, payload):
+    proofs = _attributed_review_proofs(prepared, novel, payload)
+    return replace(prepared, attributed_voice_proofs=proofs) if proofs else prepared
 
 
 def _spoken_proof_details(payload, prepared, novel, findings):
@@ -4997,6 +5173,7 @@ def _spoken_proof_details(payload, prepared, novel, findings):
             v["voice_id"] == proof["voice_id"]
             and norm_carrier_text(proof["voice_excerpt"])
             and proof["voice_excerpt"] in v["text"]
+            and _attributed_proof_matches(v, proof)
             for v in checks[rid]
         )
 
@@ -5013,10 +5190,10 @@ def _check_spoken_proofs(payload, prepared, novel, findings):
     return _spoken_proof_details(payload, prepared, novel, findings)[0]
 
 
-def _check_proofs_detailed(payload, prepared, novel, findings):
+def _check_proofs_detailed(payload, prepared, novel, findings, *, required_review_ids=()):
     errors, normalizations, unconfirmed = [], [], []
     for details in (
-        _narration_proof_details(payload, prepared, novel, findings),
+        _narration_proof_details(payload, prepared, novel, findings, required_review_ids=required_review_ids),
         _spoken_proof_details(payload, prepared, novel, findings),
     ):
         group_errors, group_norms, group_unconfirmed = details
@@ -5032,6 +5209,59 @@ def _check_proofs_detailed(payload, prepared, novel, findings):
 
 def _check_proofs(payload, prepared, novel, findings):
     return _check_proofs_detailed(payload, prepared, novel, findings)["errors"]
+
+
+def semantic_review_output_footer(packet):
+    """Put the exact required proof IDs immediately before the model answer."""
+    attributed = any(c.get("attribution_witness") or c.get("attribution_witnesses")
+                     for group in ("spoken_checks", "narration_checks")
+                     for rows in (packet.get(group) or {}).values() for c in rows)
+    if not carrier_skeleton_enabled() and not attributed:
+        return ""
+    attribution_rule = (
+        "\n若 spoken_checks 含 attribution_witness（异常未闭合原话或直接内心话），这只是程序根据原文上下文提供的待复核候选，不是普通闭合引语或已批准身份。逐项核对原文 body、实播原话、context_excerpt 与 speaker、发声方式，确认上下文确实指向此人的连续发声或直接心理自问；不能把归因叙述一起播出。任何不确定、人物错误或发声方式不符必须报告 finding。只有证据充分才通过，在 spoken_proof.explanation 中逐字写出 attribution 字段，并明确“原话/发声/说话/对白”或“内心/心理/默想/自问”的对应方式。"
+        "若 narration_checks 含 attribution_witnesses，逐项确认这些短引号词确是在叙述句中作为术语/强调/称谓，绝非人物真正发声。"
+        "若实际是对白或归因不明必须报告 finding；否则 narration_proof.explanation 逐字引用每个 attribution 并明确其语法作用和非对白性质。"
+        if attributed else ""
+    )
+    attributed_checklist = []
+    for group in ("narration_checks", "spoken_checks"):
+        for rid, rows in (packet.get(group) or {}).items():
+            for row in rows:
+                witnesses = row.get("attribution_witnesses") or ([row["attribution_witness"]] if row.get("attribution_witness") else [])
+                for witness in witnesses:
+                    attributed_checklist.append(f'{group}:{rid}/{row["voice_id"]} explanation 必须逐字含 {witness["attribution"]}')
+    if attributed_checklist:
+        attribution_rule += "\n逐条必须完成的归因举证（同一V的多个义务也各自一项，不得只写引号内短词或省略任一项）：\n" + "\n".join(attributed_checklist)
+    self_speech_rule = (
+        "\n若 spoken_checks 有 audible_self_speech_context，请依据逐字原文 cue 区分实际出声与未出声心理："
+        "喃喃自语道、自言自语道、低声自语道等为出声，spoken 正确，即使没有听众；只有原文明示心中/默想等未出声才是 inner_monologue。"
+        "该上下文不是自动通过；仍核对人物、原话及真实发声。"
+    ) if any(c.get("audible_self_speech_context") for rows in (packet.get("spoken_checks") or {}).values() for c in rows) else ""
+    narration = sorted((packet.get("narration_checks") or {}).keys())
+    spoken = sorted((packet.get("spoken_checks") or {}).keys())
+    event_merges = packet.get("event_merge_checks") or []
+    event_rule = (
+        "\n另须 event_merge_proofs 数组。对每个合并候选返回 from_event_ids、to_event_id、approved、"
+        "left_excerpt、right_excerpt、explanation。两段 excerpt 必须分别逐字来自原先两个事件的原文范围。"
+        "独立确认原人物行为、时间顺序、因果与两个事件的剧情功能均保留；不同场景或时空边界不得合并。"
+        "无法明确批准时 approved=false，不得以机械通过代替语义判断。"
+    ) if event_merges else ""
+    partition_rule = (
+        "\n另须 fact_partition_proofs 数组：from_fact_id、to_fact_ids、approved、early_excerpt、late_excerpt、explanation。"
+        "对照拆分前完整主张与拆分后全部事实、实际发声和原文位置，确认二者逻辑并集完整且不重复，"
+        "身份关系、因果、时序和信息披露位置不前移，合法后文倒叙仍在后文。两段 excerpt 必须逐字来自各自旧证据。"
+        "early_excerpt/late_excerpt 分别从对应 options 中逐字复制一段或其连续子串，禁止拼接不同段、选错组或扩至证据外。不能只因机械通过批准；不符须 approved=false。"
+    ) if packet.get("fact_partition_checks") else ""
+    return (
+        "\n最终输出包含 findings、narration_proofs、spoken_proofs 三个数组。"
+        "已报告 finding 的对应义务无需 proof；其余下列ID各恰好一条实播举证，避免漏项或额外ID。"
+        "即使发现问题，其他无问题义务也须交付证明。"
+        + "\n旁白必核ID：" + "、".join(narration)
+        + "\n台词/内心必核ID：" + "、".join(spoken)
+        + "\nproof 写 requirement_id、voice_id、voice_excerpt（对应实播逐字片段）、explanation。"
+        + event_rule + partition_rule + attribution_rule + self_speech_rule
+    )
 
 
 def semantic_review_wire_view(packet):
@@ -5057,7 +5287,7 @@ def semantic_review_wire_view(packet):
     return {**packet, "selection_catalog": compact}
 
 
-def semantic_review_packet(prepared, novel, *, revision_diffs=None):
+def semantic_review_packet(prepared, novel, *, revision_diffs=None, required_review_ids=(), required_event_merges=()):
     """Expose the three-layer lock (sources / requirements / compiled voices) for independent review."""
     from step01_script_gen import plan_voice_revision as pvr
 
@@ -5146,7 +5376,18 @@ def semantic_review_packet(prepared, novel, *, revision_diffs=None):
         fatal_victims=list(prepared.projected["fatal_victims"]),
         facts=facts,
     )
-    if checks := _narration_checks(prepared, novel):
+    event_checks = [row for row in required_event_merges if row.get("op") != "fact_partition_candidate"]
+    fact_checks = [row for row in required_event_merges if row.get("op") == "fact_partition_candidate"]
+    if event_checks:
+        packet["event_merge_checks"] = copy.deepcopy(event_checks)
+    if fact_checks:
+        packet["fact_partition_checks"] = copy.deepcopy(fact_checks)
+        for check in packet["fact_partition_checks"]:
+            for label, key in (("early_excerpt_options", "left_source_spans"), ("late_excerpt_options", "right_source_spans")):
+                check[label] = [novel[a:min(b, a + 80)] for a, b in check[key] if 0 <= a < b <= len(novel)]
+    if required_review_ids:
+        packet["provisional_reselect_review_ids"] = sorted(set(required_review_ids))
+    if checks := _narration_checks(prepared, novel, required_review_ids=required_review_ids):
         packet["narration_checks"] = checks
     if spoken_checks := _spoken_checks(prepared, novel):
         packet["spoken_checks"] = spoken_checks
@@ -5338,8 +5579,124 @@ def _semantic_outcome(
     }
 
 
+def _event_merge_review_errors(payload, novel, required):
+    if not required:
+        return []
+    rows = payload.get("event_merge_proofs") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) != len(required):
+        return [_protocol_issue("semantic_review.event_merge_proofs", "缺少独立事件合并证明")]
+    for expected, row in zip(required, rows, strict=True):
+        if (not isinstance(row, dict) or row.keys() != {
+                "from_event_ids", "to_event_id", "approved", "left_excerpt", "right_excerpt", "explanation"}
+                or row.get("from_event_ids") != expected["from_ids"]
+                or row.get("to_event_id") != expected["to_ids"][0]
+                or row.get("approved") is not True
+                or not isinstance(row.get("explanation"), str) or not row["explanation"].strip()):
+            return [_protocol_issue("semantic_review.event_merge_proofs", "事件合并未获独立语义批准")]
+        for key, spans_key in (("left_excerpt", "left_source_spans"), ("right_excerpt", "right_source_spans")):
+            excerpt = row.get(key)
+            if not isinstance(excerpt, str) or len(norm_carrier_text(excerpt)) < 2:
+                return [_protocol_issue("semantic_review.event_merge_proofs", f"{key} 不在对应原事件原文")]
+            # An exact excerpt may span adjacent menu entries of the same
+            # original event. Require full coordinate coverage of its actual
+            # characters, not a single menu ID; never bridge another event.
+            spans = sorted(expected[spans_key])
+            pos = novel.find(excerpt)
+            verified = False
+            while pos >= 0:
+                covered = pos
+                for start, end in spans:
+                    if start <= covered < end:
+                        covered = end
+                    if covered >= pos + len(excerpt):
+                        verified = True
+                        break
+                if verified:
+                    break
+                pos = novel.find(excerpt, pos + 1)
+            if not verified:
+                return [_protocol_issue("semantic_review.event_merge_proofs", f"{key} 不在对应原事件原文")]
+    return []
+
+
+def _fact_partition_review_errors(payload, prepared, novel, required):
+    if not required:
+        return []
+    rows = payload.get("fact_partition_proofs") if isinstance(payload, dict) else None
+    fail = lambda reason: [_protocol_issue("semantic_review.fact_partition_proofs", reason)]
+    if not isinstance(rows, list) or len(rows) != len(required):
+        return fail("缺少独立事实拆分证明")
+    facts = {fact.uid: fact for fact in prepared.lock.facts}
+    for expected, row in zip(required, rows, strict=True):
+        if (not isinstance(row, dict) or row.keys() != {"from_fact_id", "to_fact_ids", "approved",
+                "early_excerpt", "late_excerpt", "explanation"}
+                or row.get("from_fact_id") != expected["from_id"] or row.get("to_fact_ids") != expected["to_ids"]
+                or row.get("approved") is not True or not isinstance(row.get("explanation"), str)
+                or not row["explanation"].strip()):
+            return fail("事实拆分未获独立语义批准")
+        for fact_row, excerpt_key, span_key in zip(expected["after_facts"], ("early_excerpt", "late_excerpt"),
+                                                   ("left_source_spans", "right_source_spans"), strict=True):
+            actual = facts.get(fact_row["id"])
+            if actual is None or actual.event_id != fact_row["event_id"] or actual.claim != fact_row["claim"]:
+                return fail("事实拆分的实际事件归属或主张已变化")
+            if not all(any(src.contains(Span(a, b)) for src in actual.sources) for a, b in expected[span_key]):
+                return fail("事实拆分的原始来源不完整")
+            actual_ids = {q.uid for q in actual.requirements}
+            if not {q["id"] for q in fact_row["requirements"]} <= actual_ids:
+                return fail("事实拆分的原始义务缺失或移位")
+            excerpt = row.get(excerpt_key)
+            if (not isinstance(excerpt, str) or len(norm_carrier_text(excerpt)) < 2
+                    or not any(excerpt in novel[a:b] for a, b in expected[span_key])):
+                return fail("事实拆分原文举证不在对应证据范围")
+    return []
+
+
+def _restore_finding_paragraph_separators(findings, novel):
+    """Restore only omitted line-break whitespace in one unique raw occurrence.
+
+    Do not normalize punctuation, words, or ordinary spaces. The exact source
+    span is retained for strict downstream validation; the raw review is intact.
+    """
+    if not isinstance(novel, str) or not findings:
+        return findings, []
+    chars, offsets = [], []
+    i = 0
+    while i < len(novel):
+        end = i + 1
+        if novel[i].isspace():
+            while end < len(novel) and novel[end].isspace():
+                end += 1
+            if "\n" in novel[i:end] or "\r" in novel[i:end]:
+                i = end
+                continue
+        chars.extend(novel[i:end])
+        offsets.extend(range(i, end))
+        i = end
+    compact = "".join(chars)
+    result = list(findings)
+    notes = []
+    for idx, item in enumerate(findings):
+        if not isinstance(item, dict) or not isinstance(item.get("source_excerpt"), str):
+            continue
+        excerpt = item["source_excerpt"].strip()
+        if not excerpt or excerpt in novel or "\n" in excerpt or "\r" in excerpt:
+            continue
+        pos = compact.find(excerpt)
+        if pos < 0 or compact.find(excerpt, pos + 1) >= 0:
+            continue
+        start, end = offsets[pos], offsets[pos + len(excerpt) - 1] + 1
+        exact = novel[start:end]
+        if "\n" not in exact and "\r" not in exact:
+            continue
+        result[idx] = {**item, "source_excerpt": exact}
+        notes.append({"code": "semantic_finding_paragraph_whitespace_restored", "finding_index": idx,
+                      "source_span": [start, end], "original_excerpt": excerpt, "source_excerpt": exact})
+    return result, notes
+
+
 def evaluate_semantic_review_payload(
-    payload, prepared, *, novel_text=None, allow_bare_list: bool = True,
+    payload, prepared, *, novel_text=None, allow_bare_list: bool = True, required_review_ids=(),
+    required_event_merges=(),
 ) -> dict:
     """Strictly classify semantic-review output into protocol errors, findings, or legal empty.
 
@@ -5376,15 +5733,45 @@ def evaluate_semantic_review_payload(
                 f"语义复核载荷须为含 findings 数组的对象，实际为 {type(payload).__name__}",
             )],
         )
+    findings, finding_normalizations = _restore_finding_paragraph_separators(findings, novel_text)
     validated = validate_semantic_findings(
         findings, prepared, novel_text=novel_text,
     )
     protocol = [item for item in validated if item[0] == SEMANTIC_PROTOCOL_ERROR]
     if protocol:
-        return _semantic_outcome(protocol_errors=protocol)
+        return _semantic_outcome(protocol_errors=protocol, normalizations=finding_normalizations)
+    missing_forced = set(required_review_ids or ()) - set(
+        _narration_checks(prepared, novel_text, required_review_ids=required_review_ids)
+    ) if required_review_ids else set()
+    if missing_forced:
+        return _semantic_outcome(protocol_errors=[_protocol_issue(
+            "semantic_review", "待复核暂选来源缺少实际旁白绑定：" + ",".join(sorted(missing_forced)),
+        )])
     proof_details = _check_proofs_detailed(
-        payload, prepared, novel_text, findings,
+        payload, prepared, novel_text, findings, required_review_ids=required_review_ids,
     )
+    proof_details["normalizations"] = finding_normalizations + proof_details["normalizations"]
+    event_checks = [row for row in required_event_merges if row.get("op") != "fact_partition_candidate"]
+    fact_checks = [row for row in required_event_merges if row.get("op") == "fact_partition_candidate"]
+    event_errors = _event_merge_review_errors(payload, novel_text or "", event_checks)
+    event_errors.extend(_fact_partition_review_errors(payload, prepared, novel_text or "", fact_checks))
+    if fact_checks and isinstance(payload, dict) and isinstance(payload.get("fact_partition_proofs"), list):
+        if any(isinstance(row, dict) and row.get("approved") is False for row in payload["fact_partition_proofs"]):
+            out = _semantic_outcome(protocol_errors=event_errors, issues=validated)
+            out["event_merge_rejected"] = True
+            return out
+    if event_checks and isinstance(payload, dict):
+        explicit_reject = any(
+            isinstance(row, dict) and row.get("approved") is False
+            and any(row.get("from_event_ids") == merge["from_ids"]
+                    and row.get("to_event_id") == merge["to_ids"][0] for merge in event_checks)
+            for row in payload.get("event_merge_proofs") or ()
+        ) if isinstance(payload.get("event_merge_proofs"), list) else False
+        if explicit_reject:
+            out = _semantic_outcome(protocol_errors=event_errors, issues=validated)
+            out["event_merge_rejected"] = True
+            return out
+    proof_details["errors"].extend(event_errors)
     if validated:
         return _semantic_outcome(
             issues=validated,
@@ -5408,18 +5795,20 @@ def evaluate_semantic_review_payload(
 
 def evaluate_semantic_review_retry_payload(
     payload, prepared, *, novel_text=None, retained_findings=None,
-    allow_bare_list: bool = True,
+    allow_bare_list: bool = True, required_review_ids=(), required_event_merges=(),
 ) -> dict:
     """Evaluate a protocol-retry answer while retaining first-round validated findings."""
     if retained_findings is None:
         return evaluate_semantic_review_payload(
             payload, prepared, novel_text=novel_text,
-            allow_bare_list=allow_bare_list,
+            allow_bare_list=allow_bare_list, required_review_ids=required_review_ids,
+            required_event_merges=required_event_merges,
         )
     merged = dict(payload) if isinstance(payload, dict) else {}
     merged["findings"] = copy.deepcopy(list(retained_findings))
     return evaluate_semantic_review_payload(
-        merged, prepared, novel_text=novel_text, allow_bare_list=allow_bare_list,
+        merged, prepared, novel_text=novel_text, allow_bare_list=allow_bare_list, required_review_ids=required_review_ids,
+            required_event_merges=required_event_merges,
     )
 
 
@@ -5727,6 +6116,515 @@ def _covering_menu_refs(anchor, menu):
     return [ref for _, _, ref in matches]
 
 
+def propose_single_voice_order_repair(data, prepared, menu):
+    """A uniquely source-ordered relocation, never arbitrary timeline sorting.
+
+    Only one adjacent reversed voice pair is eligible. Move the earlier
+    mounted (later voice) beat forward over strictly earlier, non-overlapping
+    sources of the same event. Preserve every beat, its contents, fatal and
+    visual bindings. Callers must independently rebind and admit the result.
+    """
+    beats = data.get("shot_beats") if isinstance(data, dict) else None
+    if not isinstance(beats, list):
+        return None
+    allowed = {f"V{u.sequence}": u.sequence for u in prepared.lock.units}
+    mounted = []
+    for i, beat in enumerate(beats):
+        if not isinstance(beat, dict) or beat.get("source_id") not in menu:
+            return None
+        vid = beat.get("voice_id")
+        if vid:
+            if vid not in allowed:
+                return None
+            mounted.append((i, allowed[vid]))
+    if sorted(seq for _i, seq in mounted) != sorted(allowed.values()):
+        return None
+    inversions = [(left, right) for j, left in enumerate(mounted)
+                  for right in mounted[j+1:] if left[1] > right[1]]
+    if len(inversions) != 1:
+        return None
+    (left, high), (right, low) = inversions[0]
+    if high != low + 1:
+        return None
+    event = beats[left].get("event_id")
+    span = Span(*menu[beats[left]["source_id"]])
+    if beats[left].get("fatal_victims"):
+        return None
+    # Do not cross any event, fatal moment, overlap, or another later voice.
+    # Move past strictly earlier source beats only, through the low voice.
+    stop = left + 1
+    while stop < len(beats):
+        beat = beats[stop]
+        other = Span(*menu[beat["source_id"]])
+        if other.end > span.start:
+            break
+        if beat.get("event_id") != event or beat.get("fatal_victims"):
+            return None
+        seq = allowed.get(beat.get("voice_id"))
+        if seq is not None and seq != low:
+            return None
+        stop += 1
+    if stop <= right:
+        return None
+    if stop < len(beats):
+        boundary = Span(*menu[beats[stop]["source_id"]])
+        if beats[stop].get("event_id") == event and boundary.start < span.end:
+            return None
+    # The crossed sequence itself must already be source-ordered. Do not
+    # silently repair other visual/temporal inconsistencies.
+    crossed = [Span(*menu[b["source_id"]]) for b in beats[left+1:stop]]
+    if any(a.end > b.start for a, b in zip(crossed, crossed[1:])):
+        return None
+    out = copy.deepcopy(data)
+    moved = out["shot_beats"].pop(left)
+    out["shot_beats"].insert(stop-1, moved)
+    final_sequences = [allowed[b["voice_id"]] for b in out["shot_beats"] if b["voice_id"]]
+    if final_sequences != sorted(final_sequences):
+        return None
+    return out, {
+        "code": "stage2_single_voice_source_order_relocated",
+        "voice_id": moved["voice_id"], "event_id": event,
+        "from_index": left, "to_index": stop-1, "source_id": moved["source_id"],
+        "crossed_source_ids": [b["source_id"] for b in beats[left+1:stop]],
+    }
+
+
+def stage2_visual_mount_catalog(prepared, menu, novel, budget):
+    """Mechanical co-mount suggestions; the director model must judge concurrency.
+
+    Ordinary (not protected cross-shot) voice can have separate visual source
+    evidence in the same fact/event, as the binder already permits. Offer only
+    nearby ordered candidates; the director still judges true concurrency.
+    Protected continuous voices retain their exact co-source requirement. The
+    catalog does not move any duty or certify semantic/capacity acceptance.
+    """
+    if not continuous_narration_enabled():
+        return {}
+    from step01_script_gen.episode_split import (
+        DEFAULT_VISUAL_BEAT_SEC, DEFAULT_VOICE_LEAD_SEC, DEFAULT_EVENT_BOUNDARY_SEC,
+    )
+    units = {f"V{u.sequence}": u for u in prepared.lock.units}
+    events = len(prepared.projected["events"])
+    lead = len(units) * DEFAULT_VOICE_LEAD_SEC
+    edge = events * DEFAULT_EVENT_BOUNDARY_SEC
+    voice = prepared.lock.total_sec
+    remaining = max(0.0, budget - voice - lead - edge) if budget is not None else None
+    punctuation = " \r\n\t　，,。！？!?；;：:、“”‘’「」『』"
+    rows = []
+    for fact in prepared.lock.facts:
+        for req in fact.requirements:
+            if req.delivery != VISUAL:
+                continue
+            anchor = req.anchor
+            options = []
+            for vid, unit in units.items():
+                if unit.event_id != fact.event_id:
+                    continue
+                left, right = sorted((anchor, unit.span))
+                union = Span(left.start, max(left.end, right.end))
+                # No unrelated locked voice may lie inside proposed union.
+                intervening = [other for other in units.values() if other is not unit and _span_overlaps(other.span, union)]
+                existing = _covering_menu_refs(union, menu) if not intervening else []
+                distance = max(0, right.start - left.end)
+                if existing:
+                    ref = min(existing, key=lambda k: (menu[k][1] - menu[k][0], k))
+                    kind = "existing_source"
+                elif not intervening and (left.end >= right.start or not novel[left.end:right.start].strip(punctuation)):
+                    anchors = [k for k in _covering_menu_refs(anchor, menu)
+                               if union.contains(Span(*menu[k]))]
+                    if not anchors:
+                        continue
+                    ref = min(anchors, key=lambda k: (menu[k][1] - menu[k][0], k))
+                    kind = "exact_adjacent_sources"
+                elif (exact_voice_cost_enabled() and not unit.cross_shot_spans and fact.uid in unit.fact_uids
+                      and distance <= 120 and len(intervening) <= 1
+                      and (unit.delivery != DELIVERY_SPOKEN or unit.speaker in novel[anchor.start:anchor.end])):
+                    # The original spoken text stays frozen in voice_id. The
+                    # ordinary beat's source_id can independently ground the
+                    # visible action, not a synthetic union across other voices.
+                    anchors = _covering_menu_refs(anchor, menu)
+                    if not anchors:
+                        continue
+                    ref = min(anchors, key=lambda k: (menu[k][1] - menu[k][0], k))
+                    kind = "independent_visual_source_same_fact"
+                else:
+                    continue
+                options.append((distance, unit.sequence, {"voice_id": vid, "source_id": ref,
+                                                           "source_basis": kind}))
+            if options:
+                options.sort(key=lambda item: item[:2])
+                rows.append({"visual_id": req.uid, "event_id": fact.event_id,
+                             "compatible_voice_mounts": [row for _, _, row in options]})
+    return {
+        "voice_sec": round(voice, 2), "estimated_voice_lead_sec": round(lead, 2),
+        "estimated_event_boundary_sec": round(edge, 2),
+        "standalone_visual_beat_sec": DEFAULT_VISUAL_BEAT_SEC,
+        "soft_max_standalone_visual_beats": int(remaining // DEFAULT_VISUAL_BEAT_SEC) if remaining is not None else None,
+        "co_mount_suggestions": rows,
+    }
+
+
+def propose_adjacent_stage2_visual_mounts(data, catalog):
+    """Maximum one-to-one adjacent voice/visual candidates, not semantic approval."""
+    if not isinstance(data, dict) or not isinstance(catalog, dict):
+        return []
+    beats = data.get("shot_beats")
+    if not isinstance(beats, list) or any(not isinstance(b, dict) for b in beats):
+        return []
+    voices = {}
+    seen_voices = set()
+    visual_positions = {}
+    seen_visuals = set()
+    for i, beat in enumerate(beats):
+        vid = beat.get("voice_id")
+        vids = beat.get("visual_ids")
+        if not isinstance(vids, list):
+            return []
+        if isinstance(vid, str) and vid:
+            if vid in seen_voices:
+                return []
+            seen_voices.add(vid)
+            if not vids and not beat.get("fatal_victims"):
+                voices[vid] = (i, beat.get("event_id"))
+        for rid in vids:
+            if not isinstance(rid, str) or not rid or rid in seen_visuals:
+                return []
+            seen_visuals.add(rid)
+        if not vid and len(vids) == 1 and not beat.get("fatal_victims"):
+            visual_positions[vids[0]] = (i, beat.get("event_id"))
+    options = {}
+    rank = {"existing_source": 0, "exact_adjacent_sources": 1, "independent_visual_source_same_fact": 2}
+    for row in catalog.get("co_mount_suggestions") or ():
+        rid = row.get("visual_id")
+        if rid not in visual_positions:
+            continue
+        i, event = visual_positions[rid]
+        if row.get("event_id") != event:
+            continue
+        eligible = []
+        for option in row.get("compatible_voice_mounts") or ():
+            vid = option.get("voice_id")
+            if vid not in voices or option.get("source_basis") not in rank or not option.get("source_id"):
+                continue
+            j, voice_event = voices[vid]
+            if abs(i - j) != 1 or event != voice_event:
+                continue
+            eligible.append((rank[option["source_basis"]], j, option))
+        if eligible:
+            options[rid] = [o for _, _, o in sorted(eligible, key=lambda x: (x[0], x[1]))]
+    matched = {}
+
+    def augment(rid, visited):
+        for option in options[rid]:
+            vid = option["voice_id"]
+            if vid in visited:
+                continue
+            visited.add(vid)
+            if vid not in matched or augment(matched[vid][0], visited):
+                matched[vid] = (rid, option)
+                return True
+        return False
+
+    for rid in sorted(options, key=lambda r: (len(options[r]), visual_positions[r][0])):
+        augment(rid, set())
+    return [
+        {"visual_id": rid, "voice_id": vid, "source_id": option["source_id"],
+         "source_basis": option["source_basis"], "standalone_beat_index": visual_positions[rid][0] + 1,
+         "voice_beat_index": voices[vid][0] + 1, "semantic_approval": False}
+        for vid, (rid, option) in sorted(matched.items(), key=lambda pair: voices[pair[0]][0])
+    ]
+
+
+def propose_adjacent_stage2_shared_visual_mounts(data, catalog):
+    """Adjacency plus a single common exact source for every visual in an occupied V."""
+    if not isinstance(data, dict) or not isinstance(catalog, dict):
+        return []
+    beats = data.get("shot_beats")
+    if not isinstance(beats, list) or any(not isinstance(b, dict) for b in beats):
+        return []
+    options = {}
+    for row in catalog.get("co_mount_suggestions") or ():
+        rid = row.get("visual_id")
+        options[rid] = {(o.get("voice_id"), o.get("source_id")): o.get("source_basis")
+                        for o in row.get("compatible_voice_mounts") or () if o.get("source_id")}
+    proposals = []
+    for i, beat in enumerate(beats):
+        visual = beat.get("visual_ids")
+        if beat.get("voice_id") or not isinstance(visual, list) or len(visual) != 1 or beat.get("fatal_victims"):
+            continue
+        rid = visual[0]
+        for j in (i - 1, i + 1):
+            if not 0 <= j < len(beats):
+                continue
+            other = beats[j]
+            vid, existing = other.get("voice_id"), other.get("visual_ids")
+            if (not isinstance(vid, str) or not vid or not isinstance(existing, list) or not existing
+                    or rid in existing or other.get("fatal_victims") or other.get("event_id") != beat.get("event_id")):
+                continue
+            common = set(options.get(rid, {}))
+            for previous_id in existing:
+                common &= options.get(previous_id, {}).keys()
+            for key in sorted(k for k in common if k[0] == vid):
+                proposals.append({"visual_id": rid, "voice_id": vid, "source_id": key[1],
+                                  "source_basis": options[rid][key], "existing_visual_ids": list(existing),
+                                  "standalone_beat_index": i + 1, "voice_beat_index": j + 1,
+                                  "semantic_approval": False})
+    # Tail first is merely a bounded probe order, not a feasibility proof.
+    return sorted(proposals, key=lambda p: (-p["standalone_beat_index"], p["voice_beat_index"], p["source_id"]))
+
+
+def split_declared_stage2_voice_mounts(data, prepared, menu, novel):
+    """Normalize explicit consecutive V-ID lists, never infer an omitted voice.
+
+    Each original beat keeps all its visual content and IDs. A continuation
+    only mounts an already declared, frozen voice in the same event, uses its
+    exact source, and adds no new visual duty, action, character or fatality.
+    The complete flattened sequence must already equal the locked voice order.
+    """
+    if not continuous_narration_enabled() or not isinstance(data, dict):
+        return data, []
+    beats = data.get("shot_beats")
+    if not isinstance(beats, list):
+        return data, []
+    units = {f"V{unit.sequence}": unit for unit in prepared.lock.units}
+    groups = []
+    flattened = []
+    for beat in beats:
+        if not isinstance(beat, dict) or not isinstance(beat.get("voice_id"), str):
+            return data, []
+        raw = beat["voice_id"]
+        ids = raw.split(",") if raw else []
+        if any(vid not in units for vid in ids):
+            return data, []
+        groups.append(ids)
+        flattened.extend(ids)
+    if flattened != list(units) or not any(len(ids) > 1 for ids in groups):
+        return data, []
+    result = copy.deepcopy(data)
+    result["shot_beats"] = []
+    notes = []
+    punctuation = " \r\n\t　，,。！？!?；;：:、“”‘’「」『』"
+    for i, (beat, ids) in enumerate(zip(beats, groups, strict=True)):
+        first = copy.deepcopy(beat)
+        if len(ids) <= 1:
+            result["shot_beats"].append(first)
+            continue
+        source = menu.get(beat.get("source_id"))
+        if (source is None or beat.get("fatal_victims") != []
+                or any(units[vid].event_id != beat.get("event_id") for vid in ids)):
+            return data, []
+        source_span = Span(*source)
+        if not source_span.contains(units[ids[0]].span):
+            return data, []
+        first["voice_id"] = ids[0]
+        result["shot_beats"].append(first)
+        prior_span = units[ids[0]].span
+        for vid in ids[1:]:
+            unit = units[vid]
+            if (not source_span.contains(unit.span)
+                    and (prior_span.end > unit.span.start or novel[prior_span.end:unit.span.start].strip(punctuation))):
+                return data, []
+            eligible = _covering_menu_refs(unit.span, menu)
+            if not eligible:
+                return data, []
+            ref = min(eligible, key=lambda key: (menu[key][1] - menu[key][0], key))
+            result["shot_beats"].append({
+                "event_id": beat["event_id"],
+                "text": "延续前拍场景与已有角色状态，承接本段声音，不复演前拍动作。",
+                "purpose": "同事件连续声音承载",
+                "source_id": ref, "voice_id": vid,
+                "visual_ids": [], "fatal_victims": [],
+            })
+            prior_span = unit.span
+        notes.append({"code": "stage2_explicit_voice_mount_split", "beat_index": i, "voice_ids": ids})
+    return result, notes
+
+
+def _stage2_voice_only_continuous_source(beat, index, beats, unit, units, prepared, menu, novel, *, normalize):
+    """Reconstruct the exact unavailable menu ref for a frozen narration mount."""
+    if (not unit or unit.delivery != DELIVERY_NARRATION or unit.speaker
+            or unit.cross_shot_kind != "continuous_narration" or not unit.cross_shot_spans
+            or beat.get("event_id") != unit.event_id or beat.get("visual_ids") != []
+            or beat.get("fatal_victims") != []):
+        return None
+    vid = beat["voice_id"]
+    if sum(vid in b.get("voice_id", "").split(",") for b in beats
+           if isinstance(b, dict) and isinstance(b.get("voice_id"), str)) != 1:
+        return None
+    span = unit.span
+    if (not 0 <= span.start < span.end <= len(novel)
+            or novel[span.start:span.end] != unit.text
+            or _covering_menu_refs(span, menu)
+            or any(other is not unit and _span_overlaps(other.span, span) for other in units.values())):
+        return None
+    cap = float(active_shot_cap())
+    if plan_continuous_narration_spans(novel, span, cap=cap) != unit.cross_shot_spans:
+        return None
+    try:
+        validate_cross_shot_spans(unit.text, unit.cross_shot_spans, cap=cap)
+    except VoiceCompileError:
+        return None
+    # Only actual immutable requirement anchors are accepted as old fragments.
+    # A merely contained menu substring (or inferred min/max) is not enough.
+    anchors = {(q.anchor.start, q.anchor.end) for f in prepared.lock.facts
+               if f.uid in unit.fact_uids and f.event_id == unit.event_id
+               for q in f.requirements if q.uid in unit.requirement_ids
+               and q.delivery == DELIVERY_NARRATION and not q.speaker
+               and span.contains(q.anchor)}
+    original_anchors = anchors & set(menu.values())
+    if len(original_anchors) < 2:
+        return None
+    derived = f"@ctx:{span.start}:{span.end}"
+    # A globally registered ref must not become evidence for another beat.
+    if any(j != index and isinstance(b, dict) and b.get("source_id") == derived
+           for j, b in enumerate(beats)):
+        return None
+    ref = beat.get("source_id")
+    if ref == derived:
+        return derived, (span.start, span.end), None
+    if not normalize or not isinstance(ref, str) or menu.get(ref) not in original_anchors:
+        return None
+    note = {"code": "stage2_locked_voice_only_source", "beat_index": index,
+            "voice_id": vid, "unit_uid": unit.unit_uid, "old_source_id": ref,
+            "source_id": derived, "span": [span.start, span.end]}
+    return derived, (span.start, span.end), note
+
+
+def stage2_co_source_menu(data, prepared, menu, novel, *, normalize=False):
+    """Reconstruct exact compound beat evidence from already-locked duties.
+
+    Visual-only adjacent duties and voice/visual duties may share a source.
+    One non-punctuation gap is permitted only when both adjacent anchors are
+    contained in the same original locked fact source, no other obligation or
+    quotation occupies the gap, and the same source proof is reconstructible
+    on readback. Never add speech or derive a span from an arbitrary ref.
+    """
+    if not continuous_narration_enabled() or not isinstance(data, dict):
+        return data, menu, []
+    raw_beats = data.get("shot_beats")
+    if not isinstance(raw_beats, list):
+        return data, menu, []
+    units = {f"V{u.sequence}": u for u in prepared.lock.units}
+    facts = {f.uid: f for f in prepared.lock.facts}
+    visuals = {q.uid: (f.event_id, q.anchor, f.uid) for f in prepared.lock.facts
+               for q in f.requirements if q.delivery == VISUAL}
+    obligations = {q.uid: q.anchor for f in prepared.lock.facts for q in f.requirements}
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    out = copy.deepcopy(data) if normalize else data
+    resolved = dict(menu)
+    notes = []
+    punctuation = " \r\n\t　，,。！？!?；;：:、“”‘’「」『』"
+    for i, beat in enumerate(out["shot_beats"]):
+        if not isinstance(beat, dict) or beat.get("fatal_victims") != []:
+            continue
+        event, vid, v_ids, ref = (beat.get(k) for k in ("event_id", "voice_id", "visual_ids", "source_id"))
+        unit = units.get(vid) if isinstance(vid, str) else None
+        if v_ids == []:
+            voice_source = _stage2_voice_only_continuous_source(
+                beat, i, raw_beats, unit, units, prepared, menu, novel, normalize=normalize,
+            )
+            if voice_source is not None:
+                exact_ref, bounds, note = voice_source
+                resolved[exact_ref] = bounds
+                if note is not None:
+                    beat["source_id"] = exact_ref
+                    notes.append(note)
+            continue
+        if (not isinstance(vid, str) or (vid and (unit is None or unit.event_id != event))
+                or not isinstance(ref, str) or not isinstance(v_ids, list) or not v_ids
+                or (unit is None and len(v_ids) < 2)
+                or not all(isinstance(v, str) and v in visuals and visuals[v][0] == event for v in v_ids)
+                or len(set(v_ids)) != len(v_ids)):
+            continue
+        owned = [(visuals[v][1], {visuals[v][2]}) for v in v_ids]
+        participating = set(v_ids)
+        if unit is not None:
+            owned.append((unit.span, set(unit.fact_uids)))
+            participating.update(unit.requirement_ids)
+        owned.sort(key=lambda row: row[0])
+        anchors = [span for span, _ in owned]
+        left, right = anchors[0].start, anchors[0].end
+        if any(not (0 <= span.start < span.end <= len(novel)) for span in anchors):
+            continue
+        # A pre-existing exact menu source is already a legal source
+        # choice, even if it contains quoted context (e.g. an impact sound).
+        # Select it only when it covers precisely this union, the old source
+        # belongs to the union, and no other locked voice is swallowed.
+        exact = Span(left, max(span.end for span in anchors))
+        old_bounds = menu.get(ref)
+        existing = next((key for key, bounds in menu.items()
+                         if bounds == (exact.start, exact.end)), None)
+        if (normalize and existing and old_bounds is not None
+                and not any(other is not unit and _span_overlaps(other.span, exact) for other in units.values())):
+            old_span = Span(*old_bounds)
+            sufficient = (all(old_span.contains(visuals[v][1]) for v in v_ids)
+                          and (unit is None or not unit.cross_shot_spans or old_span.contains(unit.span)))
+            if (not sufficient and exact.contains(old_span)
+                    and any(old_span.contains(anchor) for anchor in anchors)):
+                beat["source_id"] = existing
+                notes.append({"code": "stage2_locked_co_source", "beat_index": i,
+                              "voice_id": vid, "visual_ids": list(v_ids), "old_source_id": ref,
+                              "source_id": existing, "span": [exact.start, exact.end],
+                              "existing_exact_source": True})
+                continue
+        previous, previous_facts = owned[0]
+        bridge = None
+        for span, owners in owned[1:]:
+            if span.start > right and novel[right:span.start].strip(punctuation):
+                gap = Span(right, span.start)
+                # One original fact envelope may bridge a lexical gap between
+                # its two participating anchors, not an unbounded chain.
+                witnesses = [
+                    (fid, src) for fid in previous_facts & owners
+                    for src in facts[fid].sources
+                    if src.contains(previous) and src.contains(span)
+                ]
+                if (bridge is not None or not witnesses
+                        or any(_span_overlaps(gap, q) for q in quotes)
+                        or any(rid not in participating and _span_overlaps(gap, evidence)
+                               for rid, evidence in obligations.items())):
+                    break
+                fid, src = min(witnesses, key=lambda row: (row[1].end - row[1].start, row[0]))
+                bridge = {"fact_id": fid, "source_span": [src.start, src.end],
+                          "gap_span": [gap.start, gap.end]}
+            if span.end >= right:
+                previous, previous_facts = span, owners
+            right = max(right, span.end)
+        else:
+            union = Span(left, right)
+            if any(other is not unit and _span_overlaps(other.span, union) for other in units.values()):
+                continue
+            derived = f"@ctx:{left}:{right}"
+            # Later retries can echo only the exact independently recomputed
+            # derived identifier; arbitrary expanded coordinates fail closed.
+            if ref == derived:
+                resolved[derived] = (left, right)
+                continue
+            if not normalize:
+                continue
+            old_bounds = menu.get(ref)
+            if old_bounds is None:
+                continue
+            old_span = Span(*old_bounds)
+            if (all(old_span.contains(visuals[v][1]) for v in v_ids)
+                    and (unit is None or not unit.cross_shot_spans or old_span.contains(unit.span))):
+                continue
+            if not union.contains(old_span) or not any(old_span.contains(a) for a in anchors):
+                continue
+            existing = next((key for key, bounds in menu.items() if bounds == (left, right)), None)
+            exact_ref = existing or derived
+            beat["source_id"] = exact_ref
+            if existing is None:
+                resolved[exact_ref] = (left, right)
+            note = {"code": "stage2_locked_co_source", "beat_index": i,
+                    "voice_id": vid, "visual_ids": list(v_ids), "old_source_id": ref,
+                    "source_id": exact_ref, "span": [left, right]}
+            if bridge:
+                note["frozen_fact_bridge"] = bridge
+            notes.append(note)
+    return out, resolved, notes
+
+
 def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
     """Collect every independently determinable Stage 2 binding issue in one pass.
 
@@ -5871,10 +6769,19 @@ def bind_diagnostics(data, prepared, menu, novel, *, normalizations=None):
                             "voice_cross_shot_invalid", f"{path}.voice_id",
                             f"{vid} 跨镜连续发声跨度未通过程序校验：{exc.code}",
                         ))
-                    if not any(quote.contains(u.span) for quote, _ in quoted_ranges(novel)):
+                    cross_kind = cross_shot_authorization_kind(u.delivery, getattr(u, "cross_shot_kind", None))
+                    if cross_kind == "closed_quote":
+                        provenance_ok = any(quote.contains(u.span) for quote, _ in quoted_ranges(novel))
+                    elif cross_kind == "continuous_narration":
+                        provenance_ok = plan_continuous_narration_spans(
+                            novel, u.span, cap=float(_bind_cap) if _bind_cap else float(active_shot_cap()),
+                        ) == u.cross_shot_spans
+                    else:
+                        provenance_ok = False
+                    if not provenance_ok:
                         issues.append((
                             "voice_cross_shot_invalid", f"{path}.voice_id",
-                            f"{vid} 跨镜连续发声未落在同一闭合引语内",
+                            f"{vid} 跨镜连续发声未满足对应闭合引语或独立连续旁白来源合同",
                         ))
                     if span is None or not span.contains(u.span):
                         issues.append((
@@ -6146,6 +7053,10 @@ def bind(data, prepared, menu, novel, *, normalizations=None):
 def attach(plan, stage1, stage2, prepared, cap, budget):
     """Keep the chapter lock independent of the legacy per-episode projection."""
     contract = dict(stage1=stage1, stage2=stage2, lock=prepared.snapshot, cap=cap, budget=budget)
+    if prepared.snapshot.get("attributed_voice_evidence"):
+        if not prepared.attributed_voice_proofs:
+            raise VoiceCompileError("attributed_voice_review_missing", "voice_contract")
+        contract["attributed_voice_proofs"] = list(prepared.attributed_voice_proofs)
     plan["voice_contract"] = contract
     plan["lightweight_plan"].update(route=ROUTE, voice_lock_sha256=plan_digest(contract))
     for row, unit in zip(plan["voice_units"], _transport_order(prepared.lock), strict=True):
@@ -6197,9 +7108,26 @@ def verify(plan, view, novel, menu):
     identity = plan["lightweight_plan"]
     _check(identity["route"] == ROUTE and plan_digest(contract) == identity["voice_lock_sha256"],
            "voice_lock_digest", "voice_contract")
-    prepared = prepare(contract["stage1"], novel, menu, contract["cap"], contract["budget"], allow_legacy_fatal=True)
-    _check(prepared.snapshot == contract["lock"], "voice_lock_changed", "voice_contract.lock")
+    basis = contract["lock"].get("voice_cost_basis")
+    _check(basis in (None, VOICE_COST_SPLIT_WINDOW), "voice_cost_basis_invalid", "voice_contract.lock")
+    with voice_cost_basis_override(basis == VOICE_COST_SPLIT_WINDOW):
+        prepared = prepare(contract["stage1"], novel, menu, contract["cap"], contract["budget"], allow_legacy_fatal=True)
+        _check(prepared.snapshot == contract["lock"], "voice_lock_changed", "voice_contract.lock")
+    if prepared.snapshot.get("attributed_voice_evidence"):
+        saved = contract.get("attributed_voice_proofs")
+        if not isinstance(saved, list):
+            raise VoiceCompileError("attributed_voice_review_missing", "voice_contract")
+        payload = {"spoken_proofs": [], "narration_proofs": []}
+        for proof in saved:
+            if not isinstance(proof, dict) or proof.get("proof_group") not in payload:
+                raise VoiceCompileError("attributed_voice_review_invalid", "voice_contract")
+            payload[proof["proof_group"]].append({k: v for k, v in proof.items() if k != "proof_group"})
+        proofs = _attributed_review_proofs(prepared, novel, payload)
+        _check(list(proofs) == saved, "attributed_voice_review_invalid", "voice_contract")
+    elif "attributed_voice_proofs" in contract:
+        raise VoiceCompileError("attributed_voice_review_invalid", "voice_contract")
     source = contract["stage2"]
+    _, menu, _ = stage2_co_source_menu(source, prepared, menu, novel)
     bind(source, prepared, menu, novel)
     all_beats = {f"b{i:02d}": row for i, row in enumerate(source["shot_beats"], 1)}
     scope = plan.get("episode_context")
@@ -7283,6 +8211,1700 @@ def repair_selection_options(data, problems, menu, novel, cap, budget, *, target
             "scope": "selection_only_no_semantic_or_chapter_acceptance",
         })
     return options
+
+
+def initial_provisional_narration_ids(data):
+    """Only unapproved, originally empty-anchor narration obligations qualify."""
+    if not planb_cross_shot_enabled() or not isinstance(data, dict):
+        return set()
+    return {
+        str(req.get("id")) for fact in _seq(data.get("facts"))
+        for req in _seq(fact.get("requirements"))
+        if req.get("id") and req.get("delivery") == DELIVERY_NARRATION
+        and not str(req.get("anchor_id") or "").strip()
+    }
+
+
+def provisional_reselect_review_ids(initial, candidate):
+    """Net changes from the initial unapproved draft; later diffs cannot erase them."""
+    pending = initial_provisional_narration_ids(initial)
+    if not pending or not isinstance(candidate, dict):
+        return set()
+    before = {q["id"]: q for f in _seq(initial.get("facts"))
+              for q in _seq(f.get("requirements")) if q.get("id") in pending}
+    return {
+        q["id"] for f in _seq(candidate.get("facts"))
+        for q in _seq(f.get("requirements"))
+        if q.get("id") in pending and q.get("delivery") == DELIVERY_NARRATION
+        and (q.get("source_id"), str(q.get("anchor_id") or ""))
+        != (before[q["id"]].get("source_id"), str(before[q["id"]].get("anchor_id") or ""))
+    }
+
+
+CARRIER_SKELETON_SCHEMA = {**FACT_SCHEMA, "name": "voice_lock_carrier_skeleton"}
+SOURCE_SELECTION_SCHEMA = {"name": "voice_lock_source_selection", "strict": True, "schema": _obj(
+    selections=_many(_obj(requirement_id=_TEXT, source_id=_TEXT, anchor_id=_TEXT)),
+)}
+CARRIER_SKELETON_PROMPT = """第一阶段只规划剧情骨架、必要义务及载体，暂不选15秒声音摘录。只输出 voice_lock_carrier_skeleton JSON。
+characters 为全部角色名，逐项核对所有 spoken/inner_monologue 的 speaker 原样入名册（临时佃仆等角色也须声明），不要凭空改名；events 按核心剧情聚合顺序写 id、summary、kind；fatal_victims 写 name、event_id、evidence_id、flashback_evidence_id。
+facts 按事件和因果聚合成通常3–12个核心情节事实，数量按内容调整，不逐句建事实、不逐分句建事件。按原文叙述位置分配义务：后文才披露的身份关系、解释、倒叙或结论不得因主题相同提前塞入前几个事件；早晚分属不同叙述位置的事实分别建项，保留原意与披露顺序。每条写 id、event_id、claim、source_ids（完整证据编号，可用标仅来源的长段）、requirements。
+requirements 必须是事实内部的对象数组（不是ID或载体名数组），每个对象必须写全 id、statement、delivery、speaker、source_id、anchor_id。statement 写一项清晰语义责任：旁白写具体不可见必要命题，不照抄整段原文；visual 写可观察动作/物体/状态；spoken/inner 必须逐字原话。原文由 source_ids 完整保留，不能删关键结论。
+顶层严格只有 characters、events、fatal_victims、facts 四个字段；禁止另建 obligations、requirements、voice_picks 等顶层字段。事件和事实 ID 各自唯一、所有义务 ID 全章唯一。
+先读程序长来源可播区间表：同组 forbidden_pairs 的声音片段组合不可选；若 no_full_coverage_in_menu，逐字把整段切成多条旁白不会解决物理合并。必须逐条分派可观察证据与不可见语义责任；witnesses 的 unassigned_text 只是尚未分派的原文，绝不是允许删掉或全部转视觉。选能证明前提、否定、时间、关系与结论的来源，把实际可见动作独立为视觉义务；若不存在完整方案，保留原义务并暴露阻断。
+先分载体：纯可见行动、服饰、空间位置、物体变化和可见结果用 visual，不逐句旁白画面；真实引语保留 spoken 或 inner_monologue（喃喃自语、自言自语、低声自语是实际出声，仍为 spoken，不因没有听众改为内心独白；仅明确未出声心理原话为 inner_monologue）；第三人称心理、不可见感受、时间、社会评价、因果与抽象必要结论用 narration。锁定前先核对每项表达的独立剧情功能：同一必要剧情信息已由确切原话或可见行动完整承担时，不额外建立没有新增信息、因果、态度、身份、试探/反讽或关系变化的重复转述义务。不能只按字数、对白比例或时长删除原话；已声明的必要人物原话必须逐字完整，独立原文语义复核仍检查遗漏。
+混合信息必须拆成独立义务，先画面后声音：如果画面已能证明某个动作/状态，不额外写 narration 复述；把无法由画面证明的条件、否定、时间、身份、社会评价、感官或因果结论逐项列作必要 narration。禁止把纯可见动作整段复制进旁白，也不得把非视觉信息整体降为visual。直接对白说话人必须是原文明确发声者且非空，旁白/visual speaker为空。
+引号不等于台词：拟声词、物体碰撞声、叫喊以外的环境声不是人物出口台词或内心话；不要单列仅有拟声词的声音义务。把非关键环境声留作场景细节，关键可听结果结合其动作/因果完整表达（不可见听觉结论应由旁白承担），绝不能填 spoken 且 speaker 为空。
+spoken/inner_monologue 的 statement 只写逐字引号内的实际原话，不带“某人说道”、心理引导、位置或动作等引号外上下文；必要上下文单独立视觉或旁白义务，保持同一事件。完整长闭合引语可跨镜，多个独立句段分别保留，可按原文顺序拆成三条或更多，不固定两条。
+事实 source_ids 保存完整原文证据链。每项声音 source_id 此时是完整义务出处、尚非最终播报；但规划阶段就要确认实际可播表达能完整承载此项必要命题。若一条包含多个独立必要命题、没有完整可播候选，先按真实来源和可观察性拆为各自完整的声音或视觉义务，不把多项含义压进同一个极短来源。确需长段则必须能合法跨镜。真实引语与作者说明按原文归因分别承载。anchor_id 填空或确有明确语义锚时细证据编号（须在source_id内）。不得为缩时删掉主体、否定、条件、时间和结论；只计算完整实际表达，而非最短形式候选。
+结构示例（仅结构，编号文本按本章实际替换）：
+{"characters":["角色"],"events":[{"id":"E1","summary":"事件","kind":"推进"}],"fatal_victims":[],"facts":[{"id":"F1","event_id":"E1","claim":"核心情节","source_ids":["@1"],"requirements":[{"id":"R1","statement":"可见动作","delivery":"visual","speaker":"","source_id":"@1","anchor_id":""},{"id":"R2","statement":"原话","delivery":"spoken","speaker":"角色","source_id":"@1.1","anchor_id":""}]}]}"""
+SOURCE_SELECTION_PROMPT = """第二阶段只选声音来源，不重写剧情骨架。顶层仅 selections，不得返回其他字段；数组每项恰好 requirement_id、source_id、anchor_id 三字段，如 {"selections":[{"requirement_id":"R1","source_id":"@1.1","anchor_id":""}]}（实际编号见目录）。
+骨架中 visual 已固定，不返回 visual；全部 spoken/inner_monologue/narration 各返回恰好一项。选程序允许的来源编号，不能换说话人、事件、载体、陈述或删义务。已明确 anchor_id 必须原样；无显式锚时填空或落在新 source_id 内的编号。
+无个别合法候选时两编号都填空，由程序保留原完整证据并诊断，不靠删除义务通过。其余必须有合法编号；程序形式候选不是语义批准，逐项确认实际播放的源包含该完整独立命题，不选仅有前半、连接词或遗漏主体、条件、结果的片段。不能完整承载的保留完整证据并暴露阻断，不能用低声量冒充可行。
+同身份重叠/逗号相邻会合并计时；不同身份不得拼接。优先同时覆盖义务的同一合法选段，而非重复播相邻摘录。先核各组联合成本，再核全章目标和分集硬上限。跨镜仅限有资格的完整闭合引语。"""
+
+
+def carrier_skeleton_enabled():
+    """Explicitly enabled experimental first-stage split; legacy stays unchanged."""
+    import os
+
+    return planb_cross_shot_enabled() and str(os.getenv("STEP01_PLANB_CARRIER_SKELETON", "")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def skeleton_selection_catalog(skeleton, menu, novel, cap):
+    """Validate evidence-only skeleton and construct per-voice legal source menu.
+
+    No semantics are inferred or modified. A missing pool is evidence, not
+    authority to delete a requirement or declare whole-chapter infeasibility.
+    """
+    from step01_script_gen import plan_voice_revision as pvr
+    _shape(skeleton, FACT_SCHEMA["schema"], "carrier_skeleton")
+    if not pvr.is_valid_stage1_structure(skeleton):
+        raise VoiceCompileError("carrier_skeleton_invalid", "carrier_skeleton")
+    events = {e["id"] for e in skeleton["events"]}
+    if len(events) != len(skeleton["events"]):
+        raise VoiceCompileError("carrier_skeleton_invalid", "events")
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    catalog = []
+    for fact in skeleton["facts"]:
+        if fact["event_id"] not in events or any(ref not in menu for ref in fact["source_ids"]):
+            raise VoiceCompileError("carrier_skeleton_invalid", f"facts[{fact['id']}]")
+        fact_spans = [Span(*menu[ref]) for ref in fact["source_ids"]]
+        for req in fact["requirements"]:
+            rid, delivery, ref = req["id"], req["delivery"], req["source_id"]
+            anc = req["anchor_id"]
+            if ref not in menu or (anc and anc not in menu):
+                raise VoiceCompileError("carrier_skeleton_invalid", rid)
+            evidence = Span(*menu[ref])
+            if not any(sp.contains(evidence) for sp in fact_spans) or (anc and not evidence.contains(Span(*menu[anc]))):
+                raise VoiceCompileError("carrier_skeleton_invalid", rid)
+            if (delivery in (DELIVERY_SPOKEN, DELIVERY_INNER)
+                    and not str(req["speaker"]).strip()) or (
+                        delivery in (VISUAL, DELIVERY_NARRATION) and req["speaker"]):
+                raise VoiceCompileError(
+                    "carrier_skeleton_invalid",
+                    f"{rid}.delivery/speaker: spoken/inner须明确实际角色，narration/visual须为空；非人物拟声不属台词",
+                )
+            if delivery == VISUAL:
+                continue
+            exact_matches = pvr.statement_evidence_spans(novel, req["statement"], limit=len(novel) + 1)
+            exact_here = [sp for sp in exact_matches if evidence.contains(sp)]
+            exact_in_fact = [sp for sp in exact_matches if any(src.contains(sp) for src in fact_spans)]
+            # A unique actual statement occurrence in owning fact evidence can
+            # disprove a too-narrow provisional source. Multiple occurrences
+            # never authorize a jump away from the chosen occurrence.
+            exact = exact_here or (exact_in_fact if len(exact_in_fact) == 1 else [])
+            exact_outside_provisional = bool(exact and not exact_here)
+            pool = []
+            for candidate, (start, end) in menu.items():
+                span = Span(start, end)
+                if ((not exact_outside_provisional and not _span_overlaps(span, evidence))
+                        or not any(sp.contains(span) for sp in fact_spans)):
+                    continue
+                if anc and not span.contains(Span(*menu[anc])):
+                    continue
+                if exact and not all(span.contains(sp) for sp in exact):
+                    continue
+                if delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                    normal_quote = any(quote.contains(evidence) and quote.contains(span) for quote in quotes)
+                    exceptional = bool(exact_here and exceptional_voice_witness(novel, span, delivery, req["speaker"]))
+                    if not (normal_quote or exceptional):
+                        continue
+                cost = _voice_mechanical_cost(novel, span, delivery, cap, quotes=quotes, speaker=req["speaker"])
+                if cost is not None:
+                    pool.append((candidate, round(cost, 2)))
+            pool.sort(key=lambda pair: (pair[1], menu[pair[0]], pair[0]))
+            row = {
+                "requirement_id": rid, "fact_id": fact["id"], "event_id": fact["event_id"],
+                "delivery": delivery, "evidence_id": ref, "anchor_id": anc,
+                "exact_evidence_in_source": bool(exact_here),
+                "exact_evidence_verified": bool(exact),
+                "exact_outside_provisional": exact_outside_provisional,
+                "candidates": [[ref, sec] for ref, sec in pool],
+            }
+            for candidate, _sec in pool:
+                witness = exceptional_voice_witness(novel, Span(*menu[candidate]), delivery, req["speaker"])
+                if witness:
+                    row["attribution_candidate"] = {"kind": witness.kind, "speaker": witness.speaker,
+                                                    "attribution": witness.attribution,
+                                                    "context_excerpt": novel[witness.context.start:witness.context.end]}
+                    break
+            catalog.append(row)
+    return catalog
+
+
+def skeleton_source_playability(novel, menu, cap, *, source_ids=None):
+    """Pre-skeleton timing evidence for over-cap sources; no semantic inference.
+
+    A witness is for the exact existing menu intervals only. Residual text is
+    reported as *unassigned*, never permission to omit it or make it visual.
+    """
+    from itertools import combinations
+
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    bases = {ref.split(".", 1)[0] for ref in source_ids} if source_ids is not None else None
+    groups = {}
+    for ref in menu:
+        base = ref.split(".", 1)[0]
+        if bases is None or base in bases:
+            groups.setdefault(base, []).append(ref)
+    report = []
+    for base, refs in groups.items():
+        if base not in menu:
+            continue
+        whole = Span(*menu[base])
+        seconds = round(float(_estimate_duration(novel[whole.start:whole.end])), 2)
+        if seconds <= cap + 0.01:
+            continue
+        is_quote = any(q.contains(whole) for q in quotes)
+        delivery = DELIVERY_SPOKEN if is_quote else DELIVERY_NARRATION
+        eligible = [ref for ref in refs if _voice_feasibility(
+            novel, Span(*menu[ref]), delivery, cap, quotes=quotes,
+        )[0]]
+        identity = ("source_group", delivery, "")
+
+        def evaluate(selected):
+            runs = _voice_runs(novel, [(Span(*menu[ref]), identity, (ref,)) for ref in selected])
+            costs = [_voice_mechanical_cost(novel, span, delivery, cap, quotes=quotes)
+                     for span, _ident, _ids in runs]
+            if any(c is None for c in costs):
+                return None
+            start = whole.start
+            residual = []
+            covered = 0
+            for span, _ident, _ids in runs:
+                if start < span.start and norm_carrier_text(novel[start:span.start]):
+                    residual.append(novel[start:span.start])
+                covered += len(norm_carrier_text(novel[span.start:span.end]))
+                start = max(start, span.end)
+            if start < whole.end and norm_carrier_text(novel[start:whole.end]):
+                residual.append(novel[start:whole.end])
+            return {
+                "refs": list(selected), "covered_chars": covered,
+                "unassigned_text": residual, "whole_source_covered": not residual,
+                "merged_runs_sec": [round(c, 2) for c in costs],
+            }
+
+        options = []
+        conflicts = []
+        examined = 0
+        exhausted = False
+        # Pair relations are explicit even when the combination search is capped.
+        pair_exhausted = False
+        for pair_index, pair in enumerate(combinations(eligible, 2)):
+            if pair_index >= 128:
+                pair_exhausted = True
+                break
+            if evaluate(pair) is None:
+                conflicts.append(list(pair))
+        for n in range(1, len(eligible) + 1):
+            for selected in combinations(eligible, n):
+                if examined >= 512:
+                    exhausted = True
+                    break
+                examined += 1
+                row = evaluate(selected)
+                if row is not None:
+                    options.append(row)
+            if exhausted:
+                break
+        options.sort(key=lambda row: (-row["covered_chars"], len(row["refs"]), row["refs"]))
+        # Only a bounded number of informative witnesses; no false claim that
+        # the three shown options are the entire solution set.
+        distinct = []
+        for row in options:
+            if any(row["unassigned_text"] == old["unassigned_text"] for old in distinct):
+                continue
+            distinct.append(row)
+            if len(distinct) >= 3:
+                break
+        full = any(row["whole_source_covered"] for row in options)
+        max_refs = max((len(row["refs"]) for row in options), default=0)
+        # Explicit maximal legal sets are much easier to use than a long list
+        # of pairwise exclusions. Only label exhaustive when the search ended.
+        maximal = []
+        for option in sorted(options, key=lambda row: -len(row["refs"])):
+            refs = set(option["refs"])
+            if not any(refs <= set(existing) for existing in maximal):
+                maximal.append(option["refs"])
+        quote_overlaps = [novel[q.start:q.end] for q in quotes if q.start < whole.end and whole.start < q.end]
+        report.append({
+            "source": base, "source_sec": seconds, "mechanics": delivery,
+            "eligible": eligible, "forbidden_pairs": conflicts, "pair_search_exhausted": pair_exhausted,
+            "max_compatible_distinct_refs": None if exhausted else max_refs,
+            "maximal_compatible_examples": maximal[:12],
+            "compatible_examples_exhaustive": not exhausted and len(maximal) <= 12,
+            "quote_overlap_texts": quote_overlaps if delivery == DELIVERY_NARRATION else [],
+            "witnesses": distinct, "full_coverage_status": (
+                "mechanical_witness" if full else
+                "search_budget_exhausted" if exhausted else "no_full_coverage_in_menu"
+            ),
+            "semantic_approval": False,
+        })
+    return report
+
+
+def skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget=None):
+    """Bounded candidate-pool mechanical search; never a semantic proof.
+
+    Possible-overlap and event-order interactions are components, not only
+    current voice refs. Every returned assignment is checked by the actual
+    merge, timing and event-order authorities. Search exhaustion is explicit.
+    """
+    from difflib import SequenceMatcher
+
+    reqs, statements, events = {}, {}, skeleton.get("events") or []
+    event_rank = {e["id"]: i for i, e in enumerate(events)}
+    for fact in skeleton["facts"]:
+        for req in fact["requirements"]:
+            reqs[req["id"]] = (fact["event_id"], req["delivery"], req["speaker"])
+            statements[req["id"]] = norm_carrier_text(req["statement"])
+    pools = {row["requirement_id"]: [pair[0] for pair in row["candidates"]] for row in catalog}
+    # Coverage is a nonsemantic ranking signal only. Distinct character
+    # matches help avoid mechanically cheap but obviously sparse excerpts.
+    scores = {
+        (rid, ref): round(1000 * sum(block.size for block in SequenceMatcher(
+            None, statements[rid], norm_carrier_text(novel[slice(*menu[ref])]), autojunk=False,
+        ).get_matching_blocks()) / max(1, len(statements[rid])))
+        for rid, refs in pools.items() for ref in refs
+    }
+    rids = sorted(r for r, refs in pools.items() if refs)
+    parent = {rid: rid for rid in rids}
+
+    def find(rid):
+        while parent[rid] != rid:
+            parent[rid] = parent[parent[rid]]
+            rid = parent[rid]
+        return rid
+
+    def union(a, b):
+        parent[find(b)] = find(a)
+
+    for idx, a in enumerate(rids):
+        for b in rids[idx+1:]:
+            connected = False
+            for ra in pools[a]:
+                sa = Span(*menu[ra])
+                for rb in pools[b]:
+                    sb = Span(*menu[rb])
+                    left, right = sorted((sa, sb))
+                    er_a = event_rank.get(reqs[a][0], 0)
+                    er_b = event_rank.get(reqs[b][0], 0)
+                    if (_spans_merge_in_run(novel, left, right)[0]
+                            or (er_a < er_b and sa.start > sb.start)
+                            or (er_a > er_b and sa.start < sb.start)):
+                        connected = True
+                        break
+                if connected:
+                    break
+            if connected:
+                union(a, b)
+    grouped = {}
+    for rid in rids:
+        grouped.setdefault(find(rid), []).append(rid)
+    quotes = [q for q, _ in quoted_ranges(novel)]
+
+    def mechanically_valid(assignment):
+        entries = [(Span(*menu[ref]), reqs[rid], (rid,)) for rid, ref in assignment.items()]
+        try:
+            runs = _voice_runs(novel, entries)
+        except VoiceCompileError:
+            return None
+        costs = [_voice_mechanical_cost(novel, span, ident[1], cap, quotes=quotes, speaker=ident[2])
+                 for span, ident, _ids in runs]
+        if any(c is None for c in costs):
+            return None
+        pseudo = [{"sequence": i, "event_id": ident[0], "requirement_ids": list(ids),
+                   "span": {"start": span.start, "end": span.end}}
+                  for i, (span, ident, ids) in enumerate(runs, 1)]
+        if check_voice_event_order(events, pseudo):
+            return None
+        return round(sum(costs), 2)
+
+    components = []
+    chosen = {}
+    upgrades = []
+    remaining_states = 4096
+    for members in sorted(grouped.values(), key=lambda g: min(menu[pools[r][0]][0] for r in g)):
+        order = sorted(members, key=lambda r: (len(pools[r]), r))
+        assignment = {}
+        visited = 0
+        exhausted = False
+        best = None
+        best_coverage = None
+
+        def dfs(idx):
+            nonlocal visited, exhausted, best, best_coverage
+            if exhausted:
+                return
+            if idx == len(order):
+                seconds = mechanically_valid(assignment)
+                if seconds is not None:
+                    key = (seconds, tuple(sorted(assignment.items())))
+                    if best is None or key < best[0]:
+                        best = (key, dict(assignment))
+                    coverage = sum(scores[(rid, ref)] for rid, ref in assignment.items())
+                    quality_key = (-coverage, seconds, tuple(sorted(assignment.items())))
+                    if best_coverage is None or quality_key < best_coverage[0]:
+                        best_coverage = (quality_key, dict(assignment))
+                return
+            rid = order[idx]
+            for ref in pools[rid]:
+                if visited >= min(512, remaining_states):
+                    exhausted = True
+                    return
+                visited += 1
+                assignment[rid] = ref
+                # Do not prune on partial timing: a larger complete quoted
+                # source can change cross-shot eligibility. Identity collisions
+                # are irreversible for a fixed partial assignment.
+                try:
+                    _voice_runs(novel, [(Span(*menu[v]), reqs[k], (k,)) for k, v in assignment.items()])
+                except VoiceCompileError:
+                    pass
+                else:
+                    dfs(idx + 1)
+                assignment.pop(rid, None)
+                if exhausted:
+                    return
+
+        dfs(0)
+        remaining_states -= visited
+        status = ("mechanical_witness" if best else
+                  ("search_budget_exhausted" if exhausted else "no_assignment_in_pool"))
+        row = {"requirement_ids": sorted(members), "status": status,
+               "states_visited": visited, "search_exhausted": exhausted,
+               "assignment": best[1] if best else {}, "estimate_sec": best[0][0] if best else None}
+        components.append(row)
+        if best:
+            chosen.update(best[1])
+            if best_coverage and best_coverage[1] != best[1]:
+                benefit = -best_coverage[0][0] - sum(scores[(rid, ref)] for rid, ref in best[1].items())
+                if benefit > 0:
+                    extra = max(0.01, best_coverage[0][1] - best[0][0])
+                    upgrades.append((benefit / extra, best_coverage[1]))
+    chapter_sec = mechanically_valid(chosen) if set(chosen) == set(pools) else None
+    preferred = dict(chosen) if chapter_sec is not None else {}
+    preferred_sec = chapter_sec
+    if chapter_sec is not None:
+        for _rank, upgrade in sorted(upgrades, key=lambda item: -item[0]):
+            trial = {**preferred, **upgrade}
+            trial_sec = mechanically_valid(trial)
+            if trial_sec is not None and (budget is None or trial_sec <= budget):
+                preferred, preferred_sec = trial, trial_sec
+    return {
+        "components": components, "chapter_mechanical_assignment": chosen if chapter_sec is not None else {},
+        "chapter_preferred_assignment": preferred, "chapter_preferred_estimate_sec": preferred_sec,
+        "preferred_ranking": "surface_coverage_proxy_not_semantic_approval",
+        "chapter_estimate_sec": chapter_sec, "budget_sec": budget,
+        "exhaustive_component_min_sec": round(sum(
+            c["estimate_sec"] for c in components
+            if c["status"] == "mechanical_witness" and not c["search_exhausted"]
+        ), 2),
+        "chapter_within_voice_budget": chapter_sec is not None and (budget is None or chapter_sec <= budget),
+        "semantic_approval": False, "scope": "current_candidate_pools_only",
+    }
+
+
+def _skeleton_full_evidence_combo(req, row, fact, menu, novel, cap, *, evidence_override=None):
+    """Bounded whole-source witness, with actual compiler merge feasibility."""
+    evidence = evidence_override or Span(*menu[row["evidence_id"]])
+    entries = [(ref, Span(*menu[ref])) for ref, _ in row["candidates"]]
+    if not entries:
+        return {"status": "no_candidate", "refs": []}
+    for ref, span in entries:
+        if span.contains(evidence):
+            return {"status": "whole_source_single", "refs": [ref]}
+    # A verbatim statement inside the source already has all exact occurrences
+    # protected by every individual candidate, independently of extra context.
+    if row.get("exact_evidence_verified") or row["exact_evidence_in_source"]:
+        return {"status": "verbatim_statement_single", "refs": [entries[0][0]]}
+    identity = (fact["event_id"], req["delivery"], req["speaker"])
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    visited = 0
+    exhausted = False
+
+    def next_char(pos):
+        while pos < evidence.end and not norm_carrier_text(novel[pos]):
+            pos += 1
+        return pos
+
+    def search(pos, chosen):
+        nonlocal visited, exhausted
+        pos = next_char(pos)
+        if pos >= evidence.end:
+            selected = [(span, identity, (str(i),)) for i, (_ref, span) in enumerate(chosen)]
+            try:
+                runs = _voice_runs(novel, selected)
+            except VoiceCompileError:
+                return None
+            if all(_voice_feasibility(novel, span, req["delivery"], cap, quotes=quotes)[0]
+                   for span, _identity, _ids in runs):
+                return [ref for ref, _span in chosen]
+            return None
+        if len(chosen) >= 6:
+            return None
+        for ref, span in entries:
+            if not span.start <= pos < span.end or ref in {r for r, _sp in chosen}:
+                continue
+            if chosen and span.start < chosen[-1][1].start:
+                continue
+            visited += 1
+            if visited > 256:
+                exhausted = True
+                return None
+            result = search(span.end, [*chosen, (ref, span)])
+            if result:
+                return result
+            if exhausted:
+                return None
+        return None
+
+    refs = search(evidence.start, [])
+    return {
+        "status": "whole_source_multi" if refs else ("search_budget_exhausted" if exhausted else "partial_source_only"),
+        "refs": refs or [],
+    }
+
+
+def _skeleton_quote_extent_witness(req, fact, row, menu, novel, cap):
+    """Discover whole-quote segments across sibling source refs, not just the
+    prematurely selected excerpt. Only within the exact same quote occurrence.
+    """
+    original_span = Span(*menu[row["evidence_id"]])
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    quote = next((q for q in quotes if q.contains(original_span)), None)
+    if quote is None:
+        return None
+    fact_spans = [Span(*menu[ref]) for ref in fact["source_ids"]]
+    candidates = []
+    for ref, (start, end) in menu.items():
+        span = Span(start, end)
+        if not quote.contains(span) or not any(s.contains(span) for s in fact_spans):
+            continue
+        if _voice_feasibility(novel, span, req["delivery"], cap, quotes=quotes)[0]:
+            candidates.append([ref, round(float(_estimate_duration(novel[start:end])), 2)])
+    evidence_row = {**row, "exact_evidence_in_source": False, "exact_evidence_verified": False, "candidates": candidates}
+    proof = _skeleton_full_evidence_combo(req, evidence_row, fact, menu, novel, cap, evidence_override=quote)
+    return {**proof, "quote_span": [quote.start, quote.end], "quote_estimate_sec": round(float(_estimate_duration(novel[quote.start:quote.end])), 2)}
+
+
+def skeleton_capacity_reserve(skeleton, menu, novel, diagnosis):
+    """Advisory visual/lead overhead for the provisional carrier skeleton.
+
+    This is a planning estimate, never a proven capacity or semantic lower
+    bound. We reserve one visual group per nonoverlapping independent source
+    anchor, except actual overlap with same-event speech. Adjacent obligations
+    may be combined in Stage 2 if appropriate; reserve is intentionally prudent
+    rather than assuming all adjacent actions can occur concurrently.
+    """
+    from step01_script_gen.episode_split import (
+        DEFAULT_VISUAL_BEAT_SEC, DEFAULT_VOICE_LEAD_SEC, DEFAULT_EVENT_BOUNDARY_SEC,
+    )
+    prepared = diagnosis.get("prepared")
+    voices = {}
+    visuals = {}
+    if prepared is not None:
+        for unit in prepared.lock.units:
+            voices.setdefault(unit.event_id, []).append(unit.span)
+        for fact in prepared.lock.facts:
+            for req in fact.requirements:
+                if req.delivery == VISUAL:
+                    visuals.setdefault(fact.event_id, []).append(req.anchor)
+    else:
+        for fact in skeleton["facts"]:
+            for req in fact["requirements"]:
+                ref = req.get("anchor_id") or req.get("source_id")
+                if ref not in menu:
+                    return None
+                span = Span(*menu[ref])
+                target = visuals if req["delivery"] == VISUAL else voices
+                target.setdefault(fact["event_id"], []).append(span)
+    def near(a, b):
+        return _span_overlaps(a, b)
+
+    groups = 0
+    for event, anchors in visuals.items():
+        remaining = sorted(a for a in anchors if not any(near(a, v) for v in voices.get(event, ())))
+        merged = []
+        for span in remaining:
+            if merged and near(merged[-1], span):
+                merged[-1] = Span(merged[-1].start, max(merged[-1].end, span.end))
+            else:
+                merged.append(span)
+        groups += len(merged)
+    voice_count = sum(len(rows) for rows in voices.values())
+    events = len(skeleton["events"])
+    overhead = groups * DEFAULT_VISUAL_BEAT_SEC + voice_count * DEFAULT_VOICE_LEAD_SEC + events * DEFAULT_EVENT_BOUNDARY_SEC
+    return {"standalone_visual_groups_est": groups, "voice_mounts_est": voice_count,
+            "events_est": events, "estimated_overhead_sec": round(overhead, 2)}
+
+
+def _skeleton_quote_context_witness(req, fact, row, novel, menu, cap):
+    """Prove that a declared voice is a quote but its statement is outside it.
+
+    This identifies distinct evidence responsibilities, not a carrier decision.
+    No inference about the speaker or whether context should be visual/voiced.
+    """
+    if (not row or row["candidates"] or not row.get("exact_outside_provisional")
+            or req["delivery"] not in (DELIVERY_SPOKEN, DELIVERY_INNER)):
+        return None
+    from step01_script_gen import plan_voice_revision as pvr
+
+    quote = Span(*menu[req["source_id"]])
+    quotes = [q for q, _ in quoted_ranges(novel)]
+    if quote not in quotes or _voice_mechanical_cost(novel, quote, req["delivery"], cap, quotes=quotes) is None:
+        return None
+    fact_spans = [Span(*menu[ref]) for ref in fact["source_ids"]]
+    matches = [sp for sp in pvr.statement_evidence_spans(novel, req["statement"], limit=len(novel) + 1)
+               if any(source.contains(sp) for source in fact_spans)]
+    if len(matches) != 1 or any(_span_overlaps(matches[0], q) for q in quotes):
+        return None
+    context = matches[0]
+    context_refs = [
+        ref for ref, coords in menu.items() if Span(*coords).contains(context)
+        and any(source.contains(Span(*coords)) for source in fact_spans)
+        and not any(_span_overlaps(Span(*coords), q) for q in quotes)
+    ]
+    if not context_refs:
+        return None
+    context_refs.sort(key=lambda ref: (menu[ref][1] - menu[ref][0], menu[ref], ref))
+    return {
+        "quote_ref": req["source_id"], "quote_text": novel[quote.start:quote.end],
+        "declared_delivery": req["delivery"], "declared_speaker": req["speaker"],
+        "outside_statement": novel[context.start:context.end],
+        "outside_source_refs": context_refs[:6],
+    }
+
+
+def _skeleton_unquoted_exclamation_witness(req, row, menu, novel):
+    """Only a provably unquoted, complete short standalone exclamation.
+
+    A provisional speaker on this exact source is not a locked spoken quote.
+    The only authorized correction is to preserve exactly the same audible text
+    as narration pending independent semantic review; never erase it or choose
+    a different source. All quoted/ambiguous cases retain the original guard.
+    """
+    if (req.get("delivery") != DELIVERY_SPOKEN or not row or row.get("candidates")
+            or not row.get("exact_evidence_verified")):
+        return None
+    ref = req.get("source_id")
+    if ref not in menu:
+        return None
+    span = Span(*menu[ref])
+    text = novel[span.start:span.end]
+    left = novel.rfind("\n", 0, span.start) + 1
+    right = novel.find("\n", span.end)
+    if right < 0:
+        right = len(novel)
+    if (not text or text != req.get("statement") or novel[left:right].strip() != text
+            or text[-1] not in "！!？?" or len(norm_carrier_text(text)) > 12
+            or any(_span_overlaps(span, quote) for quote, _ in quoted_ranges(novel))):
+        return None
+    return {"source_ref": ref, "source_span": [span.start, span.end], "text": text,
+            "previous_speaker": req["speaker"], "allowed_delivery": DELIVERY_NARRATION,
+            "status": "unquoted_complete_standalone_exclamation"}
+
+
+def skeleton_refinement_risks(skeleton, catalog, novel, menu, cap, budget=None):
+    """Advisory signals for one pre-lock semantic refinement, not admission."""
+    by_rid = {row["requirement_id"]: row for row in catalog}
+    joint = skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget)
+    joint_risks = {
+        rid: component for component in joint["components"]
+        if component["status"] == "no_assignment_in_pool"
+        for rid in component["requirement_ids"]
+    }
+    # An empty individual pool can hide a future interaction when splitting
+    # changes its span. Include overlapping neighbours in the correction scope.
+    empty_neighbours = {}
+    for row in catalog:
+        if row["candidates"]:
+            continue
+        span = Span(*menu[row["evidence_id"]])
+        for other in catalog:
+            if row is other or not other["candidates"]:
+                continue
+            if any(_spans_merge_in_run(novel, *sorted((span, Span(*menu[ref]))))[0]
+                   for ref, _sec in other["candidates"]):
+                empty_neighbours.setdefault(other["requirement_id"], []).append(row["requirement_id"])
+    budget_targets = {}
+    lower = joint["exhaustive_component_min_sec"]
+    if budget is not None and lower > budget + 1.0:
+        # Keep exact dialogue/inner speech; only invite semantic carrier
+        # reconsideration of expensive narration. This is a current-pool
+        # mechanical lower bound, never a declaration of semantic impossibility.
+        narration_ids = {row["requirement_id"] for row in catalog if row["delivery"] == DELIVERY_NARRATION}
+        deficit = round(lower - budget, 2)
+        offered_seconds = 0.0
+        for component in sorted(joint["components"], key=lambda c: -(c["estimate_sec"] or 0)):
+            if (component["status"] != "mechanical_witness" or component["search_exhausted"]
+                    or not set(component["requirement_ids"]) <= narration_ids):
+                continue
+            for rid in component["requirement_ids"]:
+                budget_targets[rid] = {
+                    "current_pool_lower_bound_sec": lower, "voice_budget_sec": budget,
+                    "excess_sec": deficit, "component_estimate_sec": component["estimate_sec"],
+                    "requirement_ids": component["requirement_ids"],
+                }
+            offered_seconds += component["estimate_sec"]
+            if offered_seconds >= 1.5 * deficit:
+                break
+    coverage_pressure = {}
+    # A short legal candidate proves timing, not semantic completeness. Do
+    # not suppress chapter-level planning pressure because another obligation
+    # has an invalid source or a currently infeasible combination. The broad
+    # draft cost is advisory; its invalid source groups are not a lower bound.
+    # A current-pool lower-bound conflict and projected complete-source pressure
+    # can coexist: the narrow minimum-cost deficit alone may offer too few
+    # carrier responsibilities to recover full semantics and visual headroom.
+    if continuous_narration_enabled() and budget is not None:
+        diagnosis = diagnose_stage1(skeleton, novel, menu, cap, budget)
+        adjudication = diagnosis.get("budget_adjudication") or {}
+        provisional = (adjudication.get("current_draft") or {}).get("total_sec")
+        if diagnosis.get("prepared") is not None and not diagnosis["issues"]:
+            provisional = diagnosis["prepared"].lock.total_sec
+        issue_codes = sorted({issue[0] for issue in diagnosis["issues"]})
+        profile = stage1_budget_profile(budget)
+        reserve = None
+        if isinstance(provisional, (float, int)) and profile.get("budget_kind") == "chapter":
+            reserve = skeleton_capacity_reserve(skeleton, menu, novel, diagnosis)
+        overhead = (reserve or {}).get("estimated_overhead_sec", 0.0)
+        if isinstance(provisional, (float, int)) and provisional + overhead > budget + 1.0:
+            # Group identical declared evidence so two narration responsibilities
+            # sharing one source are presented together and not double-counted.
+            # Expose nominal source cost, not a promise that the model can save it.
+            groups = {}
+            for row in catalog:
+                if row["delivery"] != DELIVERY_NARRATION:
+                    continue
+                ref = row["evidence_id"]
+                if ref not in menu:
+                    continue
+                span = Span(*menu[ref])
+                cost = _voice_mechanical_cost(novel, span, DELIVERY_NARRATION, cap)
+                estimate = cost if cost is not None else float(_estimate_duration(novel[span.start:span.end]))
+                # Many individually short narration groups may collectively
+                # exhaust the chapter. Long groups sort first but do not hide
+                # shorter eligible responsibilities if pressure remains.
+                if estimate <= 0:
+                    continue
+                group = groups.setdefault(span, {"estimate": estimate, "ids": []})
+                group["ids"].append(row["requirement_id"])
+            deficit = provisional + overhead - budget
+            offered = 0.0
+            for group in sorted(groups.values(), key=lambda g: (-g["estimate"], g["ids"])):
+                offered += group["estimate"]
+                for rid in group["ids"]:
+                    coverage_pressure[rid] = {
+                        "provisional_source_total_sec": round(provisional, 2),
+                        "current_pool_lower_bound_sec": lower,
+                        "voice_budget_sec": budget,
+                        "excess_sec": round(deficit, 2),
+                        "source_estimate_sec": round(group["estimate"], 2),
+                        "same_declared_source_requirement_ids": group["ids"],
+                        "capacity_reserve": reserve,
+                        "capacity_projection_sec": round(provisional + overhead, 2),
+                        "soft_voice_planning_target_sec": round(max(0.0, budget - overhead), 2),
+                        "provisional_diagnostic_codes": issue_codes,
+                    }
+                if len(coverage_pressure) >= 4 and offered >= 2 * deficit:
+                    break
+            for row in coverage_pressure.values():
+                row["nominal_review_scope_sec"] = round(offered, 2)
+                row["scope_below_review_target"] = offered < 2 * deficit
+    risks = []
+    for fact in skeleton["facts"]:
+        for req in fact["requirements"]:
+            rid, statement, delivery = req["id"], req["statement"], req["delivery"]
+            reasons = []
+            statement_sec = round(float(_estimate_duration(statement)), 2)
+            row = by_rid.get(rid)
+            witness = _skeleton_full_evidence_combo(req, row, fact, menu, novel, cap) if row is not None else None
+            quote_witness = None
+            quote_context = _skeleton_quote_context_witness(req, fact, row, novel, menu, cap)
+            if quote_context:
+                reasons.append("quote_source_bound_to_outside_statement")
+            whole = witness and witness["status"] in (
+                "whole_source_single", "whole_source_multi", "verbatim_statement_single",
+            )
+            if delivery == DELIVERY_NARRATION and statement_sec > cap and not whole:
+                reasons.append("long_narration_statement")
+            if witness and witness["status"] in ("partial_source_only", "search_budget_exhausted"):
+                reasons.append("partial_source_coverage_not_semantic_proof")
+            if delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                spans = [q for q, _ in quoted_ranges(statement)]
+                if spans:
+                    outside = "".join(ch for i, ch in enumerate(statement)
+                                      if not any(q.start <= i < q.end for q in spans))
+                    if norm_carrier_text(outside):
+                        reasons.append("quote_statement_contains_outside_context")
+                # Long direct speech is valid if the full actual quote has an
+                # eligible Plan B source. Otherwise ask the model to plan legal
+                # ordered portions, rather than silently drop the conclusion.
+                row = by_rid.get(rid) or {}
+                if statement_sec > cap:
+                    quote_text = "".join(statement[q.start:q.end] for q in spans) if spans else statement
+                    complete_text = norm_carrier_text(quote_text)
+                    covered = witness and complete_text and complete_text in norm_carrier_text(
+                        "".join(novel[menu[ref][0]:menu[ref][1]] for ref in witness["refs"])
+                    )
+                    if not covered:
+                        quote_witness = _skeleton_quote_extent_witness(req, fact, row, menu, novel, cap)
+                        reasons.append(
+                            "long_quote_requires_full_ordered_segments" if quote_witness and quote_witness["refs"]
+                            else "long_quote_no_full_duration_candidate"
+                        )
+            if delivery == VISUAL and any(True for _ in quoted_ranges(statement)):
+                reasons.append("visual_statement_quoted_or_audible_context")
+            row = by_rid.get(rid)
+            unquoted_voice = _skeleton_unquoted_exclamation_witness(req, row, menu, novel)
+            if row is not None and not row["candidates"]:
+                reasons.append("no_eligible_individual_source")
+                if unquoted_voice:
+                    reasons.append("unquoted_standalone_voice_rebind")
+            if rid in joint_risks:
+                reasons.append("joint_candidate_pool_infeasible")
+            if rid in budget_targets:
+                reasons.append("chapter_voice_budget_infeasible")
+            if rid in coverage_pressure:
+                reasons.append("source_coverage_budget_pressure")
+            if rid in empty_neighbours:
+                reasons.append("shares_source_with_unrealizable_requirement")
+            if reasons:
+                risks.append({"fact_id": fact["id"], "requirement_id": rid, "delivery": delivery,
+                              "statement_sec": statement_sec, "reasons": reasons,
+                              "source_coverage_witness": witness,
+                              "quote_extent_witness": quote_witness,
+                              **({"quote_context_witness": quote_context} if quote_context else {}),
+                              **({"unquoted_voice_witness": unquoted_voice} if unquoted_voice else {}),
+                              "joint_component": joint_risks.get(rid),
+                              "chapter_budget_component": budget_targets.get(rid),
+                              "coverage_budget_pressure": coverage_pressure.get(rid),
+                              "related_empty_pool_ids": empty_neighbours.get(rid, []),
+                              "candidate_refs": [ref for ref, _ in row["candidates"]] if row else [],
+                              "exact_evidence_verified": bool(row and row.get("exact_evidence_verified"))})
+    return risks
+
+
+def validate_skeleton_refinement(before, after, risks):
+    """Protect all non-target entries in a still-unapproved skeleton refinement.
+
+    New parts must keep lineage via original RID + '.sN'; no facts, events,
+    deaths, prior declared sources, or existing requirements may disappear.
+    Semantic proof/review remains required, including unchanged carrier choices.
+    """
+    targets = {row["requirement_id"] for row in risks}
+    if before["events"] != after["events"] or before["fatal_victims"] != after["fatal_victims"]:
+        raise VoiceCompileError("skeleton_refinement_out_of_scope", "events/fatal_victims")
+    if not set(before["characters"]) <= set(after["characters"]):
+        raise VoiceCompileError("skeleton_refinement_out_of_scope", "characters")
+    if [f["id"] for f in before["facts"]] != [f["id"] for f in after["facts"]]:
+        raise VoiceCompileError("skeleton_refinement_out_of_scope", "facts")
+    lineage = []
+    for original, refined in zip(before["facts"], after["facts"], strict=True):
+        if (original["event_id"], original["claim"]) != (refined["event_id"], refined["claim"]):
+            raise VoiceCompileError("skeleton_refinement_out_of_scope", original["id"])
+        if not set(original["source_ids"]) <= set(refined["source_ids"]):
+            raise VoiceCompileError("skeleton_refinement_out_of_scope", original["id"] + ".source_ids")
+        old = {q["id"]: q for q in original["requirements"]}
+        new = {q["id"]: q for q in refined["requirements"]}
+        if not set(old) <= set(new):
+            raise VoiceCompileError("skeleton_refinement_out_of_scope", original["id"] + ".requirements")
+        for rid, req in old.items():
+            if rid not in targets and req != new[rid]:
+                raise VoiceCompileError("skeleton_refinement_out_of_scope", rid)
+        split_parts = {}
+        for rid in new.keys() - old.keys():
+            base, sep, suffix = rid.rpartition(".s")
+            if not sep or not suffix.isdecimal() or base not in old or base not in targets:
+                raise VoiceCompileError("skeleton_refinement_out_of_scope", rid)
+            split_parts.setdefault(base, []).append(rid)
+        for rid, parts in split_parts.items():
+            lineage.append({
+                "op": "split", "from_ids": [rid], "to_ids": [rid, *sorted(parts)],
+                "reason": "未锁定骨架高风险义务依证据分段，待独立语义复核",
+            })
+    return lineage
+
+
+CARRIER_REFINEMENT_SCHEMA = {"name": "voice_lock_carrier_refinement", "strict": True, "schema": _obj(
+    replacements=_many(_obj(requirement_id=_TEXT, parts=_many(_obj(
+        id=_TEXT, statement=_TEXT, delivery={"type": "string", "enum": [
+            DELIVERY_SPOKEN, DELIVERY_INNER, DELIVERY_NARRATION, VISUAL]},
+        speaker=_TEXT, source_id=_TEXT, anchor_id=_TEXT,
+    )))),
+    kept_requirement_ids=_IDS,
+)}
+CARRIER_REFINEMENT_PROMPT = """旁白精修采用明确的“选材责任”协议：对每个 narration 子项，statement 必须填空串 ""，同时 source_id 必须指定程序允许的实际可播摘录，anchor_id 填空或其中的精确锚点。程序将该摘录的逐字原文填为该语音子项的真实陈述，旧完整义务不被抹除，独立语义复核仍须确认所有旧命题由新子项完整承担。visual 子项必须写非空可观察内容，并指定实际含该内容的源编号；spoken/inner 原话逐字写进 statement（禁止空字符串；仅 narration 的 statement 可按选材协议填空）。这样不再把未播出的整段原文误写成某一声音子项。
+先处理载体责任，后处理来源。每条长旁白不是天然需要逐字读完；对于同段不可连续播完的问题，直接从原文拆出必须由声音表达的非视觉命题，并独立表达可见命题。不要把原有文本按逗号机械拆成多个 narration；visual statement 精确描述可观察子义务，narration statement 按上述协议留空，source_id 必须对应实际可播摘录。示例：原文同时包含“前年获准经营”“开门摆货，众人围观”“因此获得信用”时，获准时间/经营资格/因果及信用结论必须可听，开门、摆货、围观由视觉独立承担；不能把时间资格和信用也交给画面，也不能用三条相邻纯旁白绕过合并。真对白原话仍逐字保留。
+共同来源只能选程序证明可行的组合：先联合选择一组合法来源，再逐义务分派。若表列最多1个不同声音片段，同一来源组最多只能选择一个实际声音摘录（可由多条完整义务共用），不能把互斥摘录分别写成 narration；其余实际可观察动作/物体/姿态应由视觉独立负责，可见内容不能虚假标为必须旁白。引号重叠可能是术语、拟声或真正对白，不能一概按人物出口台词，非引语连续旁白不跨闭合引语。候选目录里的 candidate_refs 是原义务当前合法来源；若单项保留为原声轨责任，必须从该列表选，不得选择遗漏原命题的更窄摘录。对原义务改变载体或分工时，明确独立的视觉责任与真实声轨责任，核对全部旧命题。切分后的每条语义责任都必须有证据。同一声音片段能够完整证明多个义务时共用而不是重复播报。
+chapter_voice_budget_infeasible 表示当前各已穷尽分组的最低声音成本已超全章上限，不是要求删去语义命题；优先把真正可见动作、服饰、空间和结果从旁白分派给视觉，抽象不可见结论仍由声音完整承担，保留真实台词。joint_candidate_pool_infeasible 表示当前候选组合在程序机械搜索中无解，须联合修复相互影响的载体/分段；同组可保留单项，只要整个组合恢复可行。shares_source_with_unrealizable_requirement 是共同覆盖的邻居，可一起调整；优先将确实可见的动作与不可见的条件、结果、否定等分开承担，保留关键命题，不能只为时长删字。
+纯可观察整项可以（且应优先）用单个 visual 子项直接替换原 narration，原ID、来源与全部可见责任不变，不额外保留重复播报。混合义务才拆分，若实际仍需完整原声则保持，不能机械地每项都输出 narration+visual。用真实声量对照核查，新增视觉而声源不变没有节省声音。
+只修复待处理义务，不重写骨架。顶层恰好 replacements、kept_requirement_ids 两个数组。kept_requirement_ids 只列待处理风险中的已知ID，不必重列只读非目标。
+每个 replacements 项写 requirement_id、parts；parts 必须至少一项，含 id、statement、delivery、speaker、source_id、anchor_id 六字段。首项保留原ID，新增项用 原ID.s1、原ID.s2 等。所有子项合起来完整保留原义务必要信息、角色、因果和时序，不新增无证据情节。
+风险中 no_eligible_individual_source 或 long_quote_requires_full_ordered_segments 必须修订成有合法独立来源的义务，不能保留旧不可选长段。其余若确有充分证据可保持，列入 kept_requirement_ids。全部风险ID恰好处理或保留一次。
+唯一受限例外：unquoted_voice_witness 是程序证明原义务逐字命中无闭合引号、独立成行的短感叹句，不是已证实人物台词。只可保留原ID、原source_id与anchor_id，将 delivery 改为 narration、speaker 填空，statement 留空请求逐字填充，不能删字、改词、换来源、标为 visual；独立语义复核仍必须判断非人物发声归因是否正确。除此之外原话/内心原话保持原说话人和原发声方式，按完整合法句段拆分，必要引语外动作另立视觉或旁白义务。长旁白含可见与不可见结果时分别承担，不能删核心结论；原文逗号相邻和重叠的声音会重新合并，必要时真正分载体。
+结构示例：{"replacements":[{"requirement_id":"R1","parts":[{"id":"R1","statement":"完整必要信息第一部分","delivery":"narration","speaker":"","source_id":"@1.1","anchor_id":""},{"id":"R1.s1","statement":"独立可见动作","delivery":"visual","speaker":"","source_id":"@1.2","anchor_id":""}]}],"kept_requirement_ids":["R2"]}。仅示例，实际编号按目标和原文，禁止额外字段。"""
+
+
+def mandatory_skeleton_risk_ids(risks):
+    return {
+        row["requirement_id"] for row in risks
+        if set(row["reasons"]) & {"no_eligible_individual_source", "long_quote_requires_full_ordered_segments"}
+    }
+
+
+def prioritized_skeleton_refinement_risks(risks):
+    """Resolve hard mechanical components first; keep unrelated advisory rows
+    for independent semantic review instead of rewriting the whole skeleton.
+    """
+    hard = mandatory_skeleton_risk_ids(risks) | {
+        row["requirement_id"] for row in risks
+        if {"joint_candidate_pool_infeasible", "chapter_voice_budget_infeasible"} & set(row["reasons"])
+    }
+    if not hard:
+        pressure = [row for row in risks if "source_coverage_budget_pressure" in row["reasons"]]
+        return pressure or risks
+    # A chapter resource pressure is global, not an unrelated advisory. A
+    # single refinement must see it together with the local hard blockers.
+    targets = set(hard) | {row["requirement_id"] for row in risks
+                           if "source_coverage_budget_pressure" in row["reasons"]}
+    for row in risks:
+        if set(row.get("related_empty_pool_ids") or []) & hard:
+            targets.add(row["requirement_id"])
+        component = row.get("joint_component")
+        if isinstance(component, dict) and set(component.get("requirement_ids") or []) & hard:
+            targets.update(component["requirement_ids"])
+    return [row for row in risks if row["requirement_id"] in targets]
+
+
+def skeleton_refinement_required(risks):
+    return bool(mandatory_skeleton_risk_ids(risks)) or any(
+        bool({"joint_candidate_pool_infeasible", "chapter_voice_budget_infeasible"} & set(row["reasons"])) for row in risks
+    )
+
+
+def apply_carrier_refinement(before, payload, risks, menu, novel, cap, budget=None):
+    """Apply only targeted, pre-lock semantic refinement proposals.
+
+    This adapter does not approve content; lineage and the original skeleton
+    are retained for independent review. No empty candidate pool can be waved
+    through as a successful mandatory repair.
+    """
+    _shape(payload, CARRIER_REFINEMENT_SCHEMA["schema"], "carrier_refinement")
+    target_ids = {row["requirement_id"] for row in risks}
+    mandatory = mandatory_skeleton_risk_ids(risks)
+    risk_by_id = {row["requirement_id"]: row for row in risks}
+    raw_keep = payload["kept_requirement_ids"]
+    known_ids = {req["id"] for fact in before["facts"] for req in fact["requirements"]}
+    if len(raw_keep) != len(set(raw_keep)) or not set(raw_keep) <= known_ids or set(raw_keep) & mandatory:
+        raise VoiceCompileError("carrier_refinement_invalid", "kept_requirement_ids")
+    # Known non-target IDs in an explicitly read-only keep list authorize no
+    # edit. Drop only these redundant declarations; unknown IDs, repetitions,
+    # replaced/non-target IDs and mandatory keeps remain strict rejections.
+    redundant_keeps = [rid for rid in raw_keep if rid not in target_ids]
+    keep = [rid for rid in raw_keep if rid in target_ids]
+    updates = {}
+    for patch in payload["replacements"]:
+        rid, parts = patch["requirement_id"], patch["parts"]
+        if rid not in target_ids or rid in updates or rid in keep or not parts or parts[0]["id"] != rid:
+            raise VoiceCompileError("carrier_refinement_invalid", rid)
+        updates[rid] = parts
+    if set(updates) | set(keep) != target_ids:
+        raise VoiceCompileError("carrier_refinement_invalid", "risk_coverage")
+    candidate = copy.deepcopy(before)
+    voice_materializations = []
+    carrier_rebind_lineage = []
+    for fact in candidate["facts"]:
+        out = []
+        for req in fact["requirements"]:
+            rid = req["id"]
+            if rid not in updates:
+                out.append(req)
+                continue
+            parts = updates[rid]
+            original_risk = risk_by_id[rid]
+            if (len(parts) == 1 and req["delivery"] == parts[0]["delivery"] == DELIVERY_NARRATION
+                    and not parts[0]["statement"].strip()
+                    and original_risk.get("exact_evidence_verified")
+                    and original_risk.get("candidate_refs")
+                    and parts[0]["source_id"] not in original_risk["candidate_refs"]):
+                raise VoiceCompileError("carrier_refinement_invalid", rid + ".exact_source_omission")
+            if rid in mandatory and parts == [req]:
+                raise VoiceCompileError("carrier_refinement_invalid", rid + ".unchanged")
+            if req["delivery"] in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                same_voice = [q for q in parts if q["delivery"] in (DELIVERY_SPOKEN, DELIVERY_INNER)]
+                if not same_voice or any(
+                    (q["delivery"], q["speaker"]) != (req["delivery"], req["speaker"]) for q in same_voice
+                ):
+                    # Recompute from the actual owning evidence, not an author
+                    # assertion. Only the exact short, unquoted exclamation may
+                    # be rebound verbatim to narration before semantic review.
+                    witness = _skeleton_unquoted_exclamation_witness(
+                        req, {"candidates": original_risk.get("candidate_refs"),
+                              "exact_evidence_verified": original_risk.get("exact_evidence_verified")}, menu, novel,
+                    )
+                    part = parts[0]
+                    if (not witness or original_risk.get("unquoted_voice_witness") != witness
+                            or len(parts) != 1 or part["delivery"] != DELIVERY_NARRATION or part["speaker"]
+                            or part["source_id"] != req["source_id"] or part["anchor_id"] != req["anchor_id"]
+                            or part["statement"] not in ("", req["statement"])):
+                        raise VoiceCompileError("carrier_refinement_out_of_scope", rid + ".voice_identity")
+                    carrier_rebind_lineage.append({"op": "replace", "fact_id": fact["id"],
+                        "from_ids": [rid], "to_ids": [rid],
+                        "reason": "原文独立短感叹句无闭合引号，逐字保留为旁白，人物发声归因须独立语义复核"})
+            elif any(q["delivery"] in (DELIVERY_SPOKEN, DELIVERY_INNER) for q in parts):
+                raise VoiceCompileError("carrier_refinement_out_of_scope", rid + ".voice_identity")
+            for part in copy.deepcopy(parts):
+                # An explicitly empty narration statement requests exact voice
+                # materialization, not semantic deletion. The previous complete
+                # statement stays in the baseline used for independent review.
+                if part["delivery"] == DELIVERY_NARRATION and not part["statement"].strip():
+                    ref = part["source_id"]
+                    if ref not in menu:
+                        raise VoiceCompileError("carrier_refinement_invalid", part["id"] + ".source_id")
+                    span = Span(*menu[ref])
+                    if not _voice_feasibility(novel, span, DELIVERY_NARRATION, cap)[0]:
+                        raise VoiceCompileError("carrier_refinement_unresolved", part["id"] + ".source_id")
+                    part["statement"] = novel[span.start:span.end]
+                    voice_materializations.append({
+                        "code": "carrier_refinement_exact_voice_materialized",
+                        "requirement_id": part["id"], "source_id": ref,
+                    })
+                out.append(part)
+        fact["requirements"] = out
+    candidate, normalizations = skeleton_close_declared_evidence(candidate, menu)
+    normalizations.extend(voice_materializations)
+    if redundant_keeps:
+        normalizations.append({"code": "carrier_refinement_ignored_redundant_keep", "requirement_ids": redundant_keeps})
+    lineage = validate_skeleton_refinement(before, candidate, risks) + carrier_rebind_lineage
+    catalog = skeleton_selection_catalog(candidate, menu, novel, cap)
+    remaining = skeleton_refinement_risks(candidate, catalog, novel, menu, cap, budget)
+    if any("chapter_voice_budget_infeasible" in row["reasons"] for row in remaining):
+        raise VoiceCompileError("carrier_refinement_unresolved", "chapter_voice_budget")
+    # At least one member of an infeasible component must change, not every
+    # member. Validate the corrected component as a whole and its descendants.
+    joint_targets = set(updates) | {row["requirement_id"] for row in risks
+                     if "joint_candidate_pool_infeasible" in row["reasons"]
+                     or "shares_source_with_unrealizable_requirement" in row["reasons"]} | mandatory
+    for row in remaining:
+        rid = row["requirement_id"]
+        if "joint_candidate_pool_infeasible" in row["reasons"] and (
+            rid in joint_targets or any(rid.startswith(base + ".s") for base in joint_targets)
+        ):
+            raise VoiceCompileError("carrier_refinement_unresolved", rid + ".joint_pool")
+        if (rid in mandatory or any(rid.startswith(base + ".s") for base in mandatory)) and (
+            set(row["reasons"]) & {"no_eligible_individual_source", "long_quote_requires_full_ordered_segments"}
+        ):
+            raise VoiceCompileError("carrier_refinement_unresolved", rid)
+    return candidate, catalog, normalizations, lineage
+
+
+def source_grounded_chapter_roster_additions(candidate, known_characters, menu, novel):
+    """A prior chapter roster is a continuity seed, not a closed universe.
+
+    Only admit new provisional labels literally witnessed within a selected fact
+    of the current novel. This is not an alias merge or speaker attribution;
+    the independent semantic and later identity/physical handoff gates own those.
+    """
+    known = set(known_characters or ())
+    additions = []
+    for name in candidate.get("characters", ()):
+        if name in known or not isinstance(name, str) or not name.strip():
+            continue
+        refs = []
+        for fact in candidate.get("facts", ()):
+            for ref in fact.get("source_ids", ()):
+                if ref in menu and name in novel[slice(*menu[ref])]:
+                    refs.append({"fact_id": fact["id"], "source_id": ref})
+        if refs:
+            additions.append({"code": "chapter_roster_source_grounded_addition", "name": name,
+                              "evidence": refs})
+            known.add(name)
+    return additions
+
+
+def prune_unreferenced_chapter_roster(candidate, known_characters, menu, novel, *,
+                                      allow_narration_mentions=False, address_forms=None):
+    """Normalize provisional roster-only mistakes, never the story itself.
+
+    A literal unused source mention may be pruned by the original rule. A
+    nonliteral label found solely in narrator statements can be pruned only
+    before mandatory independent semantic review of those exact obligations.
+    Unknown/hallucinated roster-only names and any possible actor binding stay
+    for rejection. Every original statement, source and speaker stays intact.
+    """
+    known = set(known_characters or ())
+    structured = json.dumps({k: v for k, v in candidate.items() if k != "characters"}, ensure_ascii=False)
+    selected_sources = [novel[slice(*menu[ref])] for fact in candidate.get("facts", ())
+                        for ref in fact.get("source_ids", ()) if ref in menu]
+    narrative_only = []
+    non_narrative = structured
+    # Fail closed for new/unrecognized structured fields or missing sources.
+    # Ignore only the narrator's statement string, not any other actor field.
+    if (allow_narration_mentions and not _collect_shape_issues(candidate, FACT_SCHEMA["schema"], "stage1")):
+        refs = {ref for fact in candidate["facts"] for ref in fact["source_ids"]}
+        refs.update(q[key] for fact in candidate["facts"] for q in fact["requirements"]
+                    for key in ("source_id", "anchor_id") if q[key])
+        refs.update(v[key] for v in candidate["fatal_victims"]
+                    for key in ("evidence_id", "flashback_evidence_id") if v.get(key))
+        if all(ref in menu and 0 <= menu[ref][0] < menu[ref][1] <= len(novel) for ref in refs):
+            masked = copy.deepcopy({k: v for k, v in candidate.items() if k != "characters"})
+            for fact in masked["facts"]:
+                for req in fact["requirements"]:
+                    if req["delivery"] == DELIVERY_NARRATION and not req["speaker"]:
+                        narrative_only.append((req["id"], req["statement"]))
+                        req["statement"] = ""
+            non_narrative = json.dumps(masked, ensure_ascii=False)
+    aliases = json.dumps(address_forms or {}, ensure_ascii=False)
+    notes = []
+    kept = []
+    for name in candidate.get("characters", ()):
+        if (isinstance(name, str) and name.strip() and name not in known and name in novel
+                and name not in structured and not any(name in text for text in selected_sources)):
+            notes.append({"code": "chapter_roster_unused_source_mention_pruned", "name": name})
+            continue
+        if (isinstance(name, str) and name.strip() and name not in known
+                and name not in novel and name not in non_narrative and name not in aliases):
+            review_ids = sorted({rid for rid, text in narrative_only if name in text and rid})
+            if review_ids:
+                notes.append({"code": "chapter_roster_narration_only_mention_pruned", "name": name,
+                              "requirement_ids": review_ids})
+                continue
+        kept.append(name)
+    if not notes:
+        return candidate, []
+    result = copy.deepcopy(candidate)
+    result["characters"] = kept
+    return result, notes
+
+
+def skeleton_declared_roster(skeleton):
+    """Add only names explicitly declared by skeleton voice requirements.
+
+    Does not infer a speaker or approve attribution; ordinary canonical-roster
+    and independent semantic checks remain authoritative after source selection.
+    """
+    out = copy.deepcopy(skeleton)
+    missing = {}
+    declared = set(out["characters"])
+    for fact in out["facts"]:
+        for req in fact["requirements"]:
+            if req["delivery"] not in (DELIVERY_SPOKEN, DELIVERY_INNER):
+                continue
+            name = req["speaker"]
+            if name not in declared and name.strip():
+                missing.setdefault(name, []).append(req["id"])
+    out["characters"].extend(missing)
+    return out, [{"code": "skeleton_declared_roster_added", "speaker": name,
+                  "requirement_ids": ids} for name, ids in missing.items()]
+
+
+def prior_reviewed_fatal_sources(replan_feedback, novel):
+    """Explicit same-revision repair input; it does not approve the new plan."""
+    digest = hashlib.sha256(novel.encode()).hexdigest()
+    candidates = []
+    for item in replan_feedback or ():
+        packet = item.get("prior_reviewed_fatal_evidence") if isinstance(item, dict) else None
+        if (isinstance(packet, dict) and packet.get("source_sha256") == digest
+                and isinstance(packet.get("review_call_id"), str) and packet["review_call_id"].strip()
+                and isinstance(packet.get("records"), list)):
+            candidates.append(packet)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def skeleton_close_declared_evidence(skeleton, menu, *, prior_fatal_sources=None):
+    """Close redundant declarations *before* any semantic approval or lock.
+
+    Each added parent source is exactly an already-declared requirement source,
+    not inferred or selected by the program; the independent review still
+    judges whether that evidence actually supports the claim.
+    """
+    from step01_script_gen import plan_voice_revision as pvr
+    _shape(skeleton, FACT_SCHEMA["schema"], "carrier_skeleton")
+    if not pvr.is_valid_stage1_structure(skeleton):
+        raise VoiceCompileError("carrier_skeleton_invalid", "carrier_skeleton")
+    out, notes = skeleton_declared_roster(skeleton)
+    for fact in out["facts"]:
+        if any(ref not in menu for ref in fact["source_ids"]):
+            raise VoiceCompileError("carrier_skeleton_invalid", f"facts[{fact['id']}].source_ids: unknown ref")
+        for req in fact["requirements"]:
+            ref = req["source_id"]
+            if ref not in menu:
+                raise VoiceCompileError("carrier_skeleton_invalid", f"{req['id']}.source_id: unknown ref {ref}")
+            span = Span(*menu[ref])
+            if not any(Span(*menu[src]).contains(span) for src in fact["source_ids"]):
+                fact["source_ids"].append(ref)
+                notes.append({"code": "skeleton_declared_fact_source_added", "fact_id": fact["id"],
+                              "requirement_id": req["id"], "source_id": ref})
+    facts_by_id = {fact["id"]: fact for fact in out["facts"]}
+    event_ids = {event["id"] for event in out["events"]}
+    seen_victims = set()
+    for index, victim in enumerate(out["fatal_victims"]):
+        name, event = victim["name"], victim["event_id"]
+        if not name.strip() or name in seen_victims or event not in event_ids:
+            raise VoiceCompileError("carrier_skeleton_invalid", f"fatal_victims[{index}].name/event_id")
+        seen_victims.add(name)
+        ref = victim["evidence_id"]
+        old_fact = facts_by_id.get(ref)
+        # A common model slip is to put an owning fact ID where the exact
+        # source ref is required. Only an explicit reviewed same-revision
+        # prior record can recover it; never choose a death source from text
+        # similarity, never add a victim or change its event.
+        if ref not in menu and old_fact and old_fact["event_id"] == event and prior_fatal_sources:
+            matches = [row for row in prior_fatal_sources["records"] if isinstance(row, dict)
+                       and row.get("name") == name and row.get("event_id") == event]
+            if len(matches) == 1:
+                prev = matches[0]
+                exact_ref = prev.get("evidence_id")
+                fb_ref = prev.get("flashback_evidence_id") or ""
+                current_fb = victim["flashback_evidence_id"]
+                if (isinstance(exact_ref, str) and exact_ref in menu and exact_ref in old_fact["source_ids"]
+                        and isinstance(fb_ref, str)
+                        and (not fb_ref or fb_ref in menu and fb_ref in old_fact["source_ids"])
+                        and (not current_fb or current_fb == fb_ref)):
+                    victim["evidence_id"] = exact_ref
+                    if not current_fb:
+                        victim["flashback_evidence_id"] = fb_ref
+                    notes.append({"code": "carrier_skeleton_prior_reviewed_fatal_source_rebound",
+                                  "name": name, "event_id": event, "invalid_fact_ref": ref,
+                                  "evidence_id": exact_ref, "flashback_evidence_id": victim["flashback_evidence_id"],
+                                  "prior_review_call_id": prior_fatal_sources["review_call_id"],
+                                  "semantic_approval": False})
+        if not victim["evidence_id"] or victim["evidence_id"] not in menu:
+            raise VoiceCompileError("carrier_skeleton_invalid", f"fatal_victims[{index}].evidence_id: unknown source {ref}")
+        if victim["flashback_evidence_id"] and victim["flashback_evidence_id"] not in menu:
+            raise VoiceCompileError("carrier_skeleton_invalid", f"fatal_victims[{index}].flashback_evidence_id")
+    return out, notes
+
+
+def apply_skeleton_source_selection(skeleton, selection, catalog, menu):
+    """Merge only source fields; protect all identities, carriers and statements."""
+    _shape(selection, SOURCE_SELECTION_SCHEMA["schema"], "source_selection")
+    rows = {item["requirement_id"]: item for item in catalog}
+    selected = {}
+    for item in selection["selections"]:
+        rid = item["requirement_id"]
+        if rid not in rows or rid in selected:
+            raise VoiceCompileError("source_selection_invalid", rid)
+        spec = rows[rid]
+        ref, anc = item["source_id"], item["anchor_id"]
+        eligible = {pair[0] for pair in spec["candidates"]}
+        if not eligible:
+            if ref or anc:
+                raise VoiceCompileError("source_selection_invalid", rid)
+        elif (ref not in eligible or (anc and (
+                anc not in menu or not Span(*menu[ref]).contains(Span(*menu[anc]))))
+                or (spec["anchor_id"] and anc != spec["anchor_id"])):
+            raise VoiceCompileError("source_selection_invalid", rid)
+        selected[rid] = item
+    if set(selected) != set(rows):
+        raise VoiceCompileError("source_selection_invalid", "coverage")
+    out = copy.deepcopy(skeleton)
+    for fact in out["facts"]:
+        for req in fact["requirements"]:
+            item = selected.get(req["id"])
+            if item and item["source_id"]:
+                req.update(source_id=item["source_id"], anchor_id=item["anchor_id"])
+    return out
+
+
+def skeleton_mechanical_candidate(skeleton, catalog, menu, novel, cap, budget):
+    """Construct and strictly diagnose a current-pool witness, never a semantic lock."""
+    joint = skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget)
+    assignment = joint["chapter_mechanical_assignment"]
+    if not assignment or not joint["chapter_within_voice_budget"]:
+        return None, joint
+    for picks in (joint.get("chapter_preferred_assignment") or assignment, assignment):
+        payload = {"selections": [
+            {"requirement_id": row["requirement_id"], "source_id": picks[row["requirement_id"]],
+             "anchor_id": row["anchor_id"]}
+            for row in catalog
+        ]}
+        candidate = apply_skeleton_source_selection(skeleton, payload, catalog, menu)
+        diag = diagnose_stage1(candidate, novel, menu, cap, budget)
+        if not diag["problems"] and diag.get("prepared") is not None:
+            return candidate, joint
+    return None, joint
+
+
+def propose_skeleton_fact_partition(skeleton, catalog, menu, novel, cap, budget):
+    """One provisional, source-ordered partition, never a semantic approval.
+
+    Only an exhaustively impossible joint pool can trigger this. A later
+    requirement/source group must lie wholly inside ONE other existing event's
+    independently established source envelope. No event is moved or merged;
+    IDs, exact requirements, speakers, all original sources and claim clauses
+    are preserved. The independent reviewer must explicitly approve the split.
+    """
+    joint = skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget)
+    bad_ids = {rid for component in joint["components"]
+               if component["status"] == "no_assignment_in_pool"
+               for rid in component["requirement_ids"]}
+    if not bad_ids:
+        return None, []
+    facts = skeleton["facts"]
+    events = skeleton["events"]
+    ranks = {event["id"]: i for i, event in enumerate(events)}
+    death_refs = {ref for death in skeleton.get("fatal_victims", [])
+                  for ref in (death.get("evidence_id"), death.get("flashback_evidence_id")) if ref in menu}
+    candidates = []
+    for fact in facts:
+        origin = fact["event_id"]
+        refs = fact["source_ids"]
+        reqs = fact["requirements"]
+        if (not set(refs) <= menu.keys() or not any(row["id"] in bad_ids for row in reqs)
+                or any(_span_overlaps(Span(*menu[ref]), Span(*menu[death])) for ref in refs for death in death_refs)):
+            continue
+        # Preserve exact authored claim clauses: no keyword-driven rewriting.
+        # A more complex claim requires the author to repartition it explicitly.
+        clauses = fact["claim"].split("；")
+        if len(clauses) != 2 or not all(part.strip() for part in clauses):
+            continue
+        envelopes = {}
+        for other in facts:
+            if other is fact:
+                continue
+            for ref in other["source_ids"]:
+                if ref in menu:
+                    envelopes.setdefault(other["event_id"], []).append(menu[ref])
+        if origin not in envelopes:
+            continue
+        later_starts = [a for eid, spans in envelopes.items() if ranks[eid] > ranks[origin] for a, _ in spans]
+        if not later_starts:
+            continue
+        first_later = min(later_starts)
+        early = [ref for ref in refs if menu[ref][1] <= first_later]
+        late = [ref for ref in refs if ref not in early]
+        if not early or not late:
+            continue
+        destinations = [eid for eid, spans in envelopes.items() if ranks[eid] > ranks[origin] + 1
+                        and all(min(a for a, _ in spans) <= menu[ref][0]
+                                and menu[ref][1] <= max(b for _, b in spans) for ref in late)]
+        if len(destinations) != 1:
+            continue
+        dest = destinations[0]
+        # No ambiguous overlap with any intervening event's evidence.
+        if any(_span_overlaps(Span(*menu[ref]), Span(*span))
+               for ref in late for eid, spans in envelopes.items() if eid != dest for span in spans):
+            continue
+        groups = [[], []]
+        for row in reqs:
+            row_refs = {row["source_id"], row.get("anchor_id") or row["source_id"]}
+            owners = [i for i, group in enumerate((early, late)) if row_refs <= set(group)]
+            if len(owners) != 1:
+                break
+            groups[owners[0]].append(row)
+        else:
+            if not all(groups) or not any(row["id"] in bad_ids for row in groups[1]):
+                continue
+            new_id = fact["id"] + ".s1"
+            if any(other["id"] == new_id for other in facts):
+                continue
+            out = copy.deepcopy(skeleton)
+            old = next(row for row in out["facts"] if row["id"] == fact["id"])
+            old.update(claim=clauses[0], source_ids=early, requirements=copy.deepcopy(groups[0]))
+            new = {"id": new_id, "event_id": dest, "claim": clauses[1],
+                   "source_ids": late, "requirements": copy.deepcopy(groups[1])}
+            insert = next((i for i, row in enumerate(out["facts"])
+                           if ranks[row["event_id"]] > ranks[dest] or
+                           (row["event_id"] == dest and min(menu[ref][0] for ref in row["source_ids"]) > min(menu[ref][0] for ref in late))), len(out["facts"]))
+            out["facts"].insert(insert, new)
+            new_catalog = skeleton_selection_catalog(out, menu, novel, cap)
+            new_joint = skeleton_joint_selection_catalog(out, new_catalog, menu, novel, cap, budget)
+            new_bad = {rid for comp in new_joint["components"] if comp["status"] == "no_assignment_in_pool"
+                       for rid in comp["requirement_ids"]}
+            if not new_bad < bad_ids or any(row["id"] in new_bad for row in groups[1]):
+                continue
+            candidates.append((out, {"op": "fact_partition_candidate", "from_id": fact["id"],
+                "to_ids": [fact["id"], new_id], "from_event_id": origin, "to_event_id": dest,
+                "before_fact": copy.deepcopy(fact), "after_facts": [copy.deepcopy(old), copy.deepcopy(new)],
+                "left_source_spans": [list(menu[ref]) for ref in early],
+                "right_source_spans": [list(menu[ref]) for ref in late],
+                "resolved_joint_requirement_ids": sorted(bad_ids - new_bad), "semantic_approval": False}))
+    if len(candidates) != 1:
+        return None, []
+    candidate, record = candidates[0]
+    return candidate, [record]
+
+
+def propose_skeleton_adjacent_event_merge(skeleton, catalog, menu, novel, cap, budget):
+    """A single unapproved adjacent coalescence, with full strict witness.
+
+    Only an exhaustively failed component spanning two ordinary adjacent
+    events with genuinely interleaving source spans is eligible. The model
+    must independently approve the preserved storyline/function; no source,
+    statement, speaker, fact content or protected death binding changes.
+    """
+    joint = skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget)
+    events = skeleton.get("events") or []
+    event_rank = {e["id"]: i for i, e in enumerate(events)}
+    event_of = {q["id"]: f["event_id"] for f in skeleton["facts"] for q in f["requirements"]}
+    candidates = set()
+    for component in joint["components"]:
+        if component["status"] != "no_assignment_in_pool":
+            continue
+        involved = sorted({event_of[rid] for rid in component["requirement_ids"]},
+                          key=lambda e: event_rank[e])
+        if len(involved) == 2 and event_rank[involved[1]] == event_rank[involved[0]] + 1:
+            candidates.add(tuple(involved))
+    if len(candidates) != 1:
+        return None, []
+    left_id, right_id = next(iter(candidates))
+    left, right = events[event_rank[left_id]], events[event_rank[right_id]]
+    ordinary = {"铺垫", "推进", "main", "setup", "progress", "mainline", "引入"}
+    border_markers = ("回忆", "倒叙", "闪回", "过去", "从前", "翌日", "次日", "多年后",
+                      "同时", "另一边", "另一处", "死亡", "复活", "身份揭晓", "揭穿", "高潮")
+    if (left["kind"] not in ordinary or right["kind"] not in ordinary
+            or any(marker in left["summary"] or marker in right["summary"] for marker in border_markers)
+            or any(fv["event_id"] in (left_id, right_id) for fv in skeleton.get("fatal_victims") or [])):
+        return None, []
+    sources = {
+        eid: sorted({ref for f in skeleton["facts"] if f["event_id"] == eid for ref in f["source_ids"]},
+                    key=lambda ref: menu[ref])
+        for eid in (left_id, right_id)
+    }
+    # Require actual positions A before B before A, not just numeric menu IDs
+    # or a same-span coincidence. Event semantic compatibility remains a
+    # separate explicit model review of the before/after record.
+    left_positions = {menu[ref][0] for ref in sources[left_id]}
+    right_positions = {menu[ref][0] for ref in sources[right_id]}
+    if (not left_positions or not right_positions or
+            not any(min(left_positions) < pos < max(left_positions) for pos in right_positions)):
+        return None, []
+    out = copy.deepcopy(skeleton)
+    merged = out["events"][event_rank[left_id]]
+    merged["summary"] = left["summary"] + "；" + right["summary"]
+    merged["kind"] = left["kind"] if left["kind"] == right["kind"] else left["kind"] + " / " + right["kind"]
+    out["events"].pop(event_rank[right_id])
+    remapped = []
+    for fact in out["facts"]:
+        if fact["event_id"] == right_id:
+            remapped.append(fact["id"])
+            fact["event_id"] = left_id
+    updated_catalog = skeleton_selection_catalog(out, menu, novel, cap)
+    witness, proof = skeleton_mechanical_candidate(out, updated_catalog, menu, novel, cap, budget)
+    if witness is None:
+        return None, []
+    return out, [{
+        "op": "event_merge_candidate", "from_ids": [left_id, right_id], "to_ids": [left_id],
+        "before_events": [copy.deepcopy(left), copy.deepcopy(right)], "after_event": copy.deepcopy(merged),
+        "remapped_fact_ids": remapped,
+        "left_source_spans": [list(menu[ref]) for ref in sources[left_id]],
+        "right_source_spans": [list(menu[ref]) for ref in sources[right_id]],
+        "reason": "相邻事件原文位置交错，原候选组合穷尽无解；仅合并结构，保留剧情及全部原始义务",
+        "mechanical_estimate_sec": proof["chapter_estimate_sec"], "semantic_approval": False,
+    }]
+
+
+def apply_or_repair_skeleton_source_selection(skeleton, selection, catalog, menu, novel, cap, budget):
+    """Reject malformed selections, recover only a known over-broad provisional narration.
+
+    The rejected real response is not an accepted selection. For complete,
+    otherwise legal response envelopes that repeat a declared but ineligible
+    narration source, use a strictly proved assignment from the same current
+    pools. Every program-changed narration still requires semantic review.
+    """
+    try:
+        return apply_skeleton_source_selection(skeleton, selection, catalog, menu), []
+    except VoiceCompileError as original:
+        _shape(selection, SOURCE_SELECTION_SCHEMA["schema"], "source_selection")
+        rows = {row["requirement_id"]: row for row in catalog}
+        items = selection["selections"]
+        ids = [item["requirement_id"] for item in items]
+        if len(ids) != len(set(ids)) or set(ids) != set(rows):
+            raise original
+        invalid = set()
+        for item in items:
+            rid, ref, anc = item["requirement_id"], item["source_id"], item["anchor_id"]
+            row = rows[rid]
+            eligible = {pair[0] for pair in row["candidates"]}
+            if not eligible:
+                raise original
+            if ref not in eligible:
+                if (row["delivery"] != DELIVERY_NARRATION or ref != row["evidence_id"]
+                        or ref not in menu or anc != row["anchor_id"]):
+                    raise original
+                invalid.add(rid)
+            elif ((anc and (anc not in menu or not Span(*menu[ref]).contains(Span(*menu[anc]))))
+                  or (row["anchor_id"] and anc != row["anchor_id"])):
+                raise original
+        if not invalid:
+            raise original
+        witness, _joint = skeleton_mechanical_candidate(skeleton, catalog, menu, novel, cap, budget)
+        if witness is None:
+            raise original
+        picks = {q["id"]: q for fact in witness["facts"] for q in fact["requirements"]}
+        for targets in (invalid, set(rows)):
+            repaired = copy.deepcopy(selection)
+            notes = []
+            for item in repaired["selections"]:
+                rid = item["requirement_id"]
+                if rid not in targets:
+                    continue
+                picked = picks[rid]
+                ref, anc = picked["source_id"], picked["anchor_id"]
+                if (ref, anc) == (item["source_id"], item["anchor_id"]):
+                    continue
+                notes.append({"code": "skeleton_invalid_provisional_source_reselect", "requirement_id": rid,
+                              "delivery": rows[rid]["delivery"], "before_source_id": item["source_id"],
+                              "before_anchor_id": item["anchor_id"], "source_id": ref, "anchor_id": anc,
+                              "semantic_approval": False})
+                item.update(source_id=ref, anchor_id=anc)
+            candidate = apply_skeleton_source_selection(skeleton, repaired, catalog, menu)
+            diag = diagnose_stage1(candidate, novel, menu, cap, budget)
+            if notes and not diag["problems"] and diag.get("prepared") is not None:
+                return candidate, notes
+        raise original
+
+
+def _protect_prior_reviewed_source_catalog(selected, catalog, menu, novel, replan_feedback):
+    """Do not programmatically reintroduce an exact prior semantic omission.
+
+    A source lock only narrows the auto-reselection pool when the same current
+    obligation and its selected original excerpt match a prior review receipt.
+    It is never a semantic approval, a new obligation, or an authorization to
+    modify the model's selection.
+    """
+    if not replan_feedback:
+        return catalog
+    digest = hashlib.sha256(novel.encode("utf8")).hexdigest()
+    locks = {}
+    for item in replan_feedback:
+        if not isinstance(item, dict):
+            continue
+        proof = item.get("source_protection")
+        if not isinstance(proof, dict) or proof.get("chapter_source_sha256") != digest:
+            continue
+        statement, excerpt = proof.get("statement"), proof.get("source_excerpt")
+        if not (isinstance(statement, str) and norm_carrier_text(statement)
+                and isinstance(excerpt, str) and excerpt and excerpt in novel):
+            continue
+        locks.setdefault(norm_carrier_text(statement), []).append(excerpt)
+    if not locks:
+        return catalog
+    reqs = {q["id"]: q for fact in selected["facts"] for q in fact["requirements"]}
+    out = copy.deepcopy(catalog)
+    for row in out:
+        req = reqs.get(row["requirement_id"], {})
+        if req.get("delivery") != DELIVERY_NARRATION or req.get("source_id") not in menu:
+            continue
+        original = novel[slice(*menu[req["source_id"]])]
+        excerpts = [text for text in locks.get(norm_carrier_text(req.get("statement") or ""), ())
+                    if text in original]
+        if excerpts:
+            row["candidates"] = [pair for pair in row["candidates"]
+                                 if all(text in novel[slice(*menu[pair[0]])] for text in excerpts)]
+    return out
+
+
+def repair_skeleton_combined_selection(skeleton, selected, catalog, menu, novel, cap, budget, *,
+                                       replan_feedback=None):
+    """Reselect mechanically invalid combinations on the *unapproved* draft.
+
+    Only compiler-proved pool assignments are eligible. Preserve all semantic
+    statements, ownership, speakers and explicit skeleton anchors. Every
+    program-changed narration must receive independent proof before lock.
+    """
+    original_diag = diagnose_stage1(selected, novel, menu, cap, budget)
+    problems = original_diag["problems"]
+    if not problems or {row["code"] for row in problems} - {
+        "voice_unrepresentable", "voice_source_conflict", "stage1_voice_event_order_conflict",
+        "voice_budget_over", "voice_budget_overflow", "voice_budget_exceeded",
+        # A shorter legal source assignment can also satisfy the exact mount floor.
+        "stage1_episode_capacity_overflow",
+    }:
+        return selected, []
+    eligible_catalog = _protect_prior_reviewed_source_catalog(selected, catalog, menu, novel, replan_feedback)
+    witness, joint = skeleton_mechanical_candidate(skeleton, eligible_catalog, menu, novel, cap, budget)
+    if witness is None:
+        return selected, []
+    target_ids = {rid for row in problems for rid in (row.get("target_refs") or {}).get("requirement_ids", ())}
+    implicated = {
+        rid for component in joint["components"]
+        if set(component["requirement_ids"]) & target_ids for rid in component["requirement_ids"]
+    }
+    picks = {q["id"]: q for fact in witness["facts"] for q in fact["requirements"]}
+    for targets in (implicated, set(joint["chapter_mechanical_assignment"])):
+        if not targets:
+            continue
+        trial = copy.deepcopy(selected)
+        changed = []
+        for fact in trial["facts"]:
+            for req in fact["requirements"]:
+                rid = req["id"]
+                if rid not in targets:
+                    continue
+                source, anchor = picks[rid]["source_id"], picks[rid]["anchor_id"]
+                if (req["source_id"], req["anchor_id"]) == (source, anchor):
+                    continue
+                changed.append({
+                    "code": "skeleton_mechanical_reselect", "requirement_id": rid,
+                    "delivery": req["delivery"], "before_source_id": req["source_id"],
+                    "before_anchor_id": req["anchor_id"], "source_id": source, "anchor_id": anchor,
+                    "semantic_approval": False,
+                })
+                req.update(source_id=source, anchor_id=anchor)
+        if not changed:
+            continue
+        diag = diagnose_stage1(trial, novel, menu, cap, budget)
+        if not diag["problems"] and diag.get("prepared") is not None:
+            return trial, changed
+    return selected, []
+
+
+def source_reselection_review_ids(candidate, program_ids):
+    return {
+        q["id"] for fact in candidate.get("facts", []) for q in fact.get("requirements", [])
+        if isinstance(q, dict) and q.get("delivery") == DELIVERY_NARRATION
+        and (q["id"] in program_ids or any(q["id"].startswith(rid + ".s") for rid in program_ids))
+    } if isinstance(candidate, dict) else set()
+
+
+def provisional_selection_proposals(
+    data, problems, menu, novel, cap, budget, *,
+    target_req_ids, provisional_req_ids, semantic_review_enabled, strict_options,
+):
+    """Advisory pre-lock sibling reuse; never changes strict solver or its floor.
+
+    Non-verbatim proposals are not completeness witnesses.  The actual model
+    must submit a full authorized patch, followed by independent semantic proof.
+    """
+    from step01_script_gen import plan_voice_revision as pvr
+
+    if (not planb_cross_shot_enabled() or not semantic_review_enabled
+            or pvr.stage1_contract_version(data) != "v2.1"):
+        return []
+    targets = set(target_req_ids or ()) & set(provisional_req_ids or ())
+    if not targets:
+        return []
+    problems = pvr.blocking_problems(problems)
+    scope = pvr.localize_baseline_scope(data, problems)
+    permissions = pvr.compute_target_permissions(problems, data)
+    ops = sorted({str(op) for problem in problems
+                  for op in (problem.get("legal_actions") or {}).get("allowed_ops", ())})
+    facts = {}
+    reqs = {}
+    for fact in _seq(data.get("facts")):
+        for req in _seq(fact.get("requirements")):
+            rid = str(req.get("id") or "")
+            facts[rid] = fact
+            reqs[rid] = req
+    components = build_selection_components(data, menu, novel, cap)
+    by_rid = {rid: comp for comp in components for rid in comp["requirement_ids"]}
+    strict_available = {item["component_id"] for item in strict_options or ()
+                        if item.get("authorized_complete_examples")}
+    baseline_diag = diagnose_stage1(data, novel, menu, cap, budget)
+    baseline_signatures = pvr.problem_signature_set(baseline_diag["problems"])
+    proposals = []
+    tried = set()
+    max_probes = 16
+    for problem in baseline_diag["problems"]:
+        if problem.get("code") != "voice_unrepresentable":
+            continue
+        group = (problem.get("target_refs") or {}).get("requirement_ids") or ()
+        for rid in group:
+            req = reqs.get(rid) or {}
+            comp = by_rid.get(rid)
+            fact = facts.get(rid) or {}
+            if (rid not in targets or not comp or comp["component_id"] in strict_available
+                    or req.get("delivery") != DELIVERY_NARRATION
+                    or str(req.get("anchor_id") or "").strip()
+                    or not {"source_id", "anchor_id"} <= set(permissions.get(rid, {}).get("fields", ()))):
+                continue
+            current_ref = req.get("source_id")
+            if current_ref not in menu:
+                continue
+            src_span = Span(*menu[current_ref])
+            for sibling in group:
+                if sibling == rid or facts.get(sibling) is not fact:
+                    continue
+                other = reqs[sibling]
+                alternative = other.get("source_id")
+                if (other.get("delivery"), other.get("speaker")) != (req.get("delivery"), req.get("speaker")):
+                    continue
+                if (alternative == current_ref or alternative not in menu
+                        or alternative not in (fact.get("source_ids") or ())):
+                    continue
+                alt_span = Span(*menu[alternative])
+                if not _span_overlaps(src_span, alt_span) or (rid, alternative) in tried:
+                    continue
+                # Do not move a known verbatim occurrence to a different piece
+                # of text. For paraphrases, only the reviewer can decide fidelity.
+                exact = pvr.statement_evidence_spans(novel, req.get("statement"), limit=len(novel) + 1)
+                in_current = [sp for sp in exact if src_span.contains(sp)]
+                if in_current and not all(alt_span.contains(sp) for sp in in_current):
+                    continue
+                if exact and not in_current:
+                    continue
+                if len(tried) >= max_probes:
+                    return proposals
+                tried.add((rid, alternative))
+                patch = {"replace_facts": [], "replace_voice_picks": [],
+                         "update_characters": [], "update_fatal_victims": [], "patch_requirements": [{
+                    "fact_id": fact["id"], "requirement_id": rid,
+                    "statement": req["statement"], "delivery": req["delivery"],
+                    "speaker": req["speaker"], "source_id": alternative, "anchor_id": alternative,
+                }]}
+                try:
+                    applied = pvr.apply_local_patch(
+                        data, patch, affected_fact_ids=scope["affected_fact_ids"],
+                        protected_fact_ids=scope["protected_fact_ids"],
+                        protected_req_ids=scope["protected_req_ids"],
+                        target_req_ids=target_req_ids, target_permissions=permissions,
+                        allowed_ops=ops, fact_permissions=pvr.compute_fact_permissions(problems, data),
+                        menu=menu, novel=novel,
+                    )
+                except pvr.LocalRevisionError:
+                    continue
+                clone_diag = diagnose_stage1(applied["stage1"], novel, menu, cap, budget)
+                clone_signatures = pvr.problem_signature_set(clone_diag["problems"])
+                if (clone_signatures - baseline_signatures
+                        or pvr.problem_signature(problem) in clone_signatures):
+                    continue
+                # One exact mechanical repair witness; never imply chapter
+                # admission. The remaining groups and semantics may still fail.
+                proposals.append({
+                    "component_id": comp["component_id"],
+                    "requirement_id": rid, "fact_id": fact["id"],
+                    "old_source_id": current_ref, "proposed_source_id": alternative,
+                    "proposed_anchor_id": alternative, "fixed_sibling_id": sibling,
+                    "evidence_kind": "verbatim_occurrence_preserved" if in_current else "overlapping_sibling_paraphrase",
+                    "local_group_resolved": True, "content_complete": False,
+                    "requires_semantic_review": True,
+                    "remaining_mechanical_problems": len(clone_diag["problems"]),
+                    "chapter_voice_estimate_sec": clone_diag["coverage"]["budget_watermark"].get("selected_total_sec"),
+                })
+                if len(proposals) >= 4:
+                    return proposals
+                if len(tried) >= max_probes:
+                    return proposals
+            if len(tried) >= max_probes:
+                return proposals
+    return proposals
 
 
 def preflight_stage1(

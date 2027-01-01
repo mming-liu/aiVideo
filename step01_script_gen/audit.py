@@ -231,6 +231,9 @@ _DIRECTOR_STATE_RULE = (
     "区分真正离场、暂时不入画和随载具移动：明示离场才改变人物在场状态；"
     "车身在外部移动不把仍在车内的角色写到道路，也不代表外景能看见车内座位。"
     "不要把未完成意图、合法画外、只改姿态、机位切换或闪回独立初态当成必有状态变化；"
+    "有 spatial_continuity.director_timeline_context 时，habitual_illustration 是原文惯常情形的独立示意，"
+    "不等于当前事件或特定历史回忆；核对整段 enter/inside/return 与真实当前状态恢复，不用示意状态污染当前账本。"
+    "有已审核切换后的明确位置时，仍核对原文是否要求实际移动或入场动作，不因人物首次入画而虚构入场。"
     "列表是支撑合同比较，不是观众已经看见或听见的证据。"
 )
 
@@ -280,7 +283,7 @@ def _compact_audit_shot(shot: dict, *, director: bool = True) -> dict:
 
 
 def _audit_spatial_registry(script: dict) -> dict:
-    registry = {key: script[key] for key in ("spatial_contract", "scene_objects")
+    registry = {key: script[key] for key in ("spatial_contract", "scene_objects", "director_source_placement_review")
                 if isinstance(script.get(key), dict)}
     # A repaired reference is not reviewable without its physical instance.
     # Reuse the shared-register scope guard; name-only legacy lists are not a binding.
@@ -367,6 +370,15 @@ _DIRECTOR_PLACEMENT_CONDITION_RULE = (
     '目标空间和区域必须来自原文或已冻结的计划及当前空间登记；entity_id 用道具 ID。'
     'watch_frames 必须与该镜 repair_targets 指定的全部账本帧一致且包含问题所在帧。'
     '涉及动作过程、接触、可见性或观众理解的阻断不能用位置终态代替。'
+    '仅当 PROP_CONTINUITY 的唯一缺陷是视觉动作与已正确的持物账本矛盾、且应该纠正文字而非物理状态时，'
+    '可用 closure_condition={version:1,kind:"prop_action_visual_reaudited",expected:{action_actor,holder,prop_ids,forbidden_excerpts},watch_frames:["ff","lf"]}。'
+    'action_actor 为实际错误动作执行者全名，holder 为真实账本道具持有人全名，prop_ids 为精确持物ID；'
+    'forbidden_excerpts 逐字列出旧视觉稿错误动作短句并包含 evidence，repair_targets 必须精确覆盖全部旧错误视觉字段。'
+    '真实独立复核同义错误和全部物理账本，不得将错误置物、佩戴或持有人变化用此条件遮盖。'
+    '单镜同一道具仅缺少实际佩戴关系、原文确定佩戴者时，'
+    '用 closure_condition={version:1,kind:"prop_worn",expected:{worn_by:"角色全名"},watch_frames:["ff","kf0","lf"]}。'
+    '必须引用 frame_prop_states 的精确道具 ID/帧账本字段作为修复目标，不能仅修描述。'
+    'watch_frames 连续期间禁止脱落或换佩戴人；需要取下/遗失动作、跨镜事实或观众理解时仍须完整复核。'
 )
 
 

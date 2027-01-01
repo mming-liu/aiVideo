@@ -288,15 +288,21 @@ def test_p0_2_resolve_prop_blocks_rejected_digest_and_corrupt(tmp_path, monkeypa
     _png(prop_path, (40, 50, 60))
 
     # 1) 驳回 sidecar → 解析拒绝
-    write_sidecar(prop_path, QcResult(
+    rejected = QcResult(
         has_hallucination=True,
         issues=[QcIssue(category="extra_person", description="多余人物", severity="critical")],
-        ok=True))
+        ok=True)
+    write_sidecar(prop_path, rejected)
+    stale = bank.resolve_prop(ident, style="gufeng")
+    assert stale["ok"] is False and stale["reason"] == "frame_qc_rule_version_mismatch"
+    shot = asset_gen._build_asset_qc_shot(ident, "匿名外观", asset_kind="prop")
+    meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=prop_path)
+    write_sidecar(prop_path, rejected, frame_meta=meta)
     res = bank.resolve_prop(ident, style="gufeng")
     assert res["ok"] is False and res["reason"] == "qc_rejected"
 
     # 2) 有效 qc_passed，但登记摘要被篡改/文件被替换 → 拒绝
-    write_sidecar(prop_path, QcResult(has_hallucination=False, issues=[], ok=True))
+    write_sidecar(prop_path, QcResult(has_hallucination=False, issues=[], ok=True), frame_meta=meta)
     bank.set_asset(ident, {"path": str(prop_path), "description": "匿名"},
                    source="generated", style="gufeng")
     assert bank.resolve_prop(ident, style="gufeng")["ok"] is True

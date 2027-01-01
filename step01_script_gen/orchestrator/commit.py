@@ -2128,6 +2128,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _tracked_unclosed.pop(_g1_key, None)
                 continue
             if _g1_key in _now_ids_g1:
+                _g1_entry.pop("attire_witness", None)
                 # 本轮仍复报：保留追踪（首报基线不覆写），由 blocking 清单负责；
                 # 仅刷新"上一轮快照"供后续 flaky 判定（整镜自上一轮起未再改）。
                 _g1_entry["last_script"] = (
@@ -2159,7 +2160,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 audit_verified_shots=_audit_verified_shots,
             )
             if _g1_still and director_repair is not None and _contracts_ok and _now_det_checked:
-                _proof = _mrc._physical_g1(_g1_entry, script, audit, director_repair, _audit_verified_shots)
+                from step01_script_gen.director_attire_closure import verify_closure as _attire_closure
+                _proof = _attire_closure(_g1_entry, script, audit, director_repair, _audit_verified_shots)
+                if not _proof:
+                    _proof = _mrc._physical_g1(_g1_entry, script, audit, director_repair, _audit_verified_shots)
                 if _proof:
                     _g1_proofs.append(_proof)
                     _g1_still = []
@@ -2319,6 +2323,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 "first_seen_attempt": _attempt,
                 "source_revision": compute_script_revision(script) if director_repair is not None else None,
             }
+            if director_repair is not None:
+                from step01_script_gen.director_attire_closure import bind_baseline as _bind_attire
+                _bind_attire(_tracked_unclosed[_new_key], script, _physical_input,
+                             director_repair, _audit_verified_shots)
         # G1 的独立关闭依据基线：本轮（修复前）确定性质量门的 blocking 身份，
         # 以及检查是否真的跑完。下一轮审计若对同一 (镜头, family) 沉默，
         # 只有"确定性检查由报出转为干净"才算有依据关闭。

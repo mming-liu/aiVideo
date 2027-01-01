@@ -6,8 +6,9 @@ two-endpoint contract; the chapter entry adds a typed clock and timeline lanes.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from math import isfinite
+from enum import Enum
 
 from shared.spatial_contract import SPACE_KINDS
 
@@ -102,11 +103,20 @@ class Location:
         return f"{self.space_id}:{self.region_id}"
 
 
+class ActorUnestablished(Enum):
+    """A physical position not yet observed; not proof of absence."""
+    STATE = "unestablished"
+
+
+UNESTABLISHED = ActorUnestablished.STATE
+
+
 @dataclass(frozen=True)
 class Prop:
     state: str
     location: Location | None = None
     actor_id: str | None = None
+    former_actor_id: str | None = None
 
     def to_ir(self) -> dict:
         state = {"state": self.state}
@@ -114,6 +124,8 @@ class Prop:
             state["actor_id"] = self.actor_id
         if self.location is not None:
             state["location"] = asdict(self.location)
+        if self.former_actor_id is not None:
+            state["former_actor_id"] = self.former_actor_id
         return state
 
 
@@ -126,6 +138,7 @@ class Framing:
     unknown_regions: tuple[str, ...]
     additional_views: tuple[Framing, ...] = ()
     visible_actor_ids: tuple[str, ...] = ()
+    cropped_actors: tuple[tuple[str, str], ...] = ()
 
     def view_of(self, place: Location) -> str:
         if place.space_id != self.space_id:
@@ -150,7 +163,7 @@ class Framing:
 class Frame:
     framing: Framing
     visual_note: str
-    actors: dict[str, Location | None]
+    actors: dict[str, Location | ActorUnestablished | None]
     props: dict[str, Prop]
     t_ms: int | None = None
     source_path: str = ""
@@ -161,8 +174,12 @@ class Frame:
         place = self.actors[actor_id]
         if place is None:
             return "outside_frame"
+        if place is UNESTABLISHED:
+            return "unknown"
         vehicle = self.vehicles.get(place.space_id)
         if vehicle is not None and self.framing.view_of(vehicle) == "outside_frame":
+            return "outside_frame"
+        if any(actor_id == aid for aid, _ in self.framing.cropped_actors):
             return "outside_frame"
         primary = self.framing.view_of(place)
         # Additional coverage never implies that every occupant is visible.
@@ -179,6 +196,7 @@ class Shot:
     transitions: tuple[dict, ...]
     timeline: str = PRESENT
     timeline_changed: bool = False
+    presentation_kind: str = "present"
 
 
 @dataclass(frozen=True)
@@ -197,7 +215,7 @@ def _location(value, regions: dict, path) -> Location:
 
 
 def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
-    extra_fields = ("additional_views", "visible_actor_ids") if actor_names is not None else ()
+    extra_fields = ("additional_views", "visible_actor_ids", "cropped_actors") if actor_names is not None else ()
     data = _object(raw, path, required=("coverage", "space_id"),
                    optional=("included_regions", "regions_complete", *extra_fields))
     sid = _ref(data["space_id"], regions, path + ".space_id")
@@ -234,8 +252,22 @@ def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
                     for i, actor in enumerate(_list(data.get("visible_actor_ids", []), visible_path)))
     if len(set(visible)) != len(visible):
         raise SpatialIrError("DUPLICATE_VISIBLE_ACTOR", visible_path, "List an explicitly visible actor only once")
+    crops = []
+    crop_ids = set()
+    crop_path = path + ".cropped_actors"
+    for i, item in enumerate(_list(data.get("cropped_actors", []), crop_path)):
+        where = f"{crop_path}[{i}]"
+        row = _object(item, where, required=("actor_id", "basis"))
+        aid = _ref(row["actor_id"], actor_names, where + ".actor_id")
+        basis = _text(row["basis"], where + ".basis")
+        if mode != "partial" or aid in crop_ids or aid in visible:
+            raise SpatialIrError("INVALID_ACTOR_CROP", where,
+                                 "Explicit same-region camera cropping requires partial coverage, a unique actor, and no visible declaration",
+                                 entity_id=aid)
+        crop_ids.add(aid)
+        crops.append((aid, basis))
     return Framing(sid, mode, tuple(sorted(listed)), tuple(sorted(excluded)),
-                   tuple(sorted(universe - listed - excluded)), extra, visible)
+                   tuple(sorted(universe - listed - excluded)), extra, visible, tuple(crops))
 
 
 def _prop(
@@ -248,27 +280,40 @@ def _prop(
     allow_not_present: bool = False,
     entity_id: str | None = None,
 ) -> Prop:
+    former = None
+    if isinstance(raw, dict) and "former_actor_id" in raw:
+        if not allow_unlocated:
+            raise SpatialIrError("INVALID_PROP_STATE", path + ".former_actor_id",
+                                 "Former wearer is derived from replayed transitions, not authored events")
+        former = _ref(raw["former_actor_id"], actors, path + ".former_actor_id")
+    extra = ("former_actor_id",) if former is not None else ()
     if isinstance(raw, dict) and raw.get("state") in UNLOCATED:
         state = raw["state"]
         if state == "not_present" and (allow_unlocated or allow_not_present):
-            return Prop(_object(raw, path, required=("state",))["state"])
+            return Prop(_object(raw, path, required=("state",), optional=extra)["state"], former_actor_id=former)
         if state == "unknown" and allow_unlocated:
-            return Prop(_object(raw, path, required=("state",))["state"])
+            return Prop(_object(raw, path, required=("state",), optional=extra)["state"], former_actor_id=former)
         raise SpatialIrError(
             "INVALID_PROP_STATE",
             path + ".state",
-            "Unsupported prop state for set_prop: set_prop supports state='held' (with actor_id), "
+            "Unsupported prop state for set_prop: set_prop supports state='held' or 'worn' (with actor_id), "
             "state='placed' (with location:{space_id,region_id}), and state='not_present' "
             "(director/2); state='unknown' is only valid in director/2 initial.props",
             entity_id=entity_id,
         )
-    if isinstance(raw, dict) and raw.get("state") == "held":
-        item = _object(raw, path, required=("state", "actor_id"))
-        return Prop("held", actor_id=_ref(item["actor_id"], actors, path + ".actor_id"))
-    item = _object(raw, path, required=("state", "location"))
+    if isinstance(raw, dict) and raw.get("state") in ("held", "worn"):
+        item = _object(raw, path, required=("state", "actor_id"), optional=extra)
+        if item["state"] == "worn" and not (allow_unlocated or allow_not_present):
+            raise SpatialIrError("INVALID_PROP_STATE", path + ".state", "worn requires director/2")
+        owner = _ref(item["actor_id"], actors, path + ".actor_id")
+        if item["state"] == "worn" and former == owner:
+            raise SpatialIrError("INVALID_PROP_STATE", path + ".former_actor_id",
+                                 "Current and former wearer cannot be the same")
+        return Prop(item["state"], actor_id=owner, former_actor_id=former)
+    item = _object(raw, path, required=("state", "location"), optional=extra)
     if item["state"] != "placed":
         raise SpatialIrError("INVALID_IR", path + ".state", "Phase 1 supports held and placed only")
-    return Prop("placed", location=_location(item["location"], regions, path + ".location"))
+    return Prop("placed", location=_location(item["location"], regions, path + ".location"), former_actor_id=former)
 
 
 def _space_data(root):
@@ -290,7 +335,10 @@ def _space_data(root):
             raise SpatialIrError("INVALID_SPACE", path, "Unsupported v1 space ID or kind")
         if "scene_object" in item or item["kind"] == "vehicle":
             _ref(item.get("scene_object"), assets, path + ".scene_object")
-        local = _registry(item["regions"], path + ".regions", required=())
+        local = _registry(item["regions"], path + ".regions", required=(), optional=("role",))
+        roles = [_text(row["role"], path + ".regions.role") for row in local.values() if "role" in row]
+        if len(roles) != len(set(roles)):
+            raise SpatialIrError("INVALID_SPACE", path + ".regions", "Region semantic roles must be unique")
         if not local or any(":" in key for key in local):
             raise SpatialIrError("INVALID_SPACE", path + ".regions", "Expected nonempty, simple region IDs")
         regions[sid] = local
@@ -313,16 +361,20 @@ def _phase2_vehicle(sid, spaces, path):
 
 
 def _location_state(place):
+    if place is UNESTABLISHED:
+        return {"state": "unestablished"}
     return asdict(place) if place is not None else {"state": "absent"}
 
 
 EVENT_ID_FIELDS = {
     "enter": ("actor", "actor_id"), "move": ("actor", "actor_id"), "exit": ("actor", "actor_id"),
     "set_prop": ("prop", "prop_id"), "move_vehicle": ("vehicle", "space_id"),
+    "establish": ("actor", "actor_id"),
 }
 
 
-def _apply_events(events, actors, props, vehicles, origins, names, spaces, regions, transitions, frame_id, prev_id):
+def _apply_events(events, actors, props, vehicles, origins, names, spaces, regions, transitions, frame_id, prev_id,
+                  *, placement_preview=False):
     seen = set()
     for where, raw, frame_owned in events:
         if not isinstance(raw, dict) or "op" not in raw:
@@ -335,9 +387,17 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         fields = ("op", "basis") + (() if frame_owned else ("at",))
         op = raw["op"]
         kind, id_field = EVENT_ID_FIELDS.get(op, (None, None)) if isinstance(op, str) else (None, None)
+        typed_placement = "placement" in raw or op == "establish"
+        if typed_placement:
+            if (not placement_preview or not frame_owned or frame_id != "ff" or op not in ("move", "establish")):
+                raise SpatialIrError("SOURCE_PLACEMENT_INVALID", where, "Placement requires a reviewed later present FF; diagnostic preview only until review integration")
+            placement = _object(raw.get("placement"), where + ".placement", required=("mode", "evidence"))
+            if placement["mode"] != "established_after_cut" or not _list(placement["evidence"], where + ".placement.evidence"):
+                raise SpatialIrError("SOURCE_PLACEMENT_INVALID", where, "Explicit cut evidence required")
         if kind == "actor" and (op == "move" or frame_owned):
             data = _object(raw, where, required=(*fields, id_field) + (() if op == "exit" else ("to",)),
-                           optional=("state",) if frame_owned and op == "move" and frame_id == "ff" else ())
+                           optional=("placement",) if typed_placement else
+                           (("state",) if frame_owned and op == "move" and frame_id == "ff" else ()))
             if "state" in data and data["state"] != "corpse":
                 raise SpatialIrError("INVALID_IR", where + ".state", "Only passive corpse transport is supported")
             entity = _ref(data[id_field], actors, f"{where}.{id_field}")
@@ -366,6 +426,16 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         seen.add(key)
         if key[0] == "actor":
             before = actors[entity]
+            if before is UNESTABLISHED or op == "establish":
+                if before is not UNESTABLISHED or op != "establish" or not typed_placement:
+                    raise SpatialIrError("INVALID_ACTOR_LIFECYCLE", where,
+                                         "Only source-bound establish may observe an unestablished actor; it is not enter, exit or move",
+                                         entity_id=entity)
+                actors[entity] = target
+                continue  # Observation is not a legacy absent-to-present transition.
+            if typed_placement and (before is None or before == target):
+                raise SpatialIrError("SOURCE_PLACEMENT_INVALID", where,
+                                     "A source-bound move needs two different known positions", entity_id=entity)
             if (op == "enter") != (before is None):
                 allowed_ops = ["enter"] if before is None else ["move", "exit"]
                 before_presence = "absent" if before is None else "present"
@@ -394,7 +464,15 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
                                     "to": target.legacy_key() if target else "absent", "event": basis})
                 actors[entity] = target
         elif key[0] == "prop":
-            props[entity] = target
+            prior = props[entity]
+            former = prior.former_actor_id
+            if prior.state == "worn" and (target.state != "worn" or target.actor_id != prior.actor_id):
+                former = prior.actor_id
+            if target.state == "worn" and target.actor_id == former:
+                former = None
+            if target.actor_id is not None and actors[target.actor_id] is UNESTABLISHED:
+                raise SpatialIrError("SOURCE_PLACEMENT_INVALID", where, "Unestablished actor cannot be used as a known prop holder")
+            props[entity] = replace(target, former_actor_id=former)
         else:
             origin = (_vehicle_location(data["from"], spaces, regions, where + ".from")
                       if "from" in data else None)
@@ -407,15 +485,18 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
             vehicles[entity] = target
 
 
-def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated=False):
+def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated=False, placement_preview=False):
     initial = _object(raw, path, required=("actors", "props"),
                       optional=("vehicle_locations",) if allow_unlocated else ())
     places = _object(initial["actors"], f"{path}.actors", required=names)
     items = _object(initial["props"], f"{path}.props", required=labels)
     actors = {n: None if allow_unlocated and v == {"state": "absent"}
+              else UNESTABLISHED if allow_unlocated and placement_preview and v == {"state": "unestablished"}
               else _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
     props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated, entity_id=n)
              for n, v in items.items()}
+    if any(prop.actor_id is not None and actors[prop.actor_id] is UNESTABLISHED for prop in props.values()):
+        raise SpatialIrError("SOURCE_PLACEMENT_INVALID", path + ".props", "Unestablished actor cannot be used as a known prop holder")
     vehicles_path = path + ".vehicle_locations"
     vehicles = _object(initial.get("vehicle_locations", {}), vehicles_path, optional=spaces)
     locations = {_phase2_vehicle(sid, spaces, f"{vehicles_path}.{sid}"):
@@ -514,6 +595,9 @@ def _validate_frame_intent(
 
     for aid in visible_actors:
         loc = snapshot.actors[aid]
+        if loc is UNESTABLISHED:
+            raise SpatialIrError("SOURCE_PLACEMENT_INVALID", path + ".visible_actors",
+                                 "Unestablished actor cannot satisfy positive frame intent", entity_id=aid)
         if loc is None:
             if _intent_error_sink is not None:
                 _intent_error_sink.append({
@@ -660,6 +744,9 @@ def _validate_frame_intent(
                 if not valid_reg:
                     raise SpatialIrError("INVALID_IR", f"{rs_path}.region_id", f"Unknown region_id '{rid}'")
             loc = snapshot.actors[aid]
+            if loc is UNESTABLISHED:
+                raise SpatialIrError("INTENT_RESULT_STATE_MISMATCH", rs_path,
+                                     "Unestablished actor is neither known absent nor known present", entity_id=aid)
             if rs.get("absent") is True:
                 if loc is not None:
                     raise SpatialIrError(
@@ -695,7 +782,7 @@ def _validate_frame_intent(
                 if bad_key in rs:
                     raise SpatialIrError("INVALID_IR", f"{rs_path}.{bad_key}", f"Prop result_states does not allow '{bad_key}'")
             pid = _ref(rs["prop_id"], labels, f"{rs_path}.prop_id")
-            if "state" in rs and rs["state"] not in ("held", "placed", *UNLOCATED):
+            if "state" in rs and rs["state"] not in ("held", "worn", "placed", *UNLOCATED):
                 raise SpatialIrError("INVALID_IR", f"{rs_path}.state", f"Invalid prop state '{rs['state']}'")
             if "holder_id" in rs and rs["holder_id"] is not None:
                 _ref(rs["holder_id"], names, f"{rs_path}.holder_id")
@@ -918,11 +1005,13 @@ def normalize_flashback_timelines(source: dict, *, skeleton_only=False) -> dict:
     return result
 
 
-def frozen_frame_issues(source):
+def frozen_frame_issues(source, *, _reviewed_placement=False):
     """Switching lanes restores a frozen snapshot, including a return from a flashback."""
     shots = source.get("shots")
     issues = []
     previous = PRESENT
+    reviewed_lanes = {row.get("id") for row in source.get("illustrations", []) if isinstance(row, dict)} \
+        if _reviewed_placement else set()
     for i, shot in enumerate(shots if isinstance(shots, list) else []):
         if not isinstance(shot, dict):
             continue
@@ -930,7 +1019,8 @@ def frozen_frame_issues(source):
         if not i or lane != previous:
             frames = shot.get("frames")
             first = frames.get("first") if isinstance(frames, dict) else None
-            if isinstance(first, dict) and first.get("events"):
+            if (isinstance(first, dict) and first.get("events")
+                    and not _reviewed_return_events(first["events"], returning=lane == PRESENT and previous in reviewed_lanes)):
                 issues.append({"code": "INVALID_IR", "path": f"shots[{i}].frames.first.events",
                                "message": "The first frame of a timeline boundary uses its own frozen state. "
                                           "首帧恢复冻结状态，依据真实动作把变更放到 samples 或 last。"})
@@ -1070,6 +1160,27 @@ def validate_flashback_spans(source: dict, *, skeleton_only=False) -> list[dict]
     return issues
 
 
+def _illustration_states(root, states, names, labels, spaces, regions, *, enabled):
+    """Separate depiction lanes for habitual exposition, never current state."""
+    illustrations = _registry(root.get("illustrations", []), "illustrations", required=("initial", "evidence"))
+    if illustrations and not enabled:
+        raise SpatialIrError("SOURCE_PLACEMENT_INVALID", "illustrations", "Habitual illustration requires independent review; diagnostic preview only")
+    for i, (lane, item) in enumerate(illustrations.items()):
+        path = f"illustrations[{i}]"
+        if lane in states:
+            raise SpatialIrError("DUPLICATE_ID", path + ".id", "Illustration lane must be distinct from present and flashbacks")
+        if not _list(item["evidence"], path + ".evidence"):
+            raise SpatialIrError("SOURCE_PLACEMENT_INVALID", path + ".evidence", "Habitual illustration needs source evidence")
+        states[lane] = _initial_state(item["initial"], names, labels, spaces, regions, path + ".initial", allow_unlocated=True)
+    return illustrations
+
+
+def _reviewed_return_events(events, *, returning):
+    """Only known-position, source-bound moves may cross a habitual return."""
+    return returning and all(isinstance(event, dict) and event.get("op") == "move"
+                             and "placement" in event for event in events)
+
+
 def _replay(
     source,
     *,
@@ -1077,21 +1188,31 @@ def _replay(
     _framing_sink: list[dict] | None = None,
     _shot_intent_sink: tuple[int, list[dict]] | None = None,
     _all_intent_sink: list[dict] | None = None,
+    _placement_preview: bool = False,
 ) -> Replay:
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
     root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
-                   optional=("scene_objects", "flashbacks") if chapter else ("scene_objects",))
+                   optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection")
+                                 + (("illustrations",) if _placement_preview else ())) if chapter else ("scene_objects",))
     schemas = (CHAPTER_SCHEMA, DIRECTOR_SCHEMA) if chapter else (SCHEMA,)
     if root["schema"] not in schemas:
         raise SpatialIrError("INVALID_IR", "schema", f"Expected one of {schemas}")
     frame_owned = root["schema"] == DIRECTOR_SCHEMA
+    if "actor_identity_contract" in root and not frame_owned:
+        raise SpatialIrError("ACTOR_IDENTITY_PROOF_INVALID", "actor_identity_contract", "Actor identity requires Director IR/2")
+    if "identity_handoff_projection" in root and not frame_owned:
+        raise SpatialIrError("HANDOFF_IDENTITY_PROJECTION_INVALID", "identity_handoff_projection",
+                             "Identity boundary binding requires Director IR/2")
     assets, spaces, regions = _space_data(root)
     _validate_static_functional_scale(assets, spaces, regions)
     names = _registry(root["actors"], "actors", required=("name",), display="name")
+    if "identity_handoff_projection" in root:
+        from .handoff import validate_identity_handoff_projection
+        validate_identity_handoff_projection(root["identity_handoff_projection"], list(names.values()))
     labels = _registry(root["props"], "props", required=("label",))
     states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
-                                      allow_unlocated=frame_owned)}
+                                      allow_unlocated=frame_owned, placement_preview=_placement_preview)}
     flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
     for i, (lane, data) in enumerate(flashbacks.items()):
         path = f"flashbacks[{i}]"
@@ -1099,6 +1220,8 @@ def _replay(
             raise SpatialIrError("DUPLICATE_ID", path + ".id", "present is reserved")
         states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
                                       allow_unlocated=frame_owned)
+    illustrations = _illustration_states(root, states, names, labels, spaces, regions,
+                                         enabled=frame_owned and _placement_preview)
     used_flashbacks = set()
     previous_lane = PRESENT
     shots = []
@@ -1121,6 +1244,7 @@ def _replay(
                 raise SpatialIrError("LEGACY_TIMELINE_UNREPRESENTABLE", path + ".timeline",
                                      "Each flashback is one contiguous block entered from the present")
             used_flashbacks.add(lane)
+        returning = _placement_preview and lane == PRESENT and previous_lane in illustrations
         previous_lane = lane
         actors, props, vehicles = states[lane]
         frames_path = path + ".frames"
@@ -1161,7 +1285,8 @@ def _replay(
             if frame_owned:
                 events_path = where + ".events"
                 events = _list(frame["events"], events_path)
-                if events and fid == "ff" and (index == 0 or switch):
+                if (events and fid == "ff" and (index == 0 or switch)
+                        and not _reviewed_return_events(events, returning=returning)):
                     raise SpatialIrError("INVALID_IR", events_path,
                                          "The first frame of a timeline boundary uses its own frozen state")
                 by_frame[fid] = [(f"{events_path}[{n}]", event, True) for n, event in enumerate(events)]
@@ -1186,8 +1311,17 @@ def _replay(
                                          "Expected strict chronological order from 0 to duration_ms")
             origins = {}
             _apply_events(by_frame[fid], actors, props, vehicles, origins, names, spaces, regions, transitions,
-                          fid, frame_ids[i - 1] if i else "prev")
+                          fid, frame_ids[i - 1] if i else "prev",
+                          placement_preview=_placement_preview and index > 0 and (not switch or returning) and lane == PRESENT)
             snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
+            for aid, basis in framing.cropped_actors:
+                loc = snapshot.actors[aid]
+                vehicle = snapshot.vehicles.get(loc.space_id) if isinstance(loc, Location) else None
+                if (not isinstance(loc, Location) or framing.view_of(loc) != "on_screen" or len(basis) < 4 or basis not in note
+                        or (vehicle is not None and framing.view_of(vehicle) == "outside_frame")):
+                    raise SpatialIrError("INVALID_ACTOR_CROP", where + ".framing.cropped_actors",
+                                         "Crop requires a physically present actor inside the partial primary region and an exact visible-note camera witness",
+                                         entity_id=aid)
             _raw_fkey = where.split(".frames.", 1)[1] if ".frames." in where else fid
             _this_shot_sink = (
                 _shot_intent_sink[1]
@@ -1197,6 +1331,9 @@ def _replay(
             for visible in framing.visible_actor_ids:
                 if snapshot.view_of_actor(visible) != "on_screen":
                     loc = snapshot.actors.get(visible)
+                    if loc is UNESTABLISHED:
+                        raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids",
+                                             "Unestablished actor cannot be visible before observation", entity_id=visible)
                     if loc is None:
                         if _all_intent_sink is not None:
                             _all_intent_sink.append({
@@ -1238,7 +1375,16 @@ def _replay(
                                 "intent": deepcopy(frame["intent"]) if isinstance(frame.get("intent"), dict) else None,
                             })
                             continue
-                        if loc.space_id == framing.space_id and framing.coverage == "partial":
+                        vehicle_place = snapshot.vehicles.get(loc.space_id)
+                        if vehicle_place is not None and framing.view_of(vehicle_place) == "outside_frame":
+                            hint = (
+                                f"vehicle '{loc.space_id}' is at external location "
+                                f"'{vehicle_place.space_id}/{vehicle_place.region_id}', excluded by the primary view; "
+                                f"include external region '{vehicle_place.region_id}' if the vehicle is intended "
+                                f"on-screen, and cover internal region '{loc.region_id}' with additional_views. "
+                                f"Otherwise remove '{visible}' from visible_actor_ids and do not depict the actor."
+                            )
+                        elif loc.space_id == framing.space_id and framing.coverage == "partial":
                             hint = (
                                 f"framing covers '{framing.space_id}' partially ({list(framing.included_regions)}); "
                                 f"add '{loc.region_id}' to included_regions, set coverage='full', "
@@ -1270,28 +1416,25 @@ def _replay(
                     _intent_error_sink=_this_shot_sink,
                 )
             frames.append(snapshot)
-        shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
+        kind = "habitual_illustration" if lane in illustrations else "flashback" if lane != PRESENT else "present"
+        shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch, kind))
     if not shots:
         raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
     unused = flashbacks.keys() - used_flashbacks
     if unused:
         raise SpatialIrError("UNUSED_TIMELINE", "flashbacks", f"Unused flashback lanes: {sorted(unused)}")
+    if illustrations.keys() - used_flashbacks or previous_lane in illustrations:
+        raise SpatialIrError("SOURCE_PLACEMENT_INVALID", "illustrations", "Habitual lane must be used in one bounded block and return to present")
     _validate_dynamic_functional_scale(assets, spaces, regions, shots)
     return Replay(names, labels, spaces, assets, tuple(shots))
 
 
-def _serialize_entry_location(loc: Location | None) -> dict:
-    if loc is None:
-        return {"state": "absent"}
-    return {"space_id": loc.space_id, "region_id": loc.region_id}
+def _serialize_entry_location(loc: Location | ActorUnestablished | None) -> dict:
+    return _location_state(loc)
 
 
 def _serialize_entry_prop(prop: Prop) -> dict:
-    if prop.state == "held":
-        return {"state": "held", "actor_id": prop.actor_id}
-    if prop.state == "placed" and prop.location is not None:
-        return {"state": "placed", "location": _serialize_entry_location(prop.location)}
-    return {"state": prop.state}
+    return prop.to_ir()
 
 
 def replayed_events(source: dict) -> list[dict]:
@@ -1304,7 +1447,8 @@ def replayed_events(source: dict) -> list[dict]:
     return verified
 
 
-def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_log=None) -> dict | None:
+def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_log=None,
+                       _placement_preview: bool = False) -> dict | None:
     """Return the exact compiler-replayed world state entering shots[shot_idx] on its target timeline."""
     shots = source.get("shots")
     if not isinstance(shots, list) or not (0 <= shot_idx < len(shots)):
@@ -1313,7 +1457,8 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
     chapter_fields = ("identity", "plan_sha256")
     try:
         root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
-                       optional=("scene_objects", "flashbacks") if chapter else ("scene_objects",))
+                       optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection")
+                                 + (("illustrations",) if _placement_preview else ())) if chapter else ("scene_objects",))
         schemas = (CHAPTER_SCHEMA, DIRECTOR_SCHEMA) if chapter else (SCHEMA,)
         if root["schema"] not in schemas:
             return None
@@ -1322,7 +1467,7 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
         names = _registry(root["actors"], "actors", required=("name",), display="name")
         labels = _registry(root["props"], "props", required=("label",))
         states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
-                                          allow_unlocated=frame_owned)}
+                                          allow_unlocated=frame_owned, placement_preview=_placement_preview)}
         flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
         for i, (lane, data) in enumerate(flashbacks.items()):
             path = f"flashbacks[{i}]"
@@ -1330,6 +1475,8 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
                 return None
             states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
                                           allow_unlocated=frame_owned)
+        illustrations = _illustration_states(root, states, names, labels, spaces, regions,
+                                             enabled=frame_owned and _placement_preview)
         used_flashbacks = set()
         previous_lane = PRESENT
         for index in range(shot_idx):
@@ -1347,6 +1494,7 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
                 if not index or previous_lane != PRESENT or lane in used_flashbacks:
                     return None
                 used_flashbacks.add(lane)
+            returning = _placement_preview and lane == PRESENT and previous_lane in illustrations
             previous_lane = lane
             actors, props, vehicles = states[lane]
             frames_path = path + ".frames"
@@ -1375,11 +1523,13 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
                 if frame_owned:
                     events_path = where + ".events"
                     events = _list(frame_raw.get("events", []), events_path) if isinstance(frame_raw, dict) else []
-                    if events and fid == "ff" and (index == 0 or switch):
+                    if (events and fid == "ff" and (index == 0 or switch)
+                            and not _reviewed_return_events(events, returning=returning)):
                         return None
                     by_frame[fid] = [(f"{events_path}[{n}]", event, True) for n, event in enumerate(events)]
                 _apply_events(by_frame[fid], actors, props, vehicles, {}, names, spaces, regions, transitions,
-                              fid, frame_ids[i - 1] if i else "prev")
+                              fid, frame_ids[i - 1] if i else "prev",
+                              placement_preview=_placement_preview and index > 0 and (not switch or returning) and lane == PRESENT)
             if _event_log is not None and frame_owned:
                 # Only complete, successfully replayed shots can protect a retry.
                 for fid in frame_ids:
@@ -1470,18 +1620,12 @@ def _validate_static_functional_scale(
         max_regions = max((len(regions[sid]) for sid in bound_sids), default=0)
 
         if is_vehicle_space or _matches_any(category, _VEHICLE_CATEGORY_TOKENS):
-            if max_regions >= 3 and (major < 4.0 or minor < 1.8):
+            min_major, min_minor = vehicle_region_capacity_floor(max_regions)
+            if major < min_major or minor < min_minor:
                 raise SpatialIrError(
                     "INVALID_FUNCTIONAL_SCALE",
                     path,
-                    f"Partitioned vehicle '{name}' ({max_regions} regions) requires at least 4.0m x 1.8m, "
-                    f"got {length_m}m x {width_m}m",
-                )
-            if max_regions >= 2 and (major < 2.5 or minor < 1.4):
-                raise SpatialIrError(
-                    "INVALID_FUNCTIONAL_SCALE",
-                    path,
-                    f"Partitioned vehicle '{name}' ({max_regions} regions) requires at least 2.5m x 1.4m, "
+                    f"Partitioned vehicle '{name}' ({max_regions} regions) requires at least {min_major}m x {min_minor}m, "
                     f"got {length_m}m x {width_m}m",
                 )
             continue
@@ -1511,6 +1655,22 @@ def _validate_static_functional_scale(
                 )
 
 
+def vehicle_region_capacity_floor(region_count: int) -> tuple[float, float]:
+    """The existing immutable vehicle partition-size floor."""
+    if region_count >= 3:
+        return 4.0, 1.8
+    if region_count >= 2:
+        return 2.5, 1.4
+    return 0.0, 0.0
+
+
+def vehicle_actor_capacity_floor(peak_actors: int) -> tuple[float, float]:
+    """Single source for the existing required multi-person vehicle dimensions."""
+    if peak_actors < 2:
+        return 0.0, 0.0
+    return round(2.0 + 0.6 * (peak_actors - 1), 2), 1.4
+
+
 def _validate_dynamic_functional_scale(
     assets: dict[str, dict],
     spaces: dict[str, dict],
@@ -1527,7 +1687,7 @@ def _validate_dynamic_functional_scale(
         for frame in shot.frames:
             actor_counts: dict[str, int] = {}
             for loc in frame.actors.values():
-                if loc is not None:
+                if isinstance(loc, Location):
                     actor_counts[loc.space_id] = actor_counts.get(loc.space_id, 0) + 1
             for sid, cnt in actor_counts.items():
                 if cnt > peak_actors_by_space.get(sid, 0):
@@ -1561,8 +1721,8 @@ def _validate_dynamic_functional_scale(
 
         if is_vehicle_space or _matches_any(category, _VEHICLE_CATEGORY_TOKENS):
             if peak_actors >= 2:
-                min_len = round(2.0 + 0.6 * (peak_actors - 1), 2)
-                if major < min_len or minor < 1.4:
+                min_len, min_width = vehicle_actor_capacity_floor(peak_actors)
+                if major < min_len or minor < min_width:
                     raise SpatialIrError(
                         "INVALID_FUNCTIONAL_SCALE",
                         path,
@@ -1635,8 +1795,9 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
     layout = []
     for actor_id, place in sorted(frame.actors.items()):
         name = ledger.actors[actor_id]["name"]
-        if place is None:
-            layout.append({"name": name, "presence": "absent", "on_screen": False})
+        if not isinstance(place, Location):
+            layout.append({"name": name, "presence": "unknown" if place is UNESTABLISHED else "absent",
+                           "on_screen": False})
             continue
         view = frame.view_of_actor(actor_id)
         row = {"name": name, "presence": "present",
@@ -1655,9 +1816,12 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
         if state.state == "placed":
             row.update(asdict(state.location))
         else:
-            row["holder"] = ledger.actors[state.actor_id]["name"]
-            if (holder_location := frame.actors[state.actor_id]) is not None:
+            owner_key = "worn_by" if state.state == "worn" else "holder"
+            row[owner_key] = ledger.actors[state.actor_id]["name"]
+            if isinstance(holder_location := frame.actors[state.actor_id], Location):
                 row.update(asdict(holder_location))
+        if state.former_actor_id is not None:
+            row["former_worn_by"] = ledger.actors[state.former_actor_id]["name"]
         props.append(row)
     sid = frame.framing.space_id
     assets = {sid} if "scene_object" in ledger.spaces[sid] and frame.framing.included_regions else set()
@@ -1694,7 +1858,11 @@ def _state_delta(ledger: Replay, shot: Shot, previous: Frame) -> dict:
     return {"status": "changed" if changes else "unchanged", "changes": changes}
 
 
-def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
+def _project(ledger: Replay, *, expose_state_delta=False, _reviewed_illustrations=None) -> dict:
+    from shared.director_timeline import ENTRY, FIELD, RETURN
+    illustration_lanes = {shot.timeline for shot in ledger.shots if shot.presentation_kind == "habitual_illustration"}
+    if illustration_lanes != set(_reviewed_illustrations or {}):
+        raise SpatialIrError("SOURCE_PLACEMENT_INVALID", "illustrations", "Habitual illustration requires exact reviewed lane binding")
     spaces = []
     for item in ledger.spaces.values():
         out = deepcopy(item)
@@ -1705,6 +1873,7 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
               for item in ledger.scene_objects.values()}
     shots = []
     previous = None
+    present_tail = None
     for index, shot in enumerate(ledger.shots):
         buckets = {}
         for i, frame in enumerate(shot.frames):
@@ -1723,7 +1892,9 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
         # This evidence is not occupancy and has no compatible v1 enum.
         # Preserve it explicitly without feeding it to the v1 occupancy consumer.
         unlocated = [{"id": pid, "label": ledger.props[pid]["label"], "state": prop.state,
-                      "frame": "ff" if i == 0 else "lf" if i == len(shot.frames) - 1 else f"kf{i - 1}"}
+                      "frame": "ff" if i == 0 else "lf" if i == len(shot.frames) - 1 else f"kf{i - 1}",
+                      **({"former_worn_by": ledger.actors[prop.former_actor_id]["name"]}
+                         if prop.former_actor_id is not None else {})}
                      for i, frame in enumerate(shot.frames) for pid, prop in sorted(frame.props.items())
                      if prop.state in UNLOCATED]
         if unlocated:
@@ -1732,18 +1903,37 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
             vehicles = [{sid: asdict(place) for sid, place in sorted(f.vehicles.items())}
                         for f in shot.frames]
             out["director_vehicle_locations"] = {"ff": vehicles[0], "lf": vehicles[-1], "kfs": vehicles[1:-1]}
-        if any(f.framing.additional_views or f.framing.visible_actor_ids for f in shot.frames):
+        if any(f.framing.additional_views or f.framing.visible_actor_ids or f.framing.cropped_actors for f in shot.frames):
             views = [{"scopes": [v.to_legacy(f.source_path + ".framing")
                                  for v in (f.framing, *f.framing.additional_views)],
-                      "explicit_visible_actor_ids": list(f.framing.visible_actor_ids)}
+                      "explicit_visible_actor_ids": list(f.framing.visible_actor_ids),
+                      **({"actor_crops": [{"actor_id": aid, "name": ledger.actors[aid]["name"],
+                                          "location": asdict(f.actors[aid]), "basis": basis}
+                                         for aid, basis in f.framing.cropped_actors]}
+                         if f.framing.cropped_actors else {})}
                      for f in shot.frames]
             out["director_frame_views"] = {"ff": views[0], "lf": views[-1], "kfs": views[1:-1]}
         if expose_state_delta:
             baseline = shot.frames[0] if previous is None or shot.timeline_changed else previous
+            if index and ledger.shots[index - 1].presentation_kind == "habitual_illustration" and shot.timeline == PRESENT:
+                baseline = present_tail
             out["director_state_delta"] = _state_delta(ledger, shot, baseline)
         previous = shot.frames[-1]
-        if shot.timeline_changed:
-            # Adapter constants: existing temporal_reset_transition() recognizes these.
+        if shot.timeline == PRESENT:
+            present_tail = previous
+        if shot.presentation_kind == "habitual_illustration":
+            lane = shot.timeline
+            phase = "enter" if shot.timeline_changed else "inside"
+            out["spatial_continuity"] = ({"mode": "reset", "basis": ENTRY} if phase == "enter"
+                                          else {"mode": "continuous", "prev_shot": index})
+            out["spatial_continuity"][FIELD] = {"kind": "habitual_illustration", "lane": lane, "phase": phase,
+                                                 "packet_sha256": _reviewed_illustrations[lane]}
+        elif index and ledger.shots[index - 1].presentation_kind == "habitual_illustration":
+            lane = ledger.shots[index - 1].timeline
+            out["spatial_continuity"] = {"mode": "reset", "basis": RETURN,
+                                         FIELD: {"kind": "habitual_illustration", "lane": lane, "phase": "return",
+                                                 "packet_sha256": _reviewed_illustrations[lane]}}
+        elif shot.timeline_changed:
             out["spatial_continuity"] = {
                 "mode": "reset",
                 "basis": "return to present" if shot.timeline == PRESENT else "flashback",

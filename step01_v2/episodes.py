@@ -135,6 +135,69 @@ def verify_partition(base, schedule, subplans):
         raise ValueError("Unexpected speech in episode projection")
 
 
+def verify_narration_episode_partition(plan, novel, partition):
+    """Prove a no-spoken child is an exact member of a complete Route A partition.
+
+    The proof is recomputed from objects supplied by the scheduler, not a flag
+    in the model plan. No pure-visual child or arbitrary local subsection is
+    enabled by this contract.
+    """
+    base, schedule, children = partition
+    if not split.route_a_narration_subset_parent(base, novel):
+        raise ValueError("No-spoken episode requires a verified Route A parent")
+    if (not isinstance(plan.get("dialogue_lines"), list) or plan["dialogue_lines"]
+            or not plan.get("narration_lines") or not plan.get("shot_beats")):
+        raise ValueError("No-spoken episode requires nonempty frozen narration and beats")
+    specs = schedule.get("episodes") or []
+    from shared.config import episode_split_settings
+    bounds = episode_split_settings()
+    if (schedule.get("novel_sha256") != split._novel_sha256(novel)
+            or schedule.get("over_max_count_cap") or len(specs) != len(children)
+            or schedule.get("episode_count") != len(specs)
+            or not 1 < len(specs) <= bounds["max_count"]):
+        raise ValueError("Invalid no-spoken episode chapter partition")
+    for idx, spec in enumerate(specs, 1):
+        if (spec.get("episode_index") != idx or not spec.get("beat_uids")
+                or not 0 < float(spec.get("est_sec") or 0) <= float(bounds["hard_max_sec"])):
+            raise ValueError("Invalid no-spoken episode capacity or scope")
+        if spec.get("plan_sha256") is not None and spec["plan_sha256"] != plan_digest(children[idx-1]):
+            raise ValueError("No-spoken episode partition digest changed")
+    saved_bounds = schedule.get("bounds") or {}
+    hard = float(saved_bounds.get("hard_max_sec") or 0)
+    count = int(saved_bounds.get("max_count") or 0)
+    if not 0 < hard <= float(bounds["hard_max_sec"]) or not 1 <= count <= bounds["max_count"]:
+        raise ValueError("No-spoken episode partition bounds changed")
+    expected = split.plan_episodes(
+        novel, base, comfort_sec=saved_bounds.get("target_comfort_sec"),
+        hard_max_sec=hard, min_sec=saved_bounds.get("min_sec"), max_count=count,
+    )
+    if (expected["over_max_count_cap"] or expected["episode_count"] != len(specs)
+            or [{k: v for k, v in spec.items() if k != "plan_sha256"} for spec in specs] != expected["episodes"]):
+        raise ValueError("No-spoken episode partition differs from deterministic packing")
+    context = plan.get("episode_context") or {}
+    idx = context.get("episode_index")
+    if (type(idx) is not int or not 1 <= idx <= len(specs)
+            or context.get("episode_count") != len(specs) or plan != children[idx-1]):
+        raise ValueError("No-spoken episode not exact partition member")
+    verify_partition(base, schedule, children)
+    return True
+
+
+def load_narration_episode_partition(directory, plan, identity, novel, prior_revision):
+    """Rebuild the entire saved parent partition before admitting a child."""
+    verify_child(directory, plan, identity, split._novel_sha256(novel), prior_revision)
+    schedule = read_schedule(directory.parent)
+    if schedule is None:
+        raise ValueError("Missing frozen Route A episode partition")
+    parent = schedule["v2"]["plan"]
+    specs = schedule["episodes"]
+    children = [split.build_episode_subplan(parent, spec, novel, episode_count=len(specs)) for spec in specs]
+    _place_handoffs(parent, schedule, children)
+    if any(spec.get("plan_sha256") != plan_digest(child) for spec, child in zip(specs, children, strict=True)):
+        raise ValueError("Frozen episode partition reconstruction mismatch")
+    return parent, schedule, children
+
+
 def _place_handoffs(base, schedule, plans):
     if "required_handoffs" not in base:
         return
@@ -162,7 +225,17 @@ def _place_handoffs(base, schedule, plans):
         plans[index].setdefault("required_handoffs", []).append(goal)
 
 
-def prepare_episodes(base, novel, identity, prior_revision):
+def frozen_schedule_max_count(schedule):
+    """A saved count is binding, not permission to exceed the current scope."""
+    from shared.config import episode_split_settings
+
+    count = (schedule.get("bounds") or {}).get("max_count")
+    if type(count) is not int or not 1 <= count <= episode_split_settings()["max_count"]:
+        raise ValueError("Frozen chapter episode count exceeds configured chapter scope")
+    return count
+
+
+def prepare_episodes(base, novel, identity, prior_revision, *, max_count=None):
     from step01_script_gen import plan_voice_route as vr2
     from .production import admit_production_plan
 
@@ -172,7 +245,7 @@ def prepare_episodes(base, novel, identity, prior_revision):
             raise ValueError(
                 f"Episode voice contract event order infeasible: {order_issues[0][0]}: {order_issues[0][2]}"
             )
-    schedule = split.plan_episodes(novel, base)
+    schedule = split.plan_episodes(novel, base, max_count=max_count)
     count = schedule["episode_count"]
     if schedule["over_max_count_cap"] or count > schedule["bounds"]["max_count"]:
         raise ValueError(f"Episode count exceeds configured maximum: {count}")
@@ -184,10 +257,15 @@ def prepare_episodes(base, novel, identity, prior_revision):
             raise ValueError(f"Episode exceeds hard limit: {spec['episode_index']}")
         plans.append(split.build_episode_subplan(base, spec, novel, episode_count=count))
     _place_handoffs(base, schedule, plans)
-    for spec, plan in zip(schedule["episodes"], plans, strict=True):
-        admit_production_plan(plan, novel, expected_scope={**identity, "chapter": identity["chapter_index"]})
-        spec["plan_sha256"] = plan_digest(plan)
     verify_partition(base, schedule, plans)
+    for spec, plan in zip(schedule["episodes"], plans, strict=True):
+        admission = {}
+        if (not plan.get("dialogue_lines") and plan.get("narration_lines")
+                and split.route_a_narration_subset_parent(base, novel)):
+            admission["episode_partition"] = (base, schedule, plans)
+        admit_production_plan(plan, novel, expected_scope={**identity, "chapter": identity["chapter_index"]},
+                              **admission)
+        spec["plan_sha256"] = plan_digest(plan)
     schedule["v2"] = {"identity": identity, "plan": base, "plan_sha256": plan_digest(base),
                       "prior_handoff_revision": prior_revision}
     return schedule, plans
@@ -261,12 +339,23 @@ def verify_published_episode(directory, plan, handoff):
             raise ValueError(f"Stale published episode: {directory}")
 
 
-def _verified_revision(directory, digest):
+def _verified_revision(directory, digest, capacity_requirements=None):
     from .production import load_prior_handoff_context
 
     ctx = load_prior_handoff_context(directory)
     if ctx["mode"] != "v2" or plan_digest(ctx["prior_plan"]) != digest:
         raise ValueError(f"Episode commit does not match its bound plan and handoff: {directory}")
+    if capacity_requirements:
+        from .chapter_capacity import capacity_issues, region_arrival_issues
+        from .visual_actor_obligations import load_visual_actor_obligations
+        index = episode_index_of(directory)
+        plan, source = ctx["prior_plan"], ctx["prior_source"]
+        script = _read(directory / "script_result.json")
+        issues = capacity_issues(source, capacity_requirements, index)
+        issues.extend(region_arrival_issues(source, script, plan, capacity_requirements, index,
+                                            visual_actor_obligations=load_visual_actor_obligations(directory, plan)))
+        if issues:
+            raise ValueError(f"Committed episode does not satisfy current chapter region/capacity proof: {directory}: {issues}")
     return ctx["prior_handoff_revision"]
 
 
@@ -292,7 +381,26 @@ def _charge_child(budget, guard, usage, run_id):
                 totals[phase] = totals.get(phase, 0) + amount
 
 
-def dispatch(directory, schedule, plans, novel, budget, guard, child_options):
+def ensure_identity_review(directory, schedule, novel, budget, *, prior_actors=None, prior_identity_context=None):
+    """Review the exact admitted chapter after its schedule is safely frozen."""
+    plan = schedule["v2"]["plan"]
+    if (plan.get("lightweight_plan") or {}).get("route") != "two_stage_v2":
+        return None
+    from .actor_identity import (bind_identity_lineage, load_identity_proof, prior_identity_review_candidates,
+                                 proof_path, review_actor_identities, verify_identity_lineage)
+    from shared.json_io import atomic_dump_json
+
+    proof = load_identity_proof(directory, plan, novel)
+    if proof is None:
+        proof = review_actor_identities(plan, novel, budget=budget, prior_actors=prior_actors,
+                                        review_candidates=prior_identity_review_candidates(prior_identity_context))
+        proof = bind_identity_lineage(proof, plan, prior_identity_context)
+        atomic_dump_json(proof_path(directory, plan), proof, ensure_ascii=False, indent=2)
+    return verify_identity_lineage(proof, plan, prior_identity_context)
+
+
+def dispatch(directory, schedule, plans, novel, budget, guard, child_options, *, prior_actors=None,
+             prior_identity_context=None):
     from .production import DIRECTOR_HANDOFF_FILENAME, _outbound_guard_snapshot
 
     parent = schedule["v2"]
@@ -317,6 +425,13 @@ def dispatch(directory, schedule, plans, novel, budget, guard, child_options):
             raise ValueError(f"Episode commit without bound subplan: {ep}")
     if not existing:
         split.write_episode_plan(path, schedule)
+    identity_proof = ensure_identity_review(directory, schedule, novel, budget, prior_actors=prior_actors,
+                                            prior_identity_context=prior_identity_context)
+    capacity_requirements = None
+    if identity_proof is not None:
+        from .chapter_capacity import capacity_requirements_with_aliases, ensure_capacity_review
+        capacity_proof = ensure_capacity_review(directory, schedule, novel, budget, identity_proof)
+        capacity_requirements = capacity_requirements_with_aliases(directory, schedule, capacity_proof)
     results = []
 
     def run(index, sub, plan, argv, env):
@@ -354,7 +469,8 @@ def dispatch(directory, schedule, plans, novel, budget, guard, child_options):
         previous = results[-1]["revision"] if results else parent["prior_handoff_revision"]
         if committed.get("prior_handoff_revision", "") != previous:
             raise ValueError(f"Stale episode predecessor: {ep}")
-        revision = _verified_revision(ep, plan_digest(plan))
+        revision = (_verified_revision(ep, plan_digest(plan), capacity_requirements) if capacity_requirements
+                    else _verified_revision(ep, plan_digest(plan)))
         results.append({"episode_index": index, "revision": revision, "reused": reused,
                         "chapter_dir": str(ep), "plan_sha256": plan_digest(plan)})
         return 0

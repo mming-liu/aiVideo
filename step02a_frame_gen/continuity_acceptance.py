@@ -99,7 +99,7 @@ def _visible_prop_changes(before, after):
     visible = before.get("visibility") or {}
     for name in initial.keys() & final.keys():
         old, new = initial[name], final[name]
-        if (old["state"] in ("held", "placed") and new["state"] in ("lost", "altered")
+        if (old["state"] in ("held", "worn", "placed") and new["state"] in ("lost", "altered")
                 and visible.get(old["holder"]) == "on_screen"):
             return True
     return False

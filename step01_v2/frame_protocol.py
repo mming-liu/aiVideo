@@ -14,15 +14,28 @@ PROP_IDENTITY_GUIDANCE = (
 
 FRAME_GUIDANCE = (
     "Framing supports additional_views and visible_actor_ids. Each additional view declares "
-    "the coverage of a different registered space; do not nest views. Explicit visible actor IDs "
-    "must be registered and covered at their current positions. Do not assume all actors in an "
+    "the coverage of a different registered space; do not nest views. Additional views contain only "
+    "space_id, coverage, included_regions and regions_complete; visible_actor_ids belongs at the "
+    "top level of framing, never inside additional_views. Explicit visible actor IDs must be "
+    "registered and covered at their current positions. For a vehicle occupant, cover both the "
+    "vehicle's external location in the primary view and the occupant's internal vehicle region "
+    "in an additional view. An explicitly excluded external vehicle region cannot be overridden "
+    "by adding an internal view. If the occupant is not needed, leave them off-screen and remove "
+    "their physical depiction from visible text without changing their narrative location. Do not assume all actors in an "
     "additional view are visible. regions_complete is allowed for partial coverage only. "
     "Main-space full coverage includes all present actors in that space. visible_actor_ids "
     "supplements explicit visible actors (especially for additional_views) and does not exclude "
     "actors already covered by the main view; clearing visible_actor_ids cannot hide an actor "
     "in a full-covered main space. To frame an actor off-screen without removing them from the "
     "narrative space, switch or narrow the framing coverage (for example, to another registered "
-    "space or partial regions) rather than emitting exit or clearing visible_actor_ids.\n"
+    "space or partial regions) rather than emitting exit or clearing visible_actor_ids. "
+    "If a physically present actor shares the included primary region but is genuinely outside "
+    "the tight camera crop, partial framing supports cropped_actors:[{actor_id,basis}]. Basis must "
+    "be an exact excerpt of this frame's visual_note explicitly describing the camera crop. "
+    "Never crop an absent actor, a required visible subject, an on-screen speaker, or an actor "
+    "you merely forgot to describe; do not move or remove them from the physical ledger. No crop under full coverage.\n"
+    "frames.samples 的 offset_ms 是相对于 segment_index 起点的段内毫秒偏移，必须严格大于0且小于该段时长；不能填镜头绝对时间或段边界。"
+    "已由上集或当前原文确认死亡的角色若物理入画，必须在每个实际可见首尾帧准确点名其静止遗体/被动状态；不能假装活人。若不入画则按真实取景排除，不得为隐藏尸身而虚构离场。"
     "first 写动作发生前可见的起势，segments[].motion 写起势到结果的变化，"
     "last 写动作完成后可见的姿态、表情、手部和物件位置。不要在首帧提前做完动作，"
     "不要用台词摘要或心理意图代替尾帧。换时间线从新首帧开始表演，不在镜内重演切换。"
@@ -74,3 +87,37 @@ def parse_handoff_marks(raw, goals, path):
         yield (_ref(item["id"], goals, where + ".id"),
                _ref(item["phase"], HANDOFF_PHASES, where + ".phase"),
                _text(item["basis"], where + ".basis"), where)
+
+
+def normalize_sample_offsets(shots):
+    """Recover a uniquely identifiable absolute clock only when relative encoding is invalid.
+
+    Keep valid relative offsets unchanged and leave all truly ambiguous or malformed values
+    for the strict compiler to reject. Return a trace of the corrected encodings.
+    """
+    corrected = []
+    if not isinstance(shots, list):
+        return corrected
+    for index, shot in enumerate(shots):
+        if not isinstance(shot, dict) or not isinstance(shot.get("frames"), dict):
+            continue
+        segments = shot.get("segments", [])
+        samples = shot["frames"].get("samples", [])
+        if not isinstance(segments, list) or not isinstance(samples, list):
+            continue
+        for sample_idx, frame in enumerate(samples):
+            if not isinstance(frame, dict):
+                continue
+            seg_idx, value = frame.get("segment_index"), frame.get("offset_ms")
+            if type(seg_idx) is not int or type(value) is not int or not 0 < seg_idx < len(segments):
+                continue
+            if not isinstance(segments[seg_idx - 1], dict) or not isinstance(segments[seg_idx], dict):
+                continue
+            left, right = segments[seg_idx - 1].get("end_ms"), segments[seg_idx].get("end_ms")
+            if type(left) is not int or type(right) is not int or not 0 < left < right:
+                continue
+            if not 0 < value < right - left and left < value < right:
+                frame["offset_ms"] = value - left
+                corrected.append({"shot_index": index, "sample_index": sample_idx,
+                                  "absolute_ms": value, "offset_ms": value - left})
+    return corrected

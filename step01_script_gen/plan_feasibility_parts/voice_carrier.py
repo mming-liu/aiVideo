@@ -515,11 +515,38 @@ def shot_voice_parts(shot, plan) -> dict:
         return out
     _pfx, body = _split_speaker_prefix(seg)
     out["prefix"], out["entries"] = _pfx, entries
+    from shared.speech_execution import plan_declares_contract, plan_deliveries, render_director_speech_text
+    # A single exact, declared playback window already has source coordinates.
+    # The normalized index below starts at the first non-punctuation character
+    # and otherwise loses an authored leading comma/ellipsis. Recover the
+    # actual rendered body only after proving the *whole* projection equal to
+    # the frozen slice (including speaker and punctuation), never manufacture
+    # a missing/tampered line from the plan. Mixed/legacy/adapted paths stay put.
+    if plan_declares_contract(plan) and not plan.get("voice_adaptations") and len(entries) == 1:
+        speech_block = (shot or {}).get("speech")
+        windows = speech_block.get("windows") if isinstance(speech_block, dict) else None
+        if isinstance(windows, list) and len(windows) == 1 and isinstance(windows[0], dict):
+            entry, window = entries[0], windows[0]
+            ref, kind, speaker = entry.get("id"), entry.get("kind"), entry.get("speaker") or ""
+            span = window.get("text_span")
+            raw = str(entry.get("text") or "")
+            deliveries, problems = plan_deliveries(plan)
+            if (not problems and ref == window.get("voice_ref") and isinstance(span, list) and len(span) == 2
+                    and all(isinstance(n, int) and not isinstance(n, bool) for n in span)
+                    and 0 <= span[0] < span[1] <= len(raw)
+                    and ((kind == "dialogue" and speaker and deliveries.get(ref) in ("spoken", "inner_monologue"))
+                         or (kind == "narration" and deliveries.get(ref) == "narration"))):
+                expected = raw[span[0]:span[1]]
+                projected, _ = render_director_speech_text([(expected, kind, speaker)])
+                if seg == projected:
+                    rendered = seg[len(speaker) + 2:-1] if kind == "dialogue" else seg
+                    if rendered == expected:
+                        out[kind] = rendered
+                        return out
     norm_body, idx = _norm_index_map(body)
     found: list = []          # [(起始归一化下标, 结束, 条目)]
     missing: list = []
     from shared.content_safety import sanitize_narration
-    from shared.speech_execution import plan_declares_contract
     can_project = plan_declares_contract(plan) and not plan.get("voice_adaptations")
     for e in entries:
         raw = str(e.get("text") or "")

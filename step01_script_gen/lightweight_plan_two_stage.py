@@ -36,7 +36,7 @@ from step01_script_gen.plan_voice_compiler import (
     menu_group_compatibility,
     plan_continuous_quote_spans,
     planb_cross_shot_enabled,
-    validate_cross_shot_spans,
+    validate_cross_shot_spans, plan_continuous_narration_spans, continuous_narration_enabled, cross_shot_authorization_kind,
 )
 from step01_script_gen.outline import _voice_carrier_truncation_records
 from step01_script_gen.plan_feasibility_parts.evidence_diag import (
@@ -504,6 +504,10 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
             if any(key.startswith(base + ".") for key in group_keys):
                 submenu = {key: choices[key] for key in group_keys}
                 annotation = _menu_group_compat_annotation(novel, base, submenu, cap)
+                if continuous_narration_enabled() and base in submenu and plan_continuous_narration_spans(
+                    novel, Span(*submenu[base]), cap=cap, max_parts=4,
+                ):
+                    annotation = "（普通单镜/句末切分另有下列候选；完整非引语旁白可按独立自然停顿合同跨镜，实际组合仍须程序核验）"
                 if annotation:
                     lines.append(annotation)
         group_keys = []
@@ -521,10 +525,21 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
         if alternative and not fits:
             return False
         cross_shot = False
+        narrator_cross_shot = False
         if not fits and not legacy and planb_cross_shot_enabled():
-            cross_shot = bool(plan_continuous_quote_spans(
-                novel, Span(start, end), cap=cap, max_parts=4,
-            ))
+            cross_cuts = plan_continuous_quote_spans(novel, Span(start, end), cap=cap, max_parts=4)
+            cross_shot = bool(cross_cuts)
+            if cross_cuts and vr2.exact_voice_cost_enabled():
+                seconds = vr2.execution_voice_seconds(novel, Span(start, end), "spoken", cap)
+            if not cross_shot and continuous_narration_enabled():
+                narrator_cuts = plan_continuous_narration_spans(
+                    novel, Span(start, end), cap=cap, max_parts=4,
+                )
+                narrator_cross_shot = bool(narrator_cuts)
+                if narrator_cuts:
+                    seconds = (vr2.execution_voice_seconds(novel, Span(start, end), "narration", cap)
+                               if vr2.exact_voice_cost_enabled()
+                               else max(seconds, sum(float(_estimate_duration(text[l:r])) for l,r in narrator_cuts)))
         if alternative:
             alternative_no += 1
         else:
@@ -540,14 +555,59 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
                 label = f"{seconds:.1f}s"
             elif cross_shot:
                 label = f"{seconds:.1f}s跨镜"
+            elif narrator_cross_shot:
+                label = f"{seconds:.1f}s连续旁白跨镜"
             else:
                 label = "仅来源"
             lines.append(f"{'  或 ' if alternative else ''}{key} {label} {text}")
             group_keys.append(key)
         return fits
 
+    def offer_clause_options(left: int, right: int) -> None:
+        # Exact original narration excerpts, not a license to split a spoken
+        # utterance or to discard independent semantic obligations. Append only,
+        # so all previously issued base and alternative IDs remain stable.
+        if (legacy or not continuous_narration_enabled() or not vr2.exact_voice_cost_enabled()
+                or any(a < right and b > left for a, b in quote_spans)):
+            return
+        commas = [i for i in range(left, right) if novel[i] in "，,"]
+        if len(commas) < 2:
+            return
+        atoms = []
+        raw_atoms = []
+        for lo, hi in zip([left, *(i + 1 for i in commas)], [*commas, right], strict=True):
+            raw = novel[lo:hi]
+            start = lo + len(raw) - len(raw.lstrip())
+            end = lo + len(raw.rstrip())
+            length = len(norm_carrier_text(novel[start:end]))
+            raw_atoms.append((start, end, length))
+            if (end > start and length >= 6
+                    and (start, end) not in (choices[k] for k in group_keys)
+                    and float(_estimate_duration(novel[start:end])) <= cap + 0.01):
+                atoms.append((start, end))
+        # Bound request growth while retaining the original order.
+        if len(atoms) > 8:
+            atoms = [atoms[i * (len(atoms) - 1) // 7] for i in range(8)]
+        for lo, hi in atoms:
+            offer(lo, hi, alternative=True)
+        # Preserve compact complete witnesses with a short adjacent clause
+        # (e.g. a name, condition, or negation), without renumbering existing
+        # atoms. Form pairs before filtering, never skip a middle clause.
+        pairs = []
+        existing = {choices[k] for k in group_keys}
+        for (lo, _, first_len), (_, hi, second_len) in zip(raw_atoms, raw_atoms[1:]):
+            if (min(first_len, second_len) > 0 and min(first_len, second_len) < 6
+                    and first_len + second_len >= 6 and (lo, hi) not in existing
+                    and float(_estimate_duration(novel[lo:hi])) <= cap + 0.01):
+                pairs.append((lo, hi))
+        if len(pairs) > 4:
+            pairs = [pairs[i * (len(pairs) - 1) // 3] for i in range(4)]
+        for lo, hi in pairs:
+            offer(lo, hi, alternative=True)
+
     def sentence(left: int, right: int) -> None:
         if offer(left, right):
+            offer_clause_options(left, right)
             return
         # Overlapping source excerpts are alternatives for semantic selection,
         # never an instruction to play successive fragments across shots.
@@ -567,9 +627,11 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
                 break
         # Append one disjoint alternative pair without renumbering existing excerpts.
         if legacy or len(commas) < 2 or any(a < right and b > left for a, b in quote_spans):
+            offer_clause_options(left, right)
             return
         first = choices.get(f"@{group}.1")
         if not first or first[0] != left:
+            offer_clause_options(left, right)
             return
         gaps = [(a, b) for a, b in zip(commas, commas[1:]) if b <= first[1]]
         for a, b in sorted(gaps, key=lambda pair: pair[1] - pair[0]):
@@ -587,6 +649,7 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
                     if (lo, hi) not in (choices[k] for k in group_keys):
                         offer(lo, hi, alternative=True)
                 break
+        offer_clause_options(left, right)
 
     # Preserve embedded quoted terms in context. Only isolate attributed
     # or standalone speech. Padding keeps an outer quote from being peeled.
@@ -624,6 +687,102 @@ def _source_menu(novel: str, cap: float, *, legacy: bool = False) -> tuple[str, 
     if cursor < len(novel):
         sentence(cursor, len(novel))
     flush_group()
+    if not legacy and continuous_narration_enabled():
+        # Preserve the original numbered source menu and add whole-sentence
+        # context for a closed quoted expression syntactically attached to a
+        # following word (e.g. an impact sound followed by its action). The
+        # original isolated quote remains available; no change to quote/speaker
+        # rules. This makes a complete visual anchor possible without assigning
+        # a speaker to a non-speech sound or forcing a clipped action.
+        separators = _SENT_END_CHARS + "\r\n"
+        for inner, quote_text in quotes:
+            quote_left, quote_end = inner.start - 1, inner.end + 1
+            if (quote_end >= len(novel) or quote_left < 0
+                    or not quote_text or quote_text[-1] in _SENT_END_CHARS
+                    or not novel[quote_end].isalnum()):
+                continue
+            left = quote_left
+            while left > 0 and novel[left - 1] not in separators:
+                left -= 1
+            right = quote_end
+            while right < len(novel) and novel[right] not in separators:
+                right += 1
+            if right < len(novel) and novel[right] in _SENT_END_CHARS:
+                right += 1
+            raw = novel[left:right]
+            start = left + len(raw) - len(raw.lstrip())
+            end = left + len(raw.rstrip())
+            if (start < quote_left and quote_end < end and (start, end) not in choices.values()
+                    and any(a <= inner.start < b for a, b in choices.values())):
+                offer(start, end)
+        flush_group()
+    if not legacy:
+        from step01_script_gen.plan_voice_compiler import exceptional_open_quote_source_spans
+        # Append exact interior options without renumbering any existing source.
+        # These are only selectable evidence; attribution remains typed and must
+        # be proved by the declared speaker and independent semantic review.
+        old_choices = tuple(choices.values())
+        for body in exceptional_open_quote_source_spans(novel):
+            for left, right in old_choices:
+                if left == body.start - 1 and body.start < right <= body.end:
+                    if (body.start, right) not in choices.values():
+                        offer(body.start, right)
+        flush_group()
+    if not legacy and continuous_narration_enabled() and vr2.exact_voice_cost_enabled():
+        from step01_script_gen.plan_voice_compiler import attributed_voice_enabled
+
+        if attributed_voice_enabled():
+            # Balanced parentheses inside a closed quotation can separate actual
+            # speech from an intervening explanation. Expose exact, disjoint
+            # source fragments only; never infer either carrier or speaker.
+            # Append after every prior menu source, preserving all old IDs.
+            base_spans = tuple(span for key, span in choices.items() if "." not in key)
+            existing_spans = set(choices.values())
+            delimiters = {"（": "）", "(": ")"}
+            closing = set(delimiters.values())
+            for inner, _ in quotes:
+                stack = []
+                pairs = []
+                for pos in range(inner.start, inner.end):
+                    char = novel[pos]
+                    if char in delimiters:
+                        stack.append((pos, delimiters[char]))
+                    elif char in closing:
+                        if not stack or stack[-1][1] != char:
+                            stack.clear()
+                            continue
+                        left, _expected = stack.pop()
+                        if not stack and not any(c in delimiters or c in closing for c in novel[left + 1:pos]):
+                            pairs.append((left, pos))
+                if not pairs:
+                    continue
+                segments = []
+                cursor = inner.start
+                for left, right in pairs:
+                    segments.extend(((cursor, left), (left + 1, right)))
+                    cursor = right + 1
+                segments.append((cursor, inner.end))
+                fragments = set()
+                for a, b in base_spans:
+                    if not any(a <= left < b or a <= right < b for left, right in pairs):
+                        continue
+                    for lo, hi in segments:
+                        lo, hi = max(lo, a), min(hi, b)
+                        if lo >= hi:
+                            continue
+                        raw = novel[lo:hi]
+                        start = lo + len(raw) - len(raw.lstrip())
+                        end = lo + len(raw.rstrip())
+                        if (start < end and (start, end) not in existing_spans
+                                and not any(c in delimiters or c in closing for c in novel[start:end])
+                                and norm_carrier_text(novel[start:end])
+                                and float(_estimate_duration(novel[start:end])) <= cap + 0.01):
+                            fragments.add((start, end))
+                for start, end in sorted(fragments):
+                    if (start, end) not in existing_spans:
+                        offer(start, end)
+                        existing_spans.add((start, end))
+            flush_group()
     return "\n".join(lines), choices
 
 
@@ -2224,7 +2383,7 @@ def evidence_lock_plan_problems(plan: dict, novel_text: str) -> list[dict]:
     return problems
 
 
-def _roster_block(known_characters, character_address_forms) -> str:
+def _roster_block(known_characters, character_address_forms, *, prior_partial=False) -> str:
     items: list[str] = []
     forms = character_address_forms if isinstance(character_address_forms, dict) else {}
     for name in known_characters or ():
@@ -2240,6 +2399,10 @@ def _roster_block(known_characters, character_address_forms) -> str:
         items.append(f"{cname}（{hint}）" if hint else cname)
     if not items:
         return ""
+    if prior_partial:
+        return ("\n\n## 继承的已知角色名册（不是本章完整名单）\n" + "、".join(items)
+                + "\n本章原文明示的新角色或新称谓可按逐字原文加入 characters，必须在所选事实的 source_ids 中提供精确证据。"
+                  "不自行合并身份、不凭空添加人物；独立语义复核及后续身份核验决定归属，继承角色继续保持原物理身份。")
     return ("\n\n## 本章规范角色名册（characters 与台词 speaker 逐字使用本名册）\n"
             + "、".join(items))
 
@@ -2272,11 +2435,235 @@ def _selection_catalog_block(novel_text: str, menu, cap: float, *,
     catalog = vr2.source_capability_catalog(
         novel_text, menu, cap, budget_max=budget_max, target_sec=target_sec,
     )
+    carrier_order = (
+        "\n先定事实与必达义务的载体，再选原文编号：纯可观察动作、服饰、物理结果用 visual，"
+        "不得重复旁白；必须听见的原话、不可见主观感受、时间因果与抽象结论独立保留声音。"
+        "动作与不可见结果混合时拆分，不得整条降为视觉。复核全章声音水位后再返回首稿。"
+        if planb_cross_shot_enabled() else ""
+    )
     return (
-        "\n区间配额只提示压力。按章节目标选材，守全章上限；长背景与心理结论用旁白，"
+        carrier_order
+        + "\n区间配额只提示压力。按章节目标选材，守全章上限；长背景与心理结论用旁白，"
         "可见动作用 visual，直接对白保留原话。普通组合计合并成本，跨镜资格另核，逐项保留条件和结论。"
         "\n首稿选材能力目录（selection_catalog，程序预计算，不依赖模型输出）：\n"
         + json.dumps({"selection_catalog": catalog}, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _carrier_refinement_prompt(error, baseline, risks, *, menu, novel, cap, budget):
+    if not error:
+        return ""
+    if baseline is None:
+        return "\n上一稿结构/载体错误，纠正后重新输出完整骨架：" + error
+    target_ids = {row["requirement_id"] for row in risks}
+    facts = [fact for fact in baseline["facts"]
+             if any(req["id"] in target_ids for req in fact["requirements"])]
+    source_ids = {req["source_id"] for fact in facts for req in fact["requirements"]
+                  if req["id"] in target_ids}
+    playability = vr2.skeleton_source_playability(novel, menu, cap, source_ids=source_ids)
+    budget_records = [r["chapter_budget_component"] for r in risks if r.get("chapter_budget_component")]
+    budget_instruction = ""
+    if budget_records:
+        lower = budget_records[0]["current_pool_lower_bound_sec"]
+        budget_instruction = (
+            f"\n【预算必修】当前目录最低声音成本至少 {lower:g} 秒，超过 {budget:g} 秒；"
+            f"必须联合重新分配足够的可观察动作/状态/物体职责，至少消除 {lower-budget:g} 秒当前机械声量。"
+            "各个预算目标可单独保留，但不能全部 kept；不得只修其他风险后忽略超预算。"
+            "只把旧长来源原样填进 replacements 或把 statement 留空逐字化，实际声量不变，不算预算修复。"
+            "可在本轮所有联合预算及完整来源压力目标内组合分工，不局限于单个超限目标；"
+            "必须实质缩减可由画面承担的重复声音，必要的不可见条件、身份、时间、评价、因果和全部原话仍须完整承担。"
+        )
+    coverage_records = [r["coverage_budget_pressure"] for r in risks if r.get("coverage_budget_pressure")]
+    if coverage_records:
+        projection = coverage_records[0]["provisional_source_total_sec"]
+        capacity_projection = coverage_records[0]["capacity_projection_sec"]
+        reserve = coverage_records[0].get("capacity_reserve")
+        label = (
+            f"原骨架声音 {projection:g} 秒，画面独立拍、声音起拍及事件边界的预估留量 "
+            f"{reserve['estimated_overhead_sec']:g} 秒，合计约 {capacity_projection:g} 秒，"
+            f"高于全章 {budget:g} 秒；这只是规划估算，不是容量裁决。"
+            if reserve else f"原骨架来源整体估时 {projection:g} 秒，超 {budget:g} 秒硬上限；"
+        )
+        diagnostic_codes = coverage_records[0].get("provisional_diagnostic_codes") or []
+        scope_text = ""
+        if diagnostic_codes:
+            scope_text += "当前宽来源草稿尚有机械问题（" + "、".join(diagnostic_codes) + "），估时只能用于联合规划，不是证明无解。"
+        target = coverage_records[0].get("soft_voice_planning_target_sec")
+        if target is not None:
+            scope_text += f"按当前画面/边界预留反推的声音软目标约 {target:g} 秒，不是新硬限制；可合法同步呈现的声音和画面要共同承担，不能机械改载体。"
+        scope_sec = coverage_records[0].get("nominal_review_scope_sec")
+        if scope_sec is not None:
+            scope_text += f"本次待审来源名义声量 {scope_sec:g} 秒（不是可节省秒数）；同源职责必须联合分配。"
+        if coverage_records[0].get("scope_below_review_target"):
+            scope_text += "可审来源规模仍不足以覆盖预估优化目标；如实际必要语义无法再压缩，须保留并暴露阻断。"
+        budget_instruction += (
+            "\n【完整来源预算预警】" + label + scope_text
+            + "本轮要同时解决局部硬问题与全章预算，不能仅修局部后把所有预算目标 kept。"
+            "最短候选组合不代表语义完整，直接截短可能丢核心结论。"
+            "请在这些预算旁白中找实际可由画面承担的动作/状态，保留全部必要非视觉命题与来源；"
+            "实际确需完整播报的条目保留，不得把只剩前半段的旁白当作完整修复。"
+            "跨镜或拆成多个相邻声音不节省全章声量，实际整组成本由程序复核。"
+        )
+    options = {
+        r["requirement_id"]: [{"ref": ref, "text": novel[slice(*menu[ref])]}
+                              for ref in r.get("candidate_refs") or []]
+        for r in risks
+    }
+    # Budget targets need a costed *split* menu separate from the old whole
+    # obligation's candidate pool. A contained fragment is only a mechanical
+    # option, never permission to omit its unselected semantic responsibilities.
+    pressure_choices = {}
+    if coverage_records or budget_records:
+        reqs = {q["id"]: q for fact in facts for q in fact["requirements"]}
+        for risk in risks:
+            if not (risk.get("coverage_budget_pressure") or risk.get("chapter_budget_component")):
+                continue
+            rid = risk["requirement_id"]
+            req = reqs[rid]
+            if req["delivery"] != "narration" or req["source_id"] not in menu:
+                continue
+            ref0 = req["source_id"]
+            lo, hi = menu[ref0]
+            old_span = vr2.Span(lo, hi)
+            old_cost = vr2._voice_mechanical_cost(novel, old_span, "narration", cap)
+            choices = []
+            seen = set()
+            for ref, (left, right) in menu.items():
+                span = vr2.Span(left, right)
+                if span == old_span or not old_span.contains(span) or span in seen:
+                    continue
+                cost = vr2._voice_mechanical_cost(novel, span, "narration", cap)
+                if cost is None or (old_cost is not None and cost >= old_cost - 0.01):
+                    continue
+                seen.add(span)
+                choices.append({"ref": ref, "voice_sec": round(cost, 2),
+                                "unchanged_obligation_eligible": ref in (risk.get("candidate_refs") or ())})
+            pressure_choices[rid] = {"current_source": ref0,
+                                     "current_voice_sec": round(old_cost, 2) if old_cost is not None else None,
+                                     "actual_shorter_split_candidates": choices}
+    quote_context_instruction = ""
+    if any(r.get("quote_context_witness") for r in risks):
+        quote_context_instruction = (
+            "\n【原声明声音与引号外义务分工】quote_context_witness 证明所选闭合引语与旧 statement 的引号外原文是两份证据。"
+            "首项保留原ID、原delivery及原speaker，source_id 取 quote_ref，statement 逐字填 quote_text（即使只有一个字也不能填空或删除）。"
+            "另设原ID.s1 等子项，用 outside_source_refs 完整承担 outside_statement 的主体、动作、否定、条件及时序；"
+            "按可观察性决定视觉或旁白，不能重复播放该引语，不能单独将原声音改为 visual。最终仍需独立语义复核。"
+        )
+    return (
+        f"\n全章声音预算硬上限 {budget:g} 秒，单镜 {cap:g} 秒；下列只读事实含目标义务及同事实其他义务（不可修改非目标）。"
+        + budget_instruction
+        + quote_context_instruction
+        + "\n需修义务风险\n" + json.dumps(risks, ensure_ascii=False, separators=(",", ":"))
+        + "\n必修ID\n" + json.dumps(sorted(vr2.mandatory_skeleton_risk_ids(risks)), ensure_ascii=False)
+        + "\n受影响事实原始证据\n" + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        + "\n各目标原义务当前合法来源原文（若保持声音责任，必须先核对这些完整候选）：\n"
+        + json.dumps(options, ensure_ascii=False, separators=(",", ":"))
+        + ("\n【预算目标实际声量对照】若保留相同声音来源，增加 visual 不会节省声音；"
+           "current_voice_sec 为 null 表示原来源当前不能机械直播。较短候选只证明区间可播，"
+           "unchanged_obligation_eligible=false 只能在独立划分实际语义责任后使用，不代表完整保留原义务。"
+           "完全可见的整项直接改成一条 visual（同ID、原文证据），无须再附 narration；"
+           "仅混合信息才拆成多个子项，保留所有不可见必要结论，逐组重算总声量。\n"
+           + json.dumps(pressure_choices, ensure_ascii=False, separators=(",", ":")) if pressure_choices else "")
+        + "\n这些长来源的程序可播区间（剩余文字必须另行负责，不等于可删）：\n"
+        + _format_carrier_playability(playability)
+    )
+
+
+def _format_carrier_playability(report):
+    lines = []
+    for row in report:
+        base = row["source"]
+        def suffix(ref):
+            return ref[len(base):] or "原段"
+
+        pairs = " ".join("+".join(suffix(ref) for ref in pair) for pair in row["forbidden_pairs"])
+        witnesses = []
+        for witness in row["witnesses"]:
+            refs = "+".join(suffix(ref) for ref in witness["refs"])
+            remaining = "；".join(witness["unassigned_text"]) or "无（机械整段覆盖）"
+            witnesses.append(f"{refs} 未分派：{remaining}")
+        maximum = row["max_compatible_distinct_refs"]
+        sets = " / ".join("+".join(suffix(ref) for ref in group) for group in row["maximal_compatible_examples"])
+        overlap = "；闭合引号相交：" + "｜".join(row["quote_overlap_texts"]) if row["quote_overlap_texts"] else ""
+        lines.append(
+            f"{base} {row['source_sec']:g}s {row['mechanics']} {row['full_coverage_status']}"
+            f"；可选：{' '.join(suffix(r) for r in row['eligible']) or '无'}"
+            f"；最多同时不同声音摘录：{maximum if maximum is not None else '搜索未知'}"
+            f"；合法组合集合：{sets or '无'}{'（仅示例）' if not row['compatible_examples_exhaustive'] else '（可选其子集）'}"
+            f"；禁组合：{pairs or '无'}{'（部分搜索）' if row['pair_search_exhausted'] else ''}"
+            + overlap + f"；机械覆盖参考：{' | '.join(witnesses) or '无'}"
+        )
+    return "\n".join(lines)
+
+
+def _carrier_playability_prompt(novel, menu, cap, budget):
+    report = vr2.skeleton_source_playability(novel, menu, cap)
+    if continuous_narration_enabled():
+        # Carrier classification precedes the positive timing affordance.
+        # Show hard constraints but do not advertise full long narration as
+        # a preferred carrier before the model has allocated visual duties.
+        report = [row for row in report if row["mechanics"] != "narration"
+                  or row["full_coverage_status"] != "mechanical_witness"]
+    profile = vr2.stage1_budget_profile(budget)
+    capacity_note = ""
+    if profile.get("budget_kind") == "chapter" and continuous_narration_enabled():
+        from step01_script_gen.episode_split import (
+            DEFAULT_VISUAL_BEAT_SEC, DEFAULT_VOICE_LEAD_SEC, DEFAULT_EVENT_BOUNDARY_SEC,
+        )
+        capacity_note = (
+            f"\n实际 {profile['max_episode_count']} 集×{profile['single_episode_hard_sec']:g} 秒包含声音和画面，"
+            f"不是声音可全占 {budget:g} 秒。估算独立纯画面拍每拍 {DEFAULT_VISUAL_BEAT_SEC:g} 秒、"
+            f"声音拍另 {DEFAULT_VOICE_LEAD_SEC:g} 秒、事件边界另 {DEFAULT_EVENT_BOUNDARY_SEC:g} 秒；"
+            "先给独立画面和边界留空间，再规划不可见必要声音。可见动作和环境优先在相容的带声画面中呈现，"
+            "不要把每个背景修辞重复播报，也不能删必要对白、前提、否定或核心结论。"
+        )
+    return (
+        f"\n全章声音预算硬上限 {budget:g} 秒，单镜 {cap:g} 秒。规划尽量留出约一成余量给语义补全与画面，不得因此省略必要信息。先确定必要非视觉命题，能够靠画面完整表达的动作、外貌、空间及可见结果分配视觉；不能把整个章节作为旁白朗读。真实直接对白完整保留，不因预算删除条件/结论。"
+        + capacity_note
+        + "\n长来源的机械限制（同一行 .后缀对应该来源；先分类事实载体，不是语义批准）：\n"
+        + _format_carrier_playability(report)
+    )
+
+
+def _carrier_skeleton_source_table(table):
+    # Preserve every original ref and text. Do not advertise the newly
+    # available narrator timing mode during semantic carrier classification.
+    if not continuous_narration_enabled():
+        return table
+    annotation = "（普通单镜/句末切分另有下列候选；完整非引语旁白可按独立自然停顿合同跨镜，实际组合仍须程序核验）"
+    lines = []
+    for line in table.splitlines():
+        if line == annotation:
+            line = "（先按可视/不可视义务分工，实际声音组合另由程序核验）"
+        else:
+            prefix = "  或 " if line.startswith("  或 ") else ""
+            ref, sep, remainder = line[len(prefix):].partition(" ")
+            label, text_sep, original_source = remainder.partition(" ")
+            if ref.startswith("@") and sep and text_sep and label.endswith("s连续旁白跨镜"):
+                line = f"{prefix}{ref} 仅来源（载体待核） {original_source}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _source_selection_prompt(skeleton, catalog, table, cap, budget, target, problems, *, menu, novel):
+    joint = vr2.skeleton_joint_selection_catalog(skeleton, catalog, menu, novel, cap, budget)
+    joint["components"] = [c for c in joint["components"] if len(c["requirement_ids"]) > 1]
+    return (
+        vr2.SOURCE_SELECTION_PROMPT
+        + ("\n连续旁白授权：仅当确需听见的非引语原文且程序标记连续旁白跨镜时，可完整播读同一来源，所有片段同一时间线、各≤单镜上限，完整计入预算；可见动作仍优先视觉。" if continuous_narration_enabled() else "")
+        + ("\n若目录行含 attribution_candidate，表示原文存在明确归因的异常未闭合原话或无引号直接内心话候选；"
+           "只能选该行程序列出的逐字实播来源，保留原 speaker 和 delivery，不把引号、归因叙述播出，也不自行补写。"
+           "这仍需独立语义复核，不能把普通未闭合引号或第一人称叙述当成已批准发声。"
+           if any(row.get("attribution_candidate") for row in catalog) else "")
+        + f"\n单镜 {cap:g} 秒，全章声音上限 {budget:g} 秒。"
+        + json.dumps(vr2.stage1_budget_profile(budget, target), ensure_ascii=False, separators=(",", ":"))
+        + "\n不可修改骨架\n" + json.dumps(skeleton, ensure_ascii=False, separators=(",", ":"))
+        + "\n每义务可选来源及秒数（空池保留原完整证据）\n"
+        + json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+        + "\n程序机械组合：chapter_preferred_assignment 是在预算内尽量覆盖原陈述字面信息的候选，优先核对这组；chapter_mechanical_assignment 仅是较短时长见证，不得为短而选。两者均不代表语义批准，逐项核对条件、结论与身份后选择。"
+        + json.dumps(joint, ensure_ascii=False, separators=(",", ":"))
+        + "\n原文表\n" + table
+        + ("\n上轮机械失败码：" + "、".join(sorted(_code_set(problems))) if problems else "")
     )
 
 
@@ -2681,6 +3068,8 @@ def _episode_capacity_problems(candidate: dict, novel_text: str, budget_max: flo
         f"{diag.get('max_count')} 集，最小基线 {diag.get('minimal_bins')} 集；{episodes_brief}。"
         f"{reduction_note}"
         f"声音贡献最高事件：{pressure_brief or '无'}。请精炼受影响事实义务与选材，保留全部关键信息与人物归属。"
+        "此前已通过语义的结论和前提不能只通过缩短 source_id 截掉；应按实际可观察画面责任与必要声音责任重新分工，"
+        "优先去掉重复播报而非删减内容；全部实际原话与角色身份必须保留。"
     )
     fact_ids = []
     requirement_ids = []
@@ -2696,7 +3085,8 @@ def _episode_capacity_problems(candidate: dict, novel_text: str, budget_max: flo
             if rid not in requirement_ids:
                 requirement_ids.append(rid)
         accumulated += float(ev.get("voice_sec") or 0.0)
-        if accumulated >= max(target_reduction, 1e-9):
+        if accumulated >= max(target_reduction, 1e-9) and (
+                not continuous_narration_enabled() or len(event_ids) >= min(3, len(pressure))):
             break
     prob = pvr.make_problem(
         "stage1_episode_capacity_overflow", "episodes", reason,
@@ -2823,7 +3213,7 @@ def _planb_authorized_units_texts(units, cap: float | None = None) -> set[str]:
         text = unit.get("text")
         spans = unit.get("cross_shot_spans")
         if (not isinstance(text, str) or not spans
-                or unit.get("delivery") not in ("spoken", "inner_monologue")):
+                or not cross_shot_authorization_kind(unit.get("delivery"), unit.get("cross_shot_kind"))):
             continue
         try:
             validate_cross_shot_spans(text, spans, cap=cap)
@@ -2927,6 +3317,7 @@ def _planb_authorized_voice_records(plan: dict, cap: float | None = None) -> dic
         spans = unit.get("cross_shot_spans")
         if (
             delivery != expected_delivery
+            or not cross_shot_authorization_kind(delivery, unit.get("cross_shot_kind"))
             or not isinstance(text, str) or not text
             or not spans
         ):
@@ -2951,7 +3342,10 @@ def _planb_authorized_voice_records(plan: dict, cap: float | None = None) -> dic
         for pos, lock_unit in enumerate(units_for_kind, 1):
             if pos > len(lines):
                 break
-            unit = _validated_cross_shot(lock_unit, expected_delivery)
+            actual_delivery = expected_delivery
+            if kind == "narration" and lock_unit.get("delivery") == "narration":
+                actual_delivery = "narration"
+            unit = _validated_cross_shot(lock_unit, actual_delivery)
             if unit is None:
                 continue
             text = lines[pos - 1]
@@ -2970,7 +3364,7 @@ def _planb_authorized_voice_records(plan: dict, cap: float | None = None) -> dic
             if (
                 not isinstance(meta, dict)
                 or str(meta.get("unit_uid") or "") != str(row.get("unit_uid") or "")
-                or str(meta.get("voice_delivery") or "") != expected_delivery
+                or str(meta.get("voice_delivery") or "") != actual_delivery
             ):
                 continue
             records[(kind, pos)] = dict(unit)
@@ -3064,6 +3458,7 @@ def _diagnose_stage2_attempt(
     eff_budget: float | None,
     eff_cap: float,
     normalizations: list[dict] | None = None,
+    _allow_mount_recovery: bool = True,
 ) -> dict:
     """Run Stage 2 bind -> merge -> compile -> admission -> capacity diagnostics.
 
@@ -3098,9 +3493,32 @@ def _diagnose_stage2_attempt(
     skip_source_beats: set[int] = set()
     bind_hook_invalid = False
     if voice_route:
+        norm_start = len(normalizations) if normalizations is not None else 0
+        data, mount_notes = vr2.split_declared_stage2_voice_mounts(data, prepared, menu, novel_text)
+        data, menu, source_notes = vr2.stage2_co_source_menu(
+            data, prepared, menu, novel_text, normalize=True,
+        )
+        if normalizations is not None:
+            normalizations.extend([*mount_notes, *source_notes])
         bind_res = vr2.bind_diagnostics(
             data, prepared, menu, novel_text, normalizations=normalizations,
         )
+        if (
+            vr2.carrier_skeleton_enabled() and not bind_res.get("hard_error")
+            and {code for code, _path, _reason in bind_res.get("issues") or []} == {"voice_binding_order"}
+        ):
+            proposal = vr2.propose_single_voice_order_repair(data, prepared, menu)
+            if proposal is not None:
+                reordered, note = proposal
+                trial_norms: list[dict] = []
+                trial = vr2.bind_diagnostics(
+                    reordered, prepared, menu, novel_text, normalizations=trial_norms,
+                )
+                if not trial.get("hard_error") and not trial.get("issues"):
+                    data = archive_plan = reordered
+                    bind_res = trial
+                    if normalizations is not None:
+                        normalizations[norm_start:] = [note, *trial_norms]
         bind_hook_invalid = any(
             code == "stage2_hook_spoken_unmatched"
             for code, _path, _reason in bind_res.get("issues") or []
@@ -3212,6 +3630,76 @@ def _diagnose_stage2_attempt(
                     f"实际分集容量裁决无法完成：{type(exc).__name__}: {exc}"[:500],
                 )]
                 capacity_diag = None
+            if (_allow_mount_recovery and voice_route and prepared is not None and continuous_narration_enabled()
+                    and isinstance(capacity_diag, dict) and capacity_diag.get("owner") == "stage1"):
+                from math import ceil
+                from step01_script_gen.episode_split import DEFAULT_VISUAL_BEAT_SEC
+                from step01_script_gen.plan_voice_revision import make_problem
+
+                reduction = float(capacity_diag.get("required_reduction_sec") or 0)
+                catalog = vr2.stage2_visual_mount_catalog(prepared, menu, novel_text, eff_budget)
+                proposals = vr2.propose_adjacent_stage2_visual_mounts(data, catalog)
+                required = ceil(max(0.0, reduction - 1e-6) / DEFAULT_VISUAL_BEAT_SEC)
+                if required and len(proposals) >= required:
+                    # Current standalone obligations cannot be discarded, but
+                    # enough adjacent mechanical carriers exist to ask Stage2
+                    # about valid concurrency. No actual capacity is certified.
+                    evidence = dict(capacity_diag)
+                    evidence.update(adjacent_mount_proposals=proposals,
+                                    required_standalone_reduction=required, semantic_approval=False)
+                    capacity_diag = {**capacity_diag, "owner": "stage2",
+                                     "code": "stage2_episode_capacity_overflow",
+                                     "adjacent_mount_proposals": proposals,
+                                     "required_standalone_reduction": required,
+                                     "semantic_approval": False}
+                    capacity_problems = [make_problem(
+                        "stage2_episode_capacity_overflow", "episodes",
+                        f"当前固定声音与独立视觉拍超限至少{reduction:g}秒；"
+                        f"程序找到{len(proposals)}个一对一相邻同事件机械共拍候选，"
+                        f"至少需要真实合并{required}个独立视觉拍才可能满足容量。"
+                        "请逐项审核可同步性并保留全部义务/原话/时序，不能强行合拍或删减。"
+                        "本候选不是语义批准或容量通过证明。",
+                        owner="stage2", category="episode_capacity", evidence=evidence,
+                    )]
+                elif not required and not (bind_problems or merge_problems or compile_problems or admission_problems):
+                    # Total seconds can fit while exact ordered episode cuts cannot.
+                    # Probe only exact shared-source adjacent options; no output
+                    # is accepted from these diagnostic copies.
+                    from copy import deepcopy
+                    from step01_script_gen.episode_split import plan_episodes
+
+                    for option in vr2.propose_adjacent_stage2_shared_visual_mounts(data, catalog)[:6]:
+                        trial = deepcopy(data)
+                        i, j = option["standalone_beat_index"] - 1, option["voice_beat_index"] - 1
+                        left, right = trial["shot_beats"][min(i, j)], trial["shot_beats"][max(i, j)]
+                        target = trial["shot_beats"][j]
+                        target["text"] = "；".join(str(x.get("text") or "") for x in (left, right))
+                        target["purpose"] = "；".join(str(x.get("purpose") or "") for x in (left, right))
+                        target["visual_ids"] = [*option["existing_visual_ids"], option["visual_id"]]
+                        target["source_id"] = option["source_id"]
+                        del trial["shot_beats"][i]
+                        trial_result = _diagnose_stage2_attempt(
+                            trial, voice_route=True, prepared=prepared, menu=menu, novel_text=novel_text,
+                            locked=locked, stage1_input=stage1_input, eff_budget=eff_budget, eff_cap=eff_cap,
+                            normalizations=[], _allow_mount_recovery=False,
+                        )
+                        if trial_result["candidate"] is None:
+                            continue
+                        schedule = plan_episodes(novel_text, trial_result["candidate"])
+                        timing = [ep["est_sec"] for ep in schedule["episodes"]]
+                        proposal = {**option, "structural_episode_est_sec": timing}
+                        evidence = {**capacity_diag, "adjacent_mount_proposals": [proposal],
+                                    "required_standalone_reduction": 1, "semantic_approval": False}
+                        capacity_diag = {**evidence, "owner": "stage2", "code": "stage2_episode_capacity_overflow"}
+                        capacity_problems = [make_problem(
+                            "stage2_episode_capacity_overflow", "episodes",
+                            "全章总量未超限但现有顺序切点不可行。一个同源相邻共拍的离线结构试验"
+                            f"通过原生四集窗口：{timing}；该试验不是声画同时性批准。"
+                            "请只核对该合拍是否真实可呈现，保留原V、已有及新增视觉义务和其余镜头。"
+                            "不相容必须拒绝，不得为分集强行合拍。",
+                            owner="stage2", category="episode_capacity", evidence=evidence,
+                        )]
+                        break
             all_problems.extend(capacity_problems)
 
     if bind_clean and merge_clean and merged is not None:
@@ -3235,6 +3723,22 @@ def _diagnose_stage2_attempt(
         "capacity_diag": capacity_diag,
         "archive_plan": archive_plan,
     }
+
+
+def _stage2_adjacent_mount_feedback(problems):
+    for problem in problems or ():
+        evidence = problem.get("evidence") or {}
+        proposals = evidence.get("adjacent_mount_proposals") or []
+        if not proposals:
+            continue
+        packet = {"required_standalone_reduction": evidence.get("required_standalone_reduction"),
+                  "proposals": proposals, "semantic_approval": False}
+        return ("\n【程序一对一相邻共拍恢复方案】逐项判断原文时空、动作与声音同步性。"
+                "每条可行方案只消除独立视觉拍，将视觉ID及对应精确source_id挂到原V拍（已有视觉ID必须保留并追加），"
+                "同时把具体可见动作写入该拍；原V和声音文字、死亡唯一绑定、其余时序、全部义务保持。"
+                "不相容候选必须拒绝；若更多合法方式可行可另选目录；不能删义务或为达标伪造同步。\n"
+                + json.dumps(packet, ensure_ascii=False, separators=(",", ":")))
+    return ""
 
 
 def _voice_stage1_cache_key(candidate, cap: float, budget: float, known_characters):
@@ -3566,7 +4070,7 @@ def _run_voice_route_two_stage_plan(
         stage1_problems = []
         stage1_revision_diffs = pvr.build_revision_diff_evidence(
             stage1_initial_baseline or prev_data, ext_data,
-            menu=menu, novel=novel_text,
+            menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
         )
         if pvr.is_protectable_stage1_baseline(ext_data, menu=menu):
             baseline_stage1 = ext_data
@@ -3595,7 +4099,7 @@ def _run_voice_route_two_stage_plan(
         return False, evidence
 
     table, menu = _source_menu(novel_text, eff_cap)
-    context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
+    context = (_roster_block(_canonical_chars, _addr_forms, prior_partial=bool(prior_handoff and vr2.carrier_skeleton_enabled())) + _prior_handoff_block(prior_handoff)
                + _replan_block(replan_feedback))
     stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
                    + context + _selection_catalog_block(
@@ -3606,6 +4110,18 @@ def _run_voice_route_two_stage_plan(
     sem_review_on = vr2.semantic_review_enabled(semantic_reviewer)
     review_is_callable = callable(semantic_reviewer) and semantic_reviewer is not False
     llm_review_on = sem_review_on and not review_is_callable
+    carrier_split = vr2.carrier_skeleton_enabled()
+    carrier_skeleton = None
+    carrier_catalog = None
+    carrier_skeleton_error = ""
+    carrier_refinement_base = None
+    carrier_refinement_risks = []
+    carrier_refinement_lineage = []
+    carrier_program_review_ids: set[str] = set()
+    carrier_event_merges: list[dict] = []
+    carrier_event_merge_baseline = None
+    if carrier_split and not sem_review_on:
+        return _finish_fail("stage1_lock_invalid", "载体骨架模式必须开启独立语义复核", [])
 
     def _semantic_reverify_available() -> bool:
         return bool(sem_review_on and review_used < REVIEW_CALL_LIMIT)
@@ -3667,7 +4183,7 @@ def _run_voice_route_two_stage_plan(
                         "stage1_envelope": _stage1_envelope(),
                     },
                 )
-            min_needed = 1 + (1 if llm_review_on else 0) + 1
+            min_needed = 1 + (1 if llm_review_on else 0) + 1 + int(carrier_split and carrier_skeleton is None)
             failed_precheck = _budget_precheck("stage1_lock", min_needed, stage1_problems)
             if failed_precheck is not None:
                 return failed_precheck
@@ -3678,10 +4194,14 @@ def _run_voice_route_two_stage_plan(
                 stage1_semantic_revision_pending = False
             else:
                 stage1_used += 1
-            use_local = bool(
+            targeted_allfact = (
+                pvr.targeted_allfact_semantic_scope(baseline_stage1, stage1_problems)
+                if carrier_split and stage1_call_mode == "semantic_revision" else None
+            )
+            use_local = bool(targeted_allfact or (
                 isinstance(baseline_stage1, dict) and stage1_problems
                 and pvr.can_use_local_revision(baseline_stage1, stage1_problems)
-            )
+            ))
             local_scope = None
             local_allow_reorder = False
             local_allowed_ops = None
@@ -3706,6 +4226,12 @@ def _run_voice_route_two_stage_plan(
                 local_fact_permissions = pvr.compute_fact_permissions(
                     local_baseline_problems, baseline_stage1,
                 )
+                if targeted_allfact:
+                    local_scope = targeted_allfact["scope"]
+                    local_allowed_ops = targeted_allfact["allowed_ops"]
+                    local_target_req_ids = targeted_allfact["target_req_ids"]
+                    local_target_permissions = targeted_allfact["target_permissions"]
+                    local_fact_permissions = targeted_allfact["fact_permissions"]
                 local_allow_reorder = any(
                     str(p.get("category") or "") == "order_feasibility"
                     or "event_order" in str(p.get("code") or "")
@@ -3720,19 +4246,37 @@ def _run_voice_route_two_stage_plan(
                     target_req_ids=local_target_req_ids,
                     target_sec=target_sec,
                     episode_pressure=(baseline_coverage or {}).get("episode_pressure"),
+                    provisional_req_ids=vr2.initial_provisional_narration_ids(stage1_initial_baseline or baseline_stage1),
+                    semantic_review_enabled=sem_review_on and review_used == 0,
                 )
                 request_schema = pvr.local_patch_schema(
                     allow_reorder=local_allow_reorder,
                     contract_version=local_contract_version,
                     allowed_ops=local_allowed_ops,
                 )
+            elif carrier_split and carrier_refinement_base is not None and carrier_skeleton is None:
+                user_prompt = vr2.CARRIER_REFINEMENT_PROMPT + _replan_block(replan_feedback) + _carrier_refinement_prompt(carrier_skeleton_error, carrier_refinement_base, carrier_refinement_risks, menu=menu, novel=novel_text, cap=eff_cap, budget=eff_budget) + "\n完整原文表\n" + table
+                request_schema = vr2.CARRIER_REFINEMENT_SCHEMA
+            elif carrier_split and carrier_skeleton is None:
+                user_prompt = vr2.CARRIER_SKELETON_PROMPT + context + _carrier_playability_prompt(novel_text, menu, eff_cap, eff_budget) + _carrier_refinement_prompt(carrier_skeleton_error, carrier_refinement_base, carrier_refinement_risks, menu=menu, novel=novel_text, cap=eff_cap, budget=eff_budget) + "\n完整原文表\n" + _carrier_skeleton_source_table(table)
+                request_schema = vr2.CARRIER_SKELETON_SCHEMA
+            elif carrier_split:
+                user_prompt = _source_selection_prompt(
+                    carrier_skeleton, carrier_catalog, table, eff_cap, eff_budget, target_sec,
+                    stage1_problems, menu=menu, novel=novel_text,
+                ) + _replan_block(replan_feedback)
+                request_schema = vr2.SOURCE_SELECTION_SCHEMA
             else:
                 user_prompt = stage1_base + _feedback_block(
                     stage1_problems, stage1=True, draft=stage1_draft, voice_route=True,
                     program_scale=stage1_budget_watermark,
                 )
                 request_schema = vr2.FACT_SCHEMA
-            stage_action = "stage1_lock"
+            stage_action = (
+                "stage1_carrier_skeleton" if request_schema is vr2.CARRIER_SKELETON_SCHEMA else
+                "stage1_carrier_refinement" if request_schema is vr2.CARRIER_REFINEMENT_SCHEMA else
+                "stage1_source_selection" if request_schema is vr2.SOURCE_SELECTION_SCHEMA else "stage1_lock"
+            )
             round_no += 1
             actions.append({"round": round_no, "action": stage_action})
             _req = TextGenerationRequest(
@@ -3758,6 +4302,139 @@ def _run_voice_route_two_stage_plan(
                 return _finish_fail("call_failed", str(getattr(_r, "error", "")), [])
             _raw_output = str(getattr(_r, "text", "") or "")
             _data = _parse_outline_json(getattr(_r, "text", ""))
+            if request_schema is vr2.CARRIER_REFINEMENT_SCHEMA:
+                try:
+                    carrier_skeleton, carrier_catalog, roster_norms, carrier_refinement_lineage = vr2.apply_carrier_refinement(
+                        carrier_refinement_base, _data, carrier_refinement_risks, menu, novel_text, eff_cap, eff_budget,
+                    )
+                except (VoiceCompileError, ValueError, TypeError) as exc:
+                    if vr2.skeleton_refinement_required(carrier_refinement_risks):
+                        issue = _problem("carrier_refinement_invalid", "", str(exc))
+                        _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                        attempt_no=stage1_try, next_action="stop", plan_in=carrier_refinement_base)
+                        return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+                    carrier_skeleton = copy.deepcopy(carrier_refinement_base)
+                    carrier_catalog = vr2.skeleton_selection_catalog(carrier_skeleton, menu, novel_text, eff_cap)
+                    carrier_refinement_lineage = []
+                    roster_norms = [{"code": "carrier_refinement_rollback", "reason": str(exc)}]
+                stage1_initial_baseline = copy.deepcopy(carrier_event_merge_baseline or carrier_refinement_base)
+                res["revision"]["carrier_skeleton_normalizations"] = roster_norms
+                res["revision"]["carrier_refinement_lineage"] = carrier_refinement_lineage
+                res["revision"]["carrier_realizability_risks"] = vr2.skeleton_refinement_risks(
+                    carrier_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget,
+                )
+                _record_archive(stage_action, "ok", cid, [], carrier_skeleton,
+                                attempt_no=stage1_try, next_action="source_selection",
+                                plan_in=carrier_refinement_base, normalizations=roster_norms)
+                continue
+            if request_schema is vr2.CARRIER_SKELETON_SCHEMA:
+                try:
+                    normalized_skeleton, roster_norms = vr2.skeleton_close_declared_evidence(
+                        _data, menu, prior_fatal_sources=(
+                            vr2.prior_reviewed_fatal_sources(replan_feedback, novel_text) if sem_review_on else None
+                        ),
+                    )
+                    carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                    if carrier_refinement_base is not None:
+                        carrier_refinement_lineage = vr2.validate_skeleton_refinement(
+                            carrier_refinement_base, normalized_skeleton, carrier_refinement_risks,
+                        )
+                except (VoiceCompileError, ValueError, TypeError) as exc:
+                    if carrier_refinement_base is not None:
+                        normalized_skeleton = copy.deepcopy(carrier_refinement_base)
+                        carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                        carrier_refinement_lineage = []
+                        roster_norms = [{"code": "carrier_refinement_rollback", "reason": str(exc)}]
+                    else:
+                        issue = _problem("carrier_skeleton_invalid", "", str(exc))
+                        can_correct = not carrier_skeleton_error and stage1_used + 1 < STAGE1_CALL_LIMIT
+                        _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                        attempt_no=stage1_try, next_action="retry_skeleton" if can_correct else "stop")
+                        if can_correct:
+                            carrier_skeleton_error = str(exc)
+                            continue
+                        return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+                risks = vr2.skeleton_refinement_risks(normalized_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget)
+                if not carrier_event_merges and carrier_refinement_base is None and any(
+                    "joint_candidate_pool_infeasible" in row["reasons"] for row in risks
+                ):
+                    merged_skeleton, event_notes = vr2.propose_skeleton_fact_partition(
+                        normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                    )
+                    if merged_skeleton is None:
+                        merged_skeleton, event_notes = vr2.propose_skeleton_adjacent_event_merge(
+                            normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                        )
+                    if merged_skeleton is not None:
+                        carrier_event_merge_baseline = copy.deepcopy(normalized_skeleton)
+                        carrier_event_merges = event_notes
+                        roster_norms.extend(event_notes)
+                        normalized_skeleton = merged_skeleton
+                        carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                        risks = vr2.skeleton_refinement_risks(normalized_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget)
+                        res["revision"]["carrier_event_merges"] = event_notes
+                need_refinement = bool(risks) and (
+                    vr2.skeleton_refinement_required(risks)
+                    or any({"quote_statement_contains_outside_context", "source_coverage_budget_pressure"} & set(r["reasons"]) for r in risks)
+                    or vr2.skeleton_mechanical_candidate(
+                        normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                    )[0] is None
+                )
+                if need_refinement and not carrier_skeleton_error and stage1_used + 1 < STAGE1_CALL_LIMIT:
+                    carrier_refinement_base = copy.deepcopy(normalized_skeleton)
+                    carrier_refinement_risks = vr2.prioritized_skeleton_refinement_risks(risks)
+                    carrier_skeleton_error = "高风险义务需在锁定前按来源与载体精修"
+                    _record_archive(stage_action, "needs_refinement", cid, [], normalized_skeleton,
+                                    attempt_no=stage1_try, next_action="retry_skeleton",
+                                    plan_in=_data, normalizations=[*roster_norms, {"code":"carrier_realizability_risks","risks":risks, "refinement_target_ids":[r["requirement_id"] for r in carrier_refinement_risks]}])
+                    continue
+                carrier_skeleton = normalized_skeleton
+                stage1_initial_baseline = copy.deepcopy(carrier_event_merge_baseline or carrier_refinement_base or carrier_skeleton)
+                res["revision"]["carrier_skeleton_normalizations"] = roster_norms
+                res["revision"]["carrier_refinement_lineage"] = carrier_refinement_lineage
+                res["revision"]["carrier_realizability_risks"] = risks
+                _record_archive(stage_action, "ok", cid, [], carrier_skeleton,
+                                attempt_no=stage1_try, next_action="source_selection",
+                                plan_in=_data, normalizations=roster_norms)
+                continue
+            if request_schema is vr2.SOURCE_SELECTION_SCHEMA:
+                try:
+                    _data, invalid_reselect = vr2.apply_or_repair_skeleton_source_selection(
+                        carrier_skeleton, _data, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                    )
+                    _data, program_reselect = vr2.repair_skeleton_combined_selection(
+                        carrier_skeleton, _data, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                        replan_feedback=replan_feedback,
+                    )
+                    program_reselect = [*invalid_reselect, *program_reselect]
+                    carrier_program_review_ids.update(
+                        row["requirement_id"] for row in program_reselect if row["delivery"] == vr2.DELIVERY_NARRATION
+                    )
+                    if program_reselect:
+                        res["revision"]["carrier_program_reselection"] = program_reselect
+                    if prior_handoff and _canonical_chars:
+                        additions = vr2.source_grounded_chapter_roster_additions(_data, _canonical_chars, menu, novel_text)
+                        _canonical_chars.extend(row["name"] for row in additions)
+                        if additions:
+                            res["revision"]["chapter_roster_source_grounded_additions"] = additions
+                        _data, pruned = vr2.prune_unreferenced_chapter_roster(
+                            _data, _canonical_chars, menu, novel_text,
+                            allow_narration_mentions=sem_review_on, address_forms=_addr_forms,
+                        )
+                        if pruned:
+                            res["revision"]["chapter_roster_unused_pruned"] = pruned
+                            carrier_program_review_ids.update(
+                                rid for row in pruned for rid in row.get("requirement_ids", ())
+                            )
+                except (VoiceCompileError, ValueError, TypeError) as exc:
+                    issue = _problem("source_selection_invalid", "", str(exc))
+                    _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                    attempt_no=stage1_try, next_action="stop", plan_in=carrier_skeleton)
+                    return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+                stage1_revision_diffs = pvr.build_revision_diff_evidence(
+                    stage1_initial_baseline or carrier_skeleton, _data, menu=menu, novel=novel_text,
+                    lineage=carrier_refinement_lineage,
+                )
             _archive_plan_out = _data if isinstance(_data, dict) else None
             _local_rejected = False
             _local_rejection_code = ""
@@ -3845,7 +4522,7 @@ def _run_voice_route_two_stage_plan(
                         stage1_problems = clone_probs
                         stage1_revision_diffs = pvr.build_revision_diff_evidence(
                             stage1_initial_baseline or baseline_stage1, clone,
-                            menu=menu, novel=novel_text, lineage=applied.get("lineage"),
+                            menu=menu, novel=novel_text, lineage=[*carrier_refinement_lineage, *(applied.get("lineage") or ())],
                         )
                         if applied.get("lineage"):
                             res["revision"].setdefault("lineage_audit", []).append({
@@ -3947,7 +4624,7 @@ def _run_voice_route_two_stage_plan(
                                     _archive_plan_out = _data
                                     stage1_revision_diffs = pvr.build_revision_diff_evidence(
                                         stage1_initial_baseline or baseline_stage1, _data,
-                                        menu=menu, novel=novel_text,
+                                        menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
                                     )
                                     if stage1_problems:
                                         baseline_stage1 = _data
@@ -4075,7 +4752,7 @@ def _run_voice_route_two_stage_plan(
                             stage1_problems = _cand_pros
                             stage1_revision_diffs = pvr.build_revision_diff_evidence(
                                 stage1_initial_baseline or baseline_stage1, _data,
-                                menu=menu, novel=novel_text,
+                                menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
                             )
                             if _cand_pros:
                                 baseline_stage1 = _data
@@ -4260,6 +4937,9 @@ def _run_voice_route_two_stage_plan(
             if _locked_cand is not None and not stage1_problems:
                 locked = _locked_cand
             if not sem_review_on:
+                if prepared is not None and prepared.snapshot.get("attributed_voice_evidence"):
+                    return _finish_fail("stage1_lock_invalid", "异常声音归因必须通过独立语义复核",
+                                        [_problem("attributed_voice_review_missing", "semantic_review", "异常声音归因未经独立复核")])
                 attempts.append({
                     "stage": stage_action, "code": "ok", "call_id": cid,
                     "problems": [], "action": stage_action, "next_action": "stage2_fill",
@@ -4340,7 +5020,7 @@ def _run_voice_route_two_stage_plan(
 
             if review_is_callable:
                 packet = vr2.semantic_review_packet(
-                    prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
+                    prepared, novel_text, revision_diffs=stage1_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                 )
                 review_round = round_no
                 protocol_reminder = ""
@@ -4366,11 +5046,13 @@ def _run_voice_route_two_stage_plan(
                             raw_findings, prepared, novel_text=novel_text,
                             retained_findings=retained_findings,
                             allow_bare_list=True,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                         retained_findings = None
                     else:
                         outcome = vr2.evaluate_semantic_review_payload(
                             raw_findings, prepared, novel_text=novel_text,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                     if outcome["protocol_errors"]:
                         if outcome.get("normalizations"):
@@ -4383,7 +5065,8 @@ def _run_voice_route_two_stage_plan(
                             ),
                             stage1=True,
                         )
-                        can_retry_protocol = protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                        can_retry_protocol = (protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                                              and not outcome.get("event_merge_rejected"))
                         protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
                         attempts.append({
                             "stage": "stage1_semantic_review", "code": "illegal", "call_id": "",
@@ -4502,7 +5185,7 @@ def _run_voice_route_two_stage_plan(
                             protocol_reminder = ""
                             packet = vr2.semantic_review_packet(
                                 prepared, novel_text,
-                                revision_diffs=stage1_revision_diffs or None,
+                                revision_diffs=stage1_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                             )
                             continue
                         sem_issues = ext["remaining_issues"]
@@ -4581,6 +5264,7 @@ def _run_voice_route_two_stage_plan(
                                     attempt_no=stage1_try, next_action="stage2_fill",
                                     plan_in=stage1_draft, record_round=review_round,
                                     normalizations=outcome.get("normalizations"))
+                    prepared = vr2.bind_attributed_review(prepared, novel_text, raw_findings)
                     locked = _locked_cand
                     locked_data = _data if isinstance(_data, dict) else None
                     break
@@ -4602,7 +5286,7 @@ def _run_voice_route_two_stage_plan(
                             attempt_no=stage1_try, next_action="stage1_semantic_review",
                             plan_in=stage1_draft, record_round=review_round)
             packet = vr2.semantic_review_packet(
-                prepared, novel_text, revision_diffs=stage1_revision_diffs or None,
+                prepared, novel_text, revision_diffs=stage1_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
             )
             protocol_reminder = ""
             retained_findings = None
@@ -4637,6 +5321,7 @@ def _run_voice_route_two_stage_plan(
                     + json.dumps(vr2.semantic_review_wire_view(packet), ensure_ascii=False, separators=(",", ":"))
                     + "\n本章原文\n"
                     + novel_text
+                    + vr2.semantic_review_output_footer(packet)
                     + protocol_reminder
                 )
                 _rev_req = TextGenerationRequest(
@@ -4677,11 +5362,13 @@ def _run_voice_route_two_stage_plan(
                         _rev_data, prepared, novel_text=novel_text,
                         retained_findings=retained_findings,
                         allow_bare_list=False,
+                        required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                     )
                     retained_findings = None
                 else:
                     outcome = vr2.evaluate_semantic_review_payload(
                         _rev_data, prepared, novel_text=novel_text, allow_bare_list=False,
+                        required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                     )
                 if outcome["protocol_errors"]:
                     if outcome.get("normalizations"):
@@ -4694,7 +5381,8 @@ def _run_voice_route_two_stage_plan(
                         ),
                         stage1=True,
                     )
-                    can_retry_protocol = protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                    can_retry_protocol = (protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                                              and not outcome.get("event_merge_rejected"))
                     protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
                     attempts.append({
                         "stage": "stage1_semantic_review",
@@ -4818,7 +5506,7 @@ def _run_voice_route_two_stage_plan(
                         protocol_reminder = ""
                         packet = vr2.semantic_review_packet(
                             prepared, novel_text,
-                            revision_diffs=stage1_revision_diffs or None,
+                            revision_diffs=stage1_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(stage1_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                         continue
                     sem_issues = ext["remaining_issues"]
@@ -4856,6 +5544,7 @@ def _run_voice_route_two_stage_plan(
                                 attempt_no=stage1_try, next_action=_rev_next, plan_in=packet,
                                 normalizations=outcome.get("normalizations"))
                 if not _rev_probs:
+                    prepared = vr2.bind_attributed_review(prepared, novel_text, _rev_data)
                     locked = _locked_cand
                     locked_data = _data if isinstance(_data, dict) else None
                     break
@@ -4924,9 +5613,22 @@ def _run_voice_route_two_stage_plan(
                 res["revision"]["scale_metrics"] = scale_metrics
                 locked_snapshot["scale_metrics"] = scale_metrics
         locked_snapshot.update(voice_lock=prepared.snapshot, source_plan=stage1_input)
-        stage2_base = (vr2.BEAT_PROMPT + context + "\n原文表\n" + table
+        stage2_base = (vr2.BEAT_PROMPT + ("\n每拍 voice_id 只能是一个独立 V 编号或空串，禁止逗号拼接、数组或把两个 V 合并成一个。"
+                        "锁定声音每个 V 都按序各有一拍；声音下同步呈现有依据的可见动作，"
+                        "不要为已在有声拍承担的画面重复新增纯视觉拍。"
+                        if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
-                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text))
+                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text)
+                       + ("\n【同源声画共拍目录】下列仅是机械可共拍候选，不是语义批准。"
+                          "真实可同步呈现的视觉义务可挂到该 V 节拍，保留全部视觉ID、原话、动作时序；"
+                          "不同动作阶段仍需分别表现，不为预算强行并拍。一个 V 仍仅挂载一次。"
+                          "若 source_basis=independent_visual_source_same_fact，普通非跨镜声音在该拍按原V号完整播放，"
+                          "source_id独立覆盖同事件同事实的可见义务；仅在确实能同步呈现、角色和时空真实相容时共拍。"
+                          "绝不能改变原声、说话人、先后因果或给连续跨镜声段使用独立画面来源。"
+                          "每个视觉义务恰好绑定一次；尽量少建独立静默拍。soft_max_standalone_visual_beats 是规划参考，不是验收硬限。\n"
+                          + json.dumps(vr2.stage2_visual_mount_catalog(prepared, menu, novel_text, eff_budget),
+                                       ensure_ascii=False, separators=(",", ":"))
+                          if continuous_narration_enabled() else ""))
         stage2_problems: list[dict] = []
         stage2_draft = None
         stage2_normalizations: list[dict] = []
@@ -4955,7 +5657,7 @@ def _run_voice_route_two_stage_plan(
             stage2_used += 1
             user_prompt = stage2_base + _feedback_block(
                 stage2_problems, stage1=False, draft=stage2_draft, voice_route=True,
-            )
+            ) + _stage2_adjacent_mount_feedback(stage2_problems)
             round_no += 1
             actions.append({"round": round_no, "action": "stage2_fill"})
             _req = TextGenerationRequest(
@@ -5338,7 +6040,7 @@ def _run_two_stage_legacy_plan(
     menu: dict = {}
     if voice_route:
         table, menu = _source_menu(novel_text, eff_cap)
-        context = (_roster_block(_canonical_chars, _addr_forms) + _prior_handoff_block(prior_handoff)
+        context = (_roster_block(_canonical_chars, _addr_forms, prior_partial=bool(prior_handoff and vr2.carrier_skeleton_enabled())) + _prior_handoff_block(prior_handoff)
                    + _replan_block(replan_feedback))
         stage1_base = (vr2.FACT_PROMPT + f"\n单镜 {eff_cap:g} 秒，全章声音上限 {eff_budget:g} 秒。"
                        + context + _selection_catalog_block(
@@ -5360,6 +6062,16 @@ def _run_two_stage_legacy_plan(
     baseline_coverage: dict | None = None
     legacy_initial_baseline = None
     legacy_revision_diffs: list[dict] = []
+    carrier_split = voice_route and vr2.carrier_skeleton_enabled()
+    carrier_skeleton = None
+    carrier_catalog = None
+    carrier_skeleton_error = ""
+    carrier_refinement_base = None
+    carrier_refinement_risks = []
+    carrier_refinement_lineage = []
+    carrier_program_review_ids: set[str] = set()
+    carrier_event_merges: list[dict] = []
+    carrier_event_merge_baseline = None
     locked: LockedStage1 | None = None
     attempt_no = 0
     legacy_stage1_used = 0
@@ -5532,7 +6244,7 @@ def _run_two_stage_legacy_plan(
         stage1_problems = []
         legacy_revision_diffs = pvr.build_revision_diff_evidence(
             legacy_initial_baseline or prev_data, ext_data,
-            menu=menu, novel=novel_text,
+            menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
         )
         if pvr.is_protectable_stage1_baseline(ext_data, menu=menu):
             baseline_stage1 = ext_data
@@ -5558,6 +6270,8 @@ def _run_two_stage_legacy_plan(
             and review_used < REVIEW_CALL_LIMIT
         )
 
+    if carrier_split and not vr2.semantic_review_enabled(semantic_reviewer):
+        return _finish_fail("stage1_lock_invalid", "载体骨架模式必须开启独立语义复核", [])
     while True:
         legacy_stage1_call_mode = (
             "semantic_revision" if legacy_semantic_revision_pending else "mechanical"
@@ -5607,10 +6321,14 @@ def _run_two_stage_legacy_plan(
             legacy_semantic_revision_pending = False
         else:
             legacy_stage1_used += 1
-        use_local = bool(
+        targeted_allfact = (
+            pvr.targeted_allfact_semantic_scope(baseline_stage1, stage1_problems)
+            if carrier_split and legacy_stage1_call_mode == "semantic_revision" else None
+        )
+        use_local = bool(targeted_allfact or (
             voice_route and isinstance(baseline_stage1, dict) and stage1_problems
             and pvr.can_use_local_revision(baseline_stage1, stage1_problems)
-        )
+        ))
         local_scope = None
         local_allow_reorder = False
         local_allowed_ops = None
@@ -5635,6 +6353,12 @@ def _run_two_stage_legacy_plan(
             local_fact_permissions = pvr.compute_fact_permissions(
                 local_baseline_problems, baseline_stage1,
             )
+            if targeted_allfact:
+                local_scope = targeted_allfact["scope"]
+                local_allowed_ops = targeted_allfact["allowed_ops"]
+                local_target_req_ids = targeted_allfact["target_req_ids"]
+                local_target_permissions = targeted_allfact["target_permissions"]
+                local_fact_permissions = targeted_allfact["fact_permissions"]
             local_allow_reorder = any(
                 str(p.get("category") or "") == "order_feasibility"
                 or "event_order" in str(p.get("code") or "")
@@ -5649,19 +6373,37 @@ def _run_two_stage_legacy_plan(
                 target_req_ids=local_target_req_ids,
                 target_sec=target_sec,
                 episode_pressure=(baseline_coverage or {}).get("episode_pressure"),
+                provisional_req_ids=vr2.initial_provisional_narration_ids(legacy_initial_baseline or baseline_stage1),
+                semantic_review_enabled=_legacy_semantic_reverify_available() and review_used == 0,
             )
             request_schema = pvr.local_patch_schema(
                 allow_reorder=local_allow_reorder,
                 contract_version=local_contract_version,
                 allowed_ops=local_allowed_ops,
             )
+        elif carrier_split and carrier_refinement_base is not None and carrier_skeleton is None:
+            user_prompt = vr2.CARRIER_REFINEMENT_PROMPT + _replan_block(replan_feedback) + _carrier_refinement_prompt(carrier_skeleton_error, carrier_refinement_base, carrier_refinement_risks, menu=menu, novel=novel_text, cap=eff_cap, budget=eff_budget) + "\n完整原文表\n" + table
+            request_schema = vr2.CARRIER_REFINEMENT_SCHEMA
+        elif carrier_split and carrier_skeleton is None:
+            user_prompt = vr2.CARRIER_SKELETON_PROMPT + context + _carrier_playability_prompt(novel_text, menu, eff_cap, eff_budget) + _carrier_refinement_prompt(carrier_skeleton_error, carrier_refinement_base, carrier_refinement_risks, menu=menu, novel=novel_text, cap=eff_cap, budget=eff_budget) + "\n完整原文表\n" + _carrier_skeleton_source_table(table)
+            request_schema = vr2.CARRIER_SKELETON_SCHEMA
+        elif carrier_split:
+            user_prompt = _source_selection_prompt(
+                carrier_skeleton, carrier_catalog, table, eff_cap, eff_budget, target_sec,
+                stage1_problems, menu=menu, novel=novel_text,
+            ) + _replan_block(replan_feedback)
+            request_schema = vr2.SOURCE_SELECTION_SCHEMA
         else:
             user_prompt = stage1_base + _feedback_block(
                 stage1_problems, stage1=True, draft=stage1_draft, voice_route=voice_route,
                 program_scale=legacy_stage1_budget_watermark,
             )
             request_schema = vr2.FACT_SCHEMA if voice_route else STAGE1_SCHEMA
-        stage_action = "stage1_lock"
+        stage_action = (
+            "stage1_carrier_skeleton" if request_schema is vr2.CARRIER_SKELETON_SCHEMA else
+                "stage1_carrier_refinement" if request_schema is vr2.CARRIER_REFINEMENT_SCHEMA else
+            "stage1_source_selection" if request_schema is vr2.SOURCE_SELECTION_SCHEMA else "stage1_lock"
+        )
         round_no += 1
         actions.append({"round": round_no, "action": stage_action})
         _req = TextGenerationRequest(
@@ -5687,6 +6429,140 @@ def _run_two_stage_legacy_plan(
             return _finish_fail("call_failed", str(getattr(_r, "error", "")), [])
         _raw_output = str(getattr(_r, "text", "") or "")
         _data = _parse_outline_json(getattr(_r, "text", ""))
+        if request_schema is vr2.CARRIER_REFINEMENT_SCHEMA:
+            try:
+                carrier_skeleton, carrier_catalog, roster_norms, carrier_refinement_lineage = vr2.apply_carrier_refinement(
+                    carrier_refinement_base, _data, carrier_refinement_risks, menu, novel_text, eff_cap, eff_budget,
+                )
+            except (VoiceCompileError, ValueError, TypeError) as exc:
+                if vr2.skeleton_refinement_required(carrier_refinement_risks):
+                    issue = _problem("carrier_refinement_invalid", "", str(exc))
+                    _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                    attempt_no=attempt_no, next_action="stop", plan_in=carrier_refinement_base)
+                    return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+                carrier_skeleton = copy.deepcopy(carrier_refinement_base)
+                carrier_catalog = vr2.skeleton_selection_catalog(carrier_skeleton, menu, novel_text, eff_cap)
+                carrier_refinement_lineage = []
+                roster_norms = [{"code": "carrier_refinement_rollback", "reason": str(exc)}]
+            legacy_initial_baseline = copy.deepcopy(carrier_event_merge_baseline or carrier_refinement_base)
+            res["revision"]["carrier_skeleton_normalizations"] = roster_norms
+            res["revision"]["carrier_refinement_lineage"] = carrier_refinement_lineage
+            res["revision"]["carrier_realizability_risks"] = vr2.skeleton_refinement_risks(
+                carrier_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget,
+            )
+            _record_archive(stage_action, "ok", cid, [], carrier_skeleton,
+                            attempt_no=attempt_no, next_action="source_selection",
+                            plan_in=carrier_refinement_base, normalizations=roster_norms)
+            continue
+        if request_schema is vr2.CARRIER_SKELETON_SCHEMA:
+            try:
+                normalized_skeleton, roster_norms = vr2.skeleton_close_declared_evidence(
+                    _data, menu, prior_fatal_sources=(
+                        vr2.prior_reviewed_fatal_sources(replan_feedback, novel_text) if vr2.semantic_review_enabled(semantic_reviewer) else None
+                    ),
+                )
+                carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                if carrier_refinement_base is not None:
+                    carrier_refinement_lineage = vr2.validate_skeleton_refinement(
+                        carrier_refinement_base, normalized_skeleton, carrier_refinement_risks,
+                    )
+            except (VoiceCompileError, ValueError, TypeError) as exc:
+                if carrier_refinement_base is not None:
+                    normalized_skeleton = copy.deepcopy(carrier_refinement_base)
+                    carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                    carrier_refinement_lineage = []
+                    roster_norms = [{"code": "carrier_refinement_rollback", "reason": str(exc)}]
+                else:
+                    issue = _problem("carrier_skeleton_invalid", "", str(exc))
+                    can_correct = not carrier_skeleton_error and legacy_stage1_used + 1 < stage1_limit
+                    _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                    attempt_no=attempt_no, next_action="retry_skeleton" if can_correct else "stop")
+                    if can_correct:
+                        carrier_skeleton_error = str(exc)
+                        continue
+                    return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+            risks = vr2.skeleton_refinement_risks(normalized_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget)
+            if not carrier_event_merges and carrier_refinement_base is None and any(
+                "joint_candidate_pool_infeasible" in row["reasons"] for row in risks
+            ):
+                merged_skeleton, event_notes = vr2.propose_skeleton_fact_partition(
+                    normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                )
+                if merged_skeleton is None:
+                    merged_skeleton, event_notes = vr2.propose_skeleton_adjacent_event_merge(
+                        normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                    )
+                if merged_skeleton is not None:
+                    carrier_event_merge_baseline = copy.deepcopy(normalized_skeleton)
+                    carrier_event_merges = event_notes
+                    roster_norms.extend(event_notes)
+                    normalized_skeleton = merged_skeleton
+                    carrier_catalog = vr2.skeleton_selection_catalog(normalized_skeleton, menu, novel_text, eff_cap)
+                    risks = vr2.skeleton_refinement_risks(normalized_skeleton, carrier_catalog, novel_text, menu, eff_cap, eff_budget)
+                    res["revision"]["carrier_event_merges"] = event_notes
+            need_refinement = bool(risks) and (
+                vr2.skeleton_refinement_required(risks)
+                    or any({"quote_statement_contains_outside_context", "source_coverage_budget_pressure"} & set(r["reasons"]) for r in risks)
+                    or vr2.skeleton_mechanical_candidate(
+                    normalized_skeleton, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                )[0] is None
+            )
+            if need_refinement and not carrier_skeleton_error and legacy_stage1_used + 1 < stage1_limit:
+                carrier_refinement_base = copy.deepcopy(normalized_skeleton)
+                carrier_refinement_risks = vr2.prioritized_skeleton_refinement_risks(risks)
+                carrier_skeleton_error = "高风险义务需在锁定前按来源与载体精修"
+                _record_archive(stage_action, "needs_refinement", cid, [], normalized_skeleton,
+                                attempt_no=attempt_no, next_action="retry_skeleton",
+                                plan_in=_data, normalizations=[*roster_norms, {"code":"carrier_realizability_risks","risks":risks, "refinement_target_ids":[r["requirement_id"] for r in carrier_refinement_risks]}])
+                continue
+            carrier_skeleton = normalized_skeleton
+            legacy_initial_baseline = copy.deepcopy(carrier_event_merge_baseline or carrier_refinement_base or carrier_skeleton)
+            res["revision"]["carrier_skeleton_normalizations"] = roster_norms
+            res["revision"]["carrier_refinement_lineage"] = carrier_refinement_lineage
+            res["revision"]["carrier_realizability_risks"] = risks
+            _record_archive(stage_action, "ok", cid, [], carrier_skeleton,
+                            attempt_no=attempt_no, next_action="source_selection",
+                            plan_in=_data, normalizations=roster_norms)
+            continue
+        if request_schema is vr2.SOURCE_SELECTION_SCHEMA:
+            try:
+                _data, invalid_reselect = vr2.apply_or_repair_skeleton_source_selection(
+                    carrier_skeleton, _data, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                )
+                _data, program_reselect = vr2.repair_skeleton_combined_selection(
+                    carrier_skeleton, _data, carrier_catalog, menu, novel_text, eff_cap, eff_budget,
+                    replan_feedback=replan_feedback,
+                )
+                program_reselect = [*invalid_reselect, *program_reselect]
+                carrier_program_review_ids.update(
+                    row["requirement_id"] for row in program_reselect if row["delivery"] == vr2.DELIVERY_NARRATION
+                )
+                if program_reselect:
+                    res["revision"]["carrier_program_reselection"] = program_reselect
+                if prior_handoff and _canonical_chars:
+                    additions = vr2.source_grounded_chapter_roster_additions(_data, _canonical_chars, menu, novel_text)
+                    _canonical_chars.extend(row["name"] for row in additions)
+                    if additions:
+                        res["revision"]["chapter_roster_source_grounded_additions"] = additions
+                    _data, pruned = vr2.prune_unreferenced_chapter_roster(
+                        _data, _canonical_chars, menu, novel_text,
+                        allow_narration_mentions=vr2.semantic_review_enabled(semantic_reviewer),
+                        address_forms=_addr_forms,
+                    )
+                    if pruned:
+                        res["revision"]["chapter_roster_unused_pruned"] = pruned
+                        carrier_program_review_ids.update(
+                            rid for row in pruned for rid in row.get("requirement_ids", ())
+                        )
+            except (VoiceCompileError, ValueError, TypeError) as exc:
+                issue = _problem("source_selection_invalid", "", str(exc))
+                _record_archive(stage_action, "illegal", cid, [issue], _data,
+                                attempt_no=attempt_no, next_action="stop", plan_in=carrier_skeleton)
+                return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+            legacy_revision_diffs = pvr.build_revision_diff_evidence(
+                legacy_initial_baseline or carrier_skeleton, _data, menu=menu, novel=novel_text,
+                lineage=carrier_refinement_lineage,
+            )
         _archive_plan_out = _data if isinstance(_data, dict) else None
         _local_rejected = False
         _local_rejection_code = ""
@@ -5772,7 +6648,7 @@ def _run_two_stage_legacy_plan(
                     stage1_problems = clone_probs
                     legacy_revision_diffs = pvr.build_revision_diff_evidence(
                         legacy_initial_baseline or baseline_stage1, clone,
-                        menu=menu, novel=novel_text, lineage=applied.get("lineage"),
+                        menu=menu, novel=novel_text, lineage=[*carrier_refinement_lineage, *(applied.get("lineage") or ())],
                     )
                     if applied.get("lineage"):
                         res["revision"].setdefault("lineage_audit", []).append({
@@ -5876,7 +6752,7 @@ def _run_two_stage_legacy_plan(
                                 _archive_plan_out = _data
                                 legacy_revision_diffs = pvr.build_revision_diff_evidence(
                                     legacy_initial_baseline or baseline_stage1, _data,
-                                    menu=menu, novel=novel_text,
+                                    menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
                                 )
                                 if stage1_problems:
                                     baseline_stage1 = _data
@@ -6005,7 +6881,7 @@ def _run_two_stage_legacy_plan(
                         stage1_problems = _cand_pros
                         legacy_revision_diffs = pvr.build_revision_diff_evidence(
                             legacy_initial_baseline or baseline_stage1, _data,
-                            menu=menu, novel=novel_text,
+                            menu=menu, novel=novel_text, lineage=carrier_refinement_lineage,
                         )
                         if _cand_pros:
                             baseline_stage1 = _data
@@ -6269,9 +7145,13 @@ def _run_two_stage_legacy_plan(
                 stage1_draft = _data if isinstance(_data, dict) else None
                 continue
         _run_sem_review = _legacy_run_sem_review
+        if (_locked_cand is not None and not stage1_problems and not _run_sem_review
+                and prepared is not None and prepared.snapshot.get("attributed_voice_evidence")):
+            return _finish_fail("stage1_lock_invalid", "异常声音归因必须通过独立语义复核",
+                                [_problem("attributed_voice_review_missing", "semantic_review", "异常声音归因未经独立复核")])
         if _locked_cand is not None and not stage1_problems and _run_sem_review:
             review_packet = vr2.semantic_review_packet(
-                prepared, novel_text, revision_diffs=legacy_revision_diffs or None,
+                prepared, novel_text, revision_diffs=legacy_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
             )
             if callable(semantic_reviewer):
                 protocol_reminder = ""
@@ -6297,11 +7177,13 @@ def _run_two_stage_legacy_plan(
                             raw_findings, prepared, novel_text=novel_text,
                             retained_findings=retained_findings,
                             allow_bare_list=True,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                         retained_findings = None
                     else:
                         outcome = vr2.evaluate_semantic_review_payload(
                             raw_findings, prepared, novel_text=novel_text,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                     if outcome["protocol_errors"]:
                         if outcome.get("normalizations"):
@@ -6316,7 +7198,8 @@ def _run_two_stage_legacy_plan(
                             ),
                             stage1=True,
                         )
-                        can_retry_protocol = protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                        can_retry_protocol = (protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                                              and not outcome.get("event_merge_rejected"))
                         protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
                         attempts.append({
                             "stage": "stage1_semantic_review", "code": "illegal", "call_id": "",
@@ -6441,7 +7324,7 @@ def _run_two_stage_legacy_plan(
                             protocol_reminder = ""
                             review_packet = vr2.semantic_review_packet(
                                 prepared, novel_text,
-                                revision_diffs=legacy_revision_diffs or None,
+                                revision_diffs=legacy_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                             )
                             continue
                         sem_issues = ext["remaining_issues"]
@@ -6498,6 +7381,8 @@ def _run_two_stage_legacy_plan(
                                 },
                             )
                         legacy_semantic_revision_pending = True
+                    else:
+                        prepared = vr2.bind_attributed_review(prepared, novel_text, raw_findings)
                     break
             else:
                 attempts.append({
@@ -6542,6 +7427,7 @@ def _run_two_stage_legacy_plan(
                         + json.dumps(vr2.semantic_review_wire_view(review_packet), ensure_ascii=False, separators=(",", ":"))
                         + "\n本章原文\n"
                         + novel_text
+                        + vr2.semantic_review_output_footer(review_packet)
                         + protocol_reminder
                     )
                     _rev_req = TextGenerationRequest(
@@ -6582,11 +7468,13 @@ def _run_two_stage_legacy_plan(
                             _rev_data, prepared, novel_text=novel_text,
                             retained_findings=retained_findings,
                             allow_bare_list=False,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                         retained_findings = None
                     else:
                         outcome = vr2.evaluate_semantic_review_payload(
                             _rev_data, prepared, novel_text=novel_text, allow_bare_list=False,
+                            required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                         )
                     if outcome["protocol_errors"]:
                         if outcome.get("normalizations"):
@@ -6601,7 +7489,8 @@ def _run_two_stage_legacy_plan(
                             ),
                             stage1=True,
                         )
-                        can_retry_protocol = protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                        can_retry_protocol = (protocol_retry_used < REVIEW_PROTOCOL_RETRY_LIMIT
+                                              and not outcome.get("event_merge_rejected"))
                         protocol_next = "retry_semantic_review" if can_retry_protocol else "stop"
                         attempts.append({
                             "stage": "stage1_semantic_review",
@@ -6732,7 +7621,7 @@ def _run_two_stage_legacy_plan(
                             protocol_reminder = ""
                             review_packet = vr2.semantic_review_packet(
                                 prepared, novel_text,
-                                revision_diffs=legacy_revision_diffs or None,
+                                revision_diffs=legacy_revision_diffs or None, required_review_ids=(vr2.provisional_reselect_review_ids(legacy_initial_baseline, _data) | vr2.source_reselection_review_ids(_data, carrier_program_review_ids)), required_event_merges=carrier_event_merges,
                             )
                             continue
                         sem_issues = ext["remaining_issues"]
@@ -6764,6 +7653,7 @@ def _run_two_stage_legacy_plan(
                                     attempt_no=attempt_no, next_action=_rev_next, plan_in=review_packet,
                                     normalizations=outcome.get("normalizations"))
                     if not _rev_probs:
+                        prepared = vr2.bind_attributed_review(prepared, novel_text, _rev_data)
                         locked = _locked_cand
                         break
                     stage1_problems = _rev_probs
@@ -6870,9 +7760,22 @@ def _run_two_stage_legacy_plan(
     if voice_route:
         stage1_input = _data
         locked_snapshot.update(voice_lock=prepared.snapshot, source_plan=stage1_input)
-        stage2_base = (vr2.BEAT_PROMPT + context + "\n原文表\n" + table
+        stage2_base = (vr2.BEAT_PROMPT + ("\n每拍 voice_id 只能是一个独立 V 编号或空串，禁止逗号拼接、数组或把两个 V 合并成一个。"
+                        "锁定声音每个 V 都按序各有一拍；声音下同步呈现有依据的可见动作，"
+                        "不要为已在有声拍承担的画面重复新增纯视觉拍。"
+                        if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
-                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text))
+                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text)
+                       + ("\n【同源声画共拍目录】下列仅是机械可共拍候选，不是语义批准。"
+                          "真实可同步呈现的视觉义务可挂到该 V 节拍，保留全部视觉ID、原话、动作时序；"
+                          "不同动作阶段仍需分别表现，不为预算强行并拍。一个 V 仍仅挂载一次。"
+                          "若 source_basis=independent_visual_source_same_fact，普通非跨镜声音在该拍按原V号完整播放，"
+                          "source_id独立覆盖同事件同事实的可见义务；仅在确实能同步呈现、角色和时空真实相容时共拍。"
+                          "绝不能改变原声、说话人、先后因果或给连续跨镜声段使用独立画面来源。"
+                          "每个视觉义务恰好绑定一次；尽量少建独立静默拍。soft_max_standalone_visual_beats 是规划参考，不是验收硬限。\n"
+                          + json.dumps(vr2.stage2_visual_mount_catalog(prepared, menu, novel_text, eff_budget),
+                                       ensure_ascii=False, separators=(",", ":"))
+                          if continuous_narration_enabled() else ""))
     else:
         stage2_base = _build_stage2_prompt(
             novel_text, locked, cap=eff_cap,
@@ -6893,7 +7796,7 @@ def _run_two_stage_legacy_plan(
             )
         user_prompt = stage2_base + _feedback_block(
             stage2_problems, stage1=False, draft=stage2_draft, voice_route=voice_route,
-        )
+        ) + _stage2_adjacent_mount_feedback(stage2_problems)
         round_no += 1
         actions.append({"round": round_no, "action": "stage2_fill"})
         _req = TextGenerationRequest(

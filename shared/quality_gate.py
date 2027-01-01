@@ -130,7 +130,7 @@ def _stable_payload(script: dict, *, include_world=True, include_speech=True) ->
         "outline", "chapter_outline", "characters", "shots", "hook", "narration",
         "negative_prompt", "scene_objects", "resolution", "ratio", "fps",
         "render_style", "fatal_victims", "fatal_victim",
-    ) + (("spatial_contract",) if include_world else ())
+    ) + (("spatial_contract", "director_source_placement_review") if include_world else ())
     payload = {k: script.get(k) for k in keys if k in script}
     if "shots" in payload:
         payload["shots"] = [_semantic_shot(s, include_world=include_world, include_speech=include_speech)

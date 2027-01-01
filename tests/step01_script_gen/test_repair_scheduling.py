@@ -217,6 +217,9 @@ def test_world_sources_at_send_are_read_only_and_do_not_change_scheduling(monkey
     placed = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow"}
     doc = script(shot(1, [actor], [actor], props=[placed]),
                  shot(2, prev=1, full=True), shot(3, prev=2, full=True))
+    # Scheduling diagnostics also record the real remaining wall-clock budget.
+    # Freeze only that telemetry for the two otherwise identical runs.
+    monkeypatch.setattr(rr._mrt, "_budget_left_sec", lambda: 1200.0)
     # Two targets share evidence, but the source is not itself a repair target.
     monkeypatch.setattr(rr._msc, "_collect_repair_warnings",
                         lambda s, *_: {"issues": world_state.replay_world_state(s)["findings"]})

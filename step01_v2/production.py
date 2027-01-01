@@ -34,7 +34,7 @@ from .authoring import (
     scale_repair_packet,
     validated_scale_edit,
 )
-from .chapter import voice_assignment_issues
+from .chapter import voice_assignment_issues, voice_carrier_binding_issues
 from .compiler import (
     _space_data, frozen_frame_issues, replayed_events,
     DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked_any, normalize_flashback_timelines,
@@ -42,7 +42,7 @@ from .compiler import (
 )
 from .frame_protocol import normalize_motion_label
 from .handoff import (
-    native_opening_contract, native_opening_issues,
+    native_opening_contract, native_opening_issues, effective_identity_handoff,
     build_bound_handoff,
     build_v1_bound_handoff,
     verify_next_initial,
@@ -163,6 +163,9 @@ class CallBudget:
         self.max_total_calls = None if max_total_calls is None else int(max_total_calls)
         self.counts: dict[str, int] = {
             "lightweight_plan": 0,
+            "actor_identity_review": 0,
+            "capacity_review": 0,
+            "source_placement_review": 0,
             "replan": 0,
             "author": 0,
             "compile_patch": 0,
@@ -220,6 +223,10 @@ class CallBudget:
             "author_attempts": self.counts.get("author", 0),
             "compile_patch_calls": self.counts.get("compile_patch", 0),
             "lightweight_plan_calls": self.counts.get("lightweight_plan", 0),
+            "actor_identity_review_calls": self.counts.get("actor_identity_review", 0),
+            "capacity_review_calls": self.counts.get("capacity_review", 0),
+            **({"source_placement_review_calls": self.counts["source_placement_review"]}
+               if self.counts.get("source_placement_review") else {}),
             "replan_calls": self.counts.get("replan", 0),
             "final_audit_calls": self.counts.get("final_audit", 0),
             "audit_patch_calls": self.counts.get("audit_patch", 0),
@@ -467,6 +474,7 @@ def admit_production_plan(
     expected_novel_sha256: str | None = None,
     expected_scope: dict | None = None,
     chapter_budget_sec: float | None = None,
+    episode_partition=None,
 ) -> dict:
     """Unified production plan admission gate (R11 WP0).
 
@@ -532,6 +540,10 @@ def admit_production_plan(
             setattr(err, "code", first_code)
         raise err
 
+    if episode_partition is not None and not frozen_plan.get("dialogue_lines"):
+        from .episodes import verify_narration_episode_partition
+        if verify_narration_episode_partition(frozen_plan, novel_text, episode_partition):
+            planning["_verified_narration_episode"] = True
     if _requires_evidence_lock(frozen_plan):
         acc_problems = plan_acceptance_problems(
             frozen_plan, novel_text, evidence_locked=True, **planning
@@ -585,6 +597,7 @@ def prepare_frozen_plan(
     budget: CallBudget | None = None,
     chapter_budget_sec: float | None = None,
     semantic_reviewer=None,
+    episode_partition_loader=None,
 ) -> dict:
     """Bind a frozen plan (existing, digest-bound file, or freshly planned) and its deterministic voice index."""
     actual_novel_sha = _novel_sha256(novel_text)
@@ -674,6 +687,13 @@ def prepare_frozen_plan(
         frozen_plan = deepcopy(plan)
 
     if use_strict_admission or _requires_evidence_lock(frozen_plan):
+        episode_admission = {}
+        from step01_script_gen.plan_voice_compiler import continuous_narration_enabled
+        if (episode_partition_loader is not None and continuous_narration_enabled()
+                and isinstance(frozen_plan.get("lightweight_plan"), dict)
+                and frozen_plan["lightweight_plan"].get("route") == "two_stage_v2"
+                and not frozen_plan.get("dialogue_lines") and frozen_plan.get("narration_lines")):
+            episode_admission["episode_partition"] = episode_partition_loader(frozen_plan)
         return admit_production_plan(
             frozen_plan,
             novel_text,
@@ -681,6 +701,7 @@ def prepare_frozen_plan(
             expected_novel_sha256=expected_novel_sha256,
             expected_scope=expected_scope,
             chapter_budget_sec=chapter_budget_sec,
+            **episode_admission,
         )
 
     digest = plan_digest(frozen_plan)
@@ -887,6 +908,9 @@ def evaluate_shootability(
     voices = ({v["id"]: v for v in authoring_voice_index(plan)}
               if speech.plan_declares_contract(plan) else {})
     actors = {a.get("name"): a.get("id") for a in (compiled_ir or {}).get("actors", []) if isinstance(a, dict)}
+    if isinstance(compiled_ir, dict) and compiled_ir.get("actor_identity_contract"):
+        from .actor_identity import actor_identity_lookup
+        actors, _ = actor_identity_lookup(compiled_ir["actors"], plan, compiled_ir["actor_identity_contract"])
     for idx, sh in enumerate(shots, 1):
         if not isinstance(sh, dict):
             continue
@@ -1148,10 +1172,17 @@ def verify_audience_information(
             expected = by_id[ref]
             if not declared:
                 _, expected = _split_speaker_prefix(expected)
-            elif len(indices) > 1:
-                actual = _broadcast_dialogue_slices(execution, shots, indices, ref)
-                by_id[ref] = expected if actual == expected else ""
-                continue
+            else:
+                # All declared windows (including a single shot) must match
+                # their actual full rendered projection. A legacy normalized
+                # substring match alone may hide speaker/punctuation tampering.
+                exact = _broadcast_dialogue_slices(execution, shots, indices, ref)
+                if len(indices) > 1:
+                    by_id[ref] = expected if exact == expected else ""
+                    continue
+                if exact != expected:
+                    by_id[ref] = ""
+                    continue
             by_id[ref] = expected if actual and expected in actual else ""
         elif ref.startswith("N") and ref[1:].isdigit():
             n = int(ref[1:]) - 1
@@ -1268,7 +1299,7 @@ def build_candidate_package(
     }
 
 
-def verify_candidate_package_coherence(pkg: dict) -> list[dict]:
+def verify_candidate_package_coherence(pkg: dict, *, placement_archive=None) -> list[dict]:
     """Reject mixed-candidate artifacts (e.g. old script paired with new IR or mismatched plan)."""
     issues: list[dict] = []
     if not isinstance(pkg, dict) or pkg.get("schema") != CANDIDATE_PACKAGE_SCHEMA:
@@ -1314,7 +1345,14 @@ def verify_candidate_package_coherence(pkg: dict) -> list[dict]:
         # Recompute from the source. A caller can otherwise hash a mutated
         # script and carry the original source digest through selection.
         try:
-            expected = compile_chapter(ir, plan)
+            if placement_archive is None:
+                expected = compile_chapter(ir, plan)
+            else:
+                from .native_placement import REVIEW_FIELD, compile_archive_bound
+                if _novel_sha256(placement_archive.novel) != pkg["novel_sha256"]:
+                    raise ValueError("Native placement archive original differs from candidate package")
+                expected = compile_archive_bound(ir, plan, archive=placement_archive,
+                                                 receipt=script.get(REVIEW_FIELD))[0]
             actual = {k: v for k, v in script.items() if k != "script_revision"}
             drift = projection_drift(expected, actual, allow_defaults=True)
             if "script_revision" in script and script["script_revision"] != compute_script_revision(script):
@@ -1346,7 +1384,7 @@ def _verified_baseline(directory, identity, novel_text, plan):
     return script, source
 
 
-def select_best_candidate(baseline_pkg: dict, candidate_pkg: dict) -> dict:
+def select_best_candidate(baseline_pkg: dict, candidate_pkg: dict, *, placement_archive=None) -> dict:
     """Lexicographic BEST-GUARD candidate selector (R11 WP7).
 
     Priority order:
@@ -1357,7 +1395,7 @@ def select_best_candidate(baseline_pkg: dict, candidate_pkg: dict) -> dict:
     5. Tie-breaker: keep verified ``baseline_pkg``
     """
     for pkg in (baseline_pkg, candidate_pkg):
-        if issues := verify_candidate_package_coherence(pkg):
+        if issues := verify_candidate_package_coherence(pkg, placement_archive=placement_archive):
             raise ValueError(f"Incoherent candidate: {issues}")
     for field in ("novel_sha256", "plan_sha256", "chapter_context_sha256"):
         if baseline_pkg[field] != candidate_pkg[field]:
@@ -1393,6 +1431,33 @@ def select_best_candidate(baseline_pkg: dict, candidate_pkg: dict) -> dict:
     }
 
 
+def _mask_contained_visible_actor_mentions(text: str, name: str, visible_names: set[str]) -> str:
+    # A distinct registered longer visible name may contain the absent actor's
+    # short name. Mask only complete contained occurrences, not partial
+    # overlaps, independent occurrences, or a longer absent name.
+    def spans(value: str) -> list[tuple[int, int]]:
+        result = []
+        start = text.find(value)
+        while start >= 0:
+            result.append((start, start + len(value)))
+            start = text.find(value, start + 1)
+        return result
+
+    covered_by = [span for visible in visible_names if name in visible and len(visible) > len(name)
+                  for span in spans(visible)]
+    if not covered_by:
+        return text
+    covered, uncovered = [], []
+    for start, end in spans(name):
+        target = covered if any(a <= start and end <= b for a, b in covered_by) else uncovered
+        target.append((start, end))
+    chars = list(text)
+    for start, end in covered:
+        if not any(start < b and a < end for a, b in uncovered):
+            chars[start:end] = "\0" * (end - start)
+    return "".join(chars)
+
+
 def check_compiled_preaudit_readiness(
     compiled_script: dict,
     compiled_ir: dict | None = None,
@@ -1401,6 +1466,9 @@ def check_compiled_preaudit_readiness(
     chapter_context: dict | None = None,
     plan: dict | None = None,
     novel_text: str = "",
+    visual_actor_obligations=None,
+    capacity_requirements=None,
+    capacity_episode_index=None,
 ) -> list[dict]:
     """Deterministic post-compile, pre-audit readiness checks (R9.2-P1-2 & P1-3).
 
@@ -1439,6 +1507,8 @@ def check_compiled_preaudit_readiness(
 
     # A mention is not physical presence. Never allow an offscreen name to
     # reach the image prompt merely because intent declares it mentioned.
+    from step01_script_gen.quality_issues import has_physical_character_mention
+
     ir_data = compiled_ir if isinstance(compiled_ir, dict) else {}
     ir_rows = ir_data.get("shots") or []
     ids_by_name = {a.get("name"): a.get("id") for a in ir_data.get("actors") or []
@@ -1456,13 +1526,18 @@ def check_compiled_preaudit_readiness(
             rows = layouts.get(fkey)
             if not desc or not isinstance(rows, list):
                 continue
+            visible_names = {str(row.get("name") or "").strip() for row in rows
+                             if isinstance(row, dict) and row.get("on_screen") is True
+                             and row.get("presence") != "absent"}
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 name = str(row.get("name") or "").strip()
                 if not name:
                     continue
-                if (row.get("on_screen") is False or row.get("presence") == "absent") and name in desc:
+                if ((row.get("on_screen") is False or row.get("presence") == "absent")
+                        and has_physical_character_mention(
+                            _mask_contained_visible_actor_mentions(desc, name, visible_names), name)):
                     findings.append({
                         "code": "offscreen_character_name_leak",
                         "severity": "hard",
@@ -1476,6 +1551,16 @@ def check_compiled_preaudit_readiness(
                                    if ids_by_name.get(name) in mentioned else
                                    f"Offscreen/absent actor '{name}' leaked into shot {sid} {desc_key}"),
                     })
+
+    if visual_actor_obligations:
+        from .visual_actor_obligations import visual_actor_presence_issues
+        findings.extend(visual_actor_presence_issues(compiled_script, visual_actor_obligations, source=compiled_ir))
+    if capacity_requirements and isinstance(compiled_ir, dict):
+        from .chapter_capacity import capacity_issues, region_arrival_issues
+        findings.extend({**row, "severity": "hard"} for row in
+                        capacity_issues(compiled_ir, capacity_requirements, capacity_episode_index))
+        findings.extend(region_arrival_issues(compiled_ir, compiled_script, plan, capacity_requirements, capacity_episode_index,
+                                               visual_actor_obligations=visual_actor_obligations or ()))
 
     # 3. Missing frame intent & unsupported result_states (P1-3).
     if isinstance(compiled_ir, dict):
@@ -1752,6 +1837,23 @@ def build_author_user_prompt(
         "voice_budget_estimate": plan_voice_floor_budget(plan_bundle),
         "single_shot_max_sec": single_shot_max_sec,
     }
+    # Compact reverse projection from the same compiler-owned voice index.
+    # The full index remains authoritative for text and exact split coordinates.
+    mount_index: dict[int, list[str]] = {}
+    for row in plan_bundle["voice_index"]:
+        for beat in row.get("beats") or []:
+            mount_index.setdefault(beat, []).append(row["id"])
+    payload["frozen_beat_voice_mounts"] = [
+        {"beat_ref": i, "voice_refs": mount_index.get(i, [])}
+        for i in range(1, len(plan_bundle["beats"]) + 1)
+    ]
+    payload["frozen_voice_mount_rule"] = (
+        "每个 speech.voice_ref 只能挂在 frozen_beat_voice_mounts 中含该声音 ID 的 beat_refs 上；"
+        "空 voice_refs 是独立无声视觉节拍，仍须保留其视觉事实。不能把视觉节拍改绑另一个声音节拍。"
+        "同一 voice_ref 的跨镜窗口使用相同故事时间线、同一说话人和连续原文切片；"
+        "on_screen 说话演员须有该时间线合法初态或真实入场依据，镜头切换不是演员入场。"
+        "回忆结束只能返回原 present 空间或其已锚定空间，不可借补画或改声音来源绕过。"
+    )
     outline = plan_bundle.get("plan") or {}
     _attach_chapter_hook_payload(payload, outline, plan_bundle)
     if outline.get("episode_context"):
@@ -1776,9 +1878,29 @@ def build_author_user_prompt(
         "- 本章收束钩子：见下方 `chapter_hook`，末尾镜头须承接该收尾意象或对应语音。\n"
         if "chapter_hook" in payload else ""
     )
+    speaker_rule = "须在 `actors[].name` 逐字原样登记，不按后缀合并"
+    if chapter_context and chapter_context.get("actor_identity_proof"):
+        speaker_rule = ("仅经已批准身份凭据的别名组例外：每组只注册一个实体；有继承ID/原名就必须沿用，"
+                        "新增实体使用canonical名称。不准给同一演员另立听说/描述名称；所有原说话人由程序唯一解析")
+        payload["actor_identity_rule"] = speaker_rule + "。继承演员位置和道具完全保留，不新增第二个相同人物。"
+    if chapter_context and chapter_context.get("chapter_vehicle_capacity"):
+        payload["chapter_vehicle_capacity_rule"] = (
+            "chapter_vehicle_capacity是整章预先核验的叙事载具物理下限；本集episode_indices命中者使用唯一精确asset_name，"
+            "首次登记满足min_major_m/min_minor_m及原有区域门禁，不能因为本集人数较少缩小。后集继承规格不许更改。"
+            "required_regions 列整章必须保留的独立功能区域，首次登记须用 spaces[].regions[].role 逐字绑定各证据标签；后集原样保留ID/role。"
+            "arrivals 对应当前episode_index和beat_ref时，必须在相应镜头真实 enter/move 到标签对应区域并有实际可见帧及状态变化，不得把另一端的区域或旁白当成该落点。"
+            "这不是正式道具库ID，不得擅自映射、改动正式素材。"
+        )
+    if chapter_context and chapter_context.get("visual_actor_obligations"):
+        payload["visual_actor_obligation_rule"] = (
+            "visual_actor_obligations 来自同冻结计划真实独立审计的缺失物理主体。"
+            "每项 name 是已审计的匿名描写或身份名；每项必须恰好绑定一个已登记实际演员，"
+            "仅已批准身份别名允许复用同一ID。不新增真实人名；面目不清仍是实体，不能改写为阴影来消除演员。"
+            "在所列冻结 beat_refs 对应镜头以合法初态/入场、位置、可见帧及离场事件完整承担实际动作，保留前集交接。"
+        )
     return (
         "# 冻结输入契约（只读，必须严格绑定）\n"
-        f"- 受保护必注册有声说话人（须在 `actors[].name` 逐字原样登记，不按后缀合并）："
+        f"- 受保护必注册有声说话人（{speaker_rule}）："
         f"{json.dumps(spoken_speakers, ensure_ascii=False)}\n"
         f"- 本章时长契约：总时长不超过 {chapter_max_sec:g}s，单镜时长不超过 {single_shot_max_sec:g}s。\n"
         + hook_note
@@ -1992,7 +2114,10 @@ class OpenCodeTextAdapter:
                     + json.dumps(previous_skeleton, ensure_ascii=False)
                 )
         return self._call_json(
-            system_prompt=AUTHOR_SKELETON_PROMPT,
+            system_prompt=AUTHOR_SKELETON_PROMPT + "\n必须填本集实际骨架，顶层直接包含 spaces、actors、props、initial、shots；不要输出技能定义、输出规范、教程或工作流程。" + (
+                "\n身份例外：仅对输入中已批准 actor_identity_proof 组，同一身份必须唯一注册，"
+                "沿用 native_opening 的原ID和原名，不为别名新增演员。lineage.bindings中的actor_id/registry_name/canonical同样是已经验证的跨章身份；不得改ID或另登记canonical。冻结说话人映射到同一演员。"
+                if chapter_context and chapter_context.get("actor_identity_proof") else ""),
             user_prompt=user_prompt,
             phase="step01_v2_author_skeleton",
             reasoning_effort=self._author_reasoning_effort(),
@@ -2031,7 +2156,9 @@ class OpenCodeTextAdapter:
                     + json.dumps(previous_details, ensure_ascii=False)
                 )
         return self._call_json(
-            system_prompt=AUTHOR_DETAIL_PROMPT,
+            system_prompt=AUTHOR_DETAIL_PROMPT + (
+                "\n严格使用骨架中每个已批准身份的唯一演员ID；不得重复登记或改变继承身份。"
+                if chapter_context and chapter_context.get("actor_identity_proof") else ""),
             user_prompt=user_prompt,
             phase="step01_v2_author_detail",
             reasoning_effort=self._author_reasoning_effort(),
@@ -2990,6 +3117,8 @@ def _run_v2_chapter_pipeline_inner(
     max_total_calls: int | None = None,
     max_compile_resume_rounds: int = 2,
 ) -> dict:
+    from .native_placement import REVIEW_FIELD, native_placement_archive, requires_placement_review
+    placement_archive = native_placement_archive(novel_text, target_dir)
     prior_ctx = None
     prior_handoff_revision = ""
     if prior_dir is not None:
@@ -3039,8 +3168,13 @@ def _run_v2_chapter_pipeline_inner(
     saved_schedule = None
     if split_parent:
         settings = episode_split_settings()
-        chapter_budget_sec = settings["hard_max_sec"] * settings["max_count"]
         saved_schedule = episodes.read_schedule(target_dir)
+        # Resume at the original frozen capacity, not at a larger ambient
+        # setting. A chapter expanded beyond the default needs its explicit
+        # authorized scope again; never infer permission from a saved file.
+        chapter_count = (episodes.frozen_schedule_max_count(saved_schedule)
+                         if saved_schedule else settings["max_count"])
+        chapter_budget_sec = settings["hard_max_sec"] * chapter_count
         if saved_schedule and plan is None and preset_plan_path is None:
             plan = saved_schedule["v2"]["plan"]
     if child_index is not None and plan is None and preset_plan_path is None:
@@ -3067,13 +3201,21 @@ def _run_v2_chapter_pipeline_inner(
         replan_feedback=replan_feedback,
         budget=budget,
         chapter_budget_sec=chapter_budget_sec,
+        episode_partition_loader=(
+            (lambda child: episodes.load_narration_episode_partition(
+                target_dir, child, identity, novel_text, prior_handoff_revision,
+            )) if child_index is not None else None
+        ),
     )
     frozen_plan = plan_bundle["plan"]
     evidence.update(plan=deepcopy(frozen_plan), plan_sha256=plan_bundle["plan_sha256"])
     if child_index is not None or "episode_context" in frozen_plan:
         episodes.verify_child(target_dir, frozen_plan, identity, _novel_sha256(novel_text), prior_handoff_revision)
     if split_parent:
-        schedule, plans = episodes.prepare_episodes(frozen_plan, novel_text, identity, prior_handoff_revision)
+        saved_count = episodes.frozen_schedule_max_count(saved_schedule) if saved_schedule else None
+        schedule, plans = episodes.prepare_episodes(
+            frozen_plan, novel_text, identity, prior_handoff_revision, max_count=saved_count,
+        )
         if saved_schedule and schedule != saved_schedule:
             raise ValueError("Frozen chapter episode schedule changed")
         if plans:
@@ -3090,7 +3232,10 @@ def _run_v2_chapter_pipeline_inner(
                        "STEP01_V2_ALLOW_TIME_JUMP": str(int(allow_time_jump))}
             if two_stage_author is not None:
                 options["STEP01_V2_TWO_STAGE_AUTHOR"] = str(int(two_stage_author))
-            return episodes.dispatch(target_dir, schedule, plans, novel_text, budget, active_guard, options)
+            lineage_context = {"prior_identity_context": prior_ctx} if prior_ctx and prior_ctx["mode"] == "v2" else {}
+            return episodes.dispatch(target_dir, schedule, plans, novel_text, budget, active_guard, options,
+                                     prior_actors=(prior_ctx or {}).get("handoff", {}).get("actors"),
+                                     **lineage_context)
         plan_bundle = admit_production_plan(frozen_plan, novel_text)
     exec_problems = list(plan_bundle.get("executability_problems") or [])
     if exec_problems:
@@ -3162,6 +3307,13 @@ def _run_v2_chapter_pipeline_inner(
             },
         }
 
+    visual_actor_obligations = []
+    if production_plan and author_fn is None and author_skeleton_fn is None:
+        from .visual_actor_obligations import load_visual_actor_obligations
+        visual_actor_obligations = load_visual_actor_obligations(target_dir, frozen_plan)
+        if visual_actor_obligations:
+            evidence["visual_actor_obligations"] = deepcopy(visual_actor_obligations)
+
     use_two_stage = (
         bool(two_stage_author)
         if two_stage_author is not None
@@ -3203,6 +3355,7 @@ def _run_v2_chapter_pipeline_inner(
     feedback = ""
     prev_ir: dict | None = None
     prev_error_sig: tuple[str, str] | None = None
+    regional_author_repair_attempted = False
     import inspect
 
     _author_params = inspect.signature(author_cb).parameters if author_cb is not None else {}
@@ -3238,7 +3391,9 @@ def _run_v2_chapter_pipeline_inner(
     )
     def review(script, source):
         params = inspect.signature(check_compiled_preaudit_readiness).parameters
-        inputs = {"plan": frozen_plan, "novel_text": novel_text, "chapter_context": resolved_context}
+        inputs = {"plan": frozen_plan, "novel_text": novel_text, "chapter_context": resolved_context,
+                  "visual_actor_obligations": visual_actor_obligations,
+                  "capacity_requirements": capacity_requirements, "capacity_episode_index": child_index}
         kwargs = {key: value for key, value in inputs.items() if key in params and value is not None}
         return check_compiled_preaudit_readiness(script, source, **kwargs)
 
@@ -3252,15 +3407,77 @@ def _run_v2_chapter_pipeline_inner(
 
     opening = None
     author_context = resolved_context
-    if prior_ctx and prior_ctx["mode"] == "v2":
-        opening = native_opening_contract(prior_ctx["handoff"], prior_ctx["prior_source"])
-        author_context = {**(resolved_context or {}), "native_opening": opening}
+    author_prior_handoff = prior_ctx["handoff"] if prior_ctx is not None else None
+    actor_identity_proof = None
+    if (frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2":
+        from .actor_identity import (bind_identity_lineage, load_identity_proof, prior_identity_review_candidates,
+                                     proof_path, review_actor_identities, verify_identity_lineage)
+        from shared.json_io import atomic_dump_json
 
+        proof_dir = target_dir.parent if child_index is not None else target_dir
+        actor_identity_proof = load_identity_proof(proof_dir, frozen_plan, novel_text)
+        if actor_identity_proof is None and author_fn is None and author_skeleton_fn is None:
+            if child_index is not None:
+                raise ValueError("Missing parent actor identity review; run the chapter dispatcher first")
+            actor_identity_proof = review_actor_identities(frozen_plan, novel_text, budget=budget, model=model,
+                prior_actors=(prior_ctx or {}).get("handoff", {}).get("actors"),
+                review_candidates=prior_identity_review_candidates(prior_ctx))
+            actor_identity_proof = bind_identity_lineage(actor_identity_proof, frozen_plan, prior_ctx)
+            atomic_dump_json(proof_path(proof_dir, frozen_plan), actor_identity_proof, ensure_ascii=False, indent=2)
+        if child_index is not None and child_index > 1:
+            # All children use the parent's already checked exact certificate.
+            # A later episode may not replace it with a same-chapter proof.
+            prior_proof = ((prior_ctx or {}).get("prior_source") or {}).get("actor_identity_contract")
+            if ((actor_identity_proof or {}).get("lineage") or (prior_proof or {}).get("lineage")) and actor_identity_proof != prior_proof:
+                raise ValueError("Episode identity lineage differs from the accepted predecessor")
+        else:
+            verify_identity_lineage(actor_identity_proof, frozen_plan, prior_ctx)
+    if actor_identity_proof is not None:
+        author_context = {**(author_context or {}), "actor_identity_proof": actor_identity_proof}
+        evidence["actor_identity_proof"] = deepcopy(actor_identity_proof)
+
+    # A newly revealed identity is established before authoring inherits
+    # the opening. The raw predecessor remains untouched for final verification.
+    if prior_ctx and prior_ctx["mode"] == "v2":
+        author_prior_handoff = effective_identity_handoff(
+            prior_ctx["handoff"], prior_ctx["prior_source"], prior_ctx.get("prior_dir"),
+            frozen_plan, actor_identity_proof, target_dir,
+        )
+        opening = native_opening_contract(author_prior_handoff, prior_ctx["prior_source"])
+        author_context = {**(author_context or {}), "native_opening": opening}
+        if opening.get("identity_handoff_projection"):
+            evidence["identity_handoff_projection"] = deepcopy(opening["identity_handoff_projection"])
+
+    capacity_requirements = []
+    if child_index is not None and actor_identity_proof is not None:
+        from .chapter_capacity import (REGION_SCHEMA, capacity_asset_alias_path, capacity_path,
+                                       capacity_requirements_with_aliases, verify_capacity_proof)
+
+        parent_schedule = episodes.read_schedule(target_dir.parent)
+        path = capacity_path(target_dir.parent, parent_schedule)
+        if path.is_file():
+            capacity_proof = verify_capacity_proof(json.loads(path.read_text(encoding="utf8")),
+                                                   parent_schedule, novel_text, actor_identity_proof)
+            if capacity_proof.get("schema") != REGION_SCHEMA:
+                raise ValueError("Legacy occupancy-only capacity proof lacks chapter region binding; use a verified new isolated chain")
+            capacity_requirements = capacity_requirements_with_aliases(target_dir.parent, parent_schedule, capacity_proof)
+            evidence["chapter_capacity_proof"] = deepcopy(capacity_proof)
+            alias_path = capacity_asset_alias_path(target_dir.parent, parent_schedule)
+            if alias_path.is_file():
+                evidence["chapter_capacity_asset_alias_proof"] = json.loads(alias_path.read_text(encoding="utf8"))
+            if capacity_requirements:
+                author_context = {**(author_context or {}), "chapter_vehicle_capacity": capacity_requirements}
+        elif author_fn is None and author_skeleton_fn is None:
+            raise ValueError("Missing chapter vehicle capacity review; run the parent dispatcher")
+    if visual_actor_obligations:
+        author_context = {**(author_context or {}), "visual_actor_obligations": visual_actor_obligations}
+    required_visual_actors = [row["name"] for row in visual_actor_obligations]
     max_authors = max(0, int(author_retries)) + 1
     compile_session = CompileRepairSession()
     locked_skeleton: dict | None = None
     if use_two_stage:
-        from .author_skeleton import merge_skeleton_and_details, validate_author_skeleton
+        from .author_skeleton import (merge_skeleton_and_details, validate_author_skeleton,
+                                      prune_unused_inherited_scale_regions, restore_frozen_voice_terminal_punctuation)
 
         skel_feedback = ""
         prev_skel: dict | None = None
@@ -3271,7 +3488,7 @@ def _run_v2_chapter_pipeline_inner(
                 "identity": deepcopy(identity),
                 "novel_text": novel_text,
                 "plan_bundle": plan_bundle,
-                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "prior_handoff": author_prior_handoff,
                 "retry_feedback": skel_feedback,
                 "previous_skeleton": deepcopy(prev_skel) if prev_skel is not None else None,
             }
@@ -3279,14 +3496,53 @@ def _run_v2_chapter_pipeline_inner(
                 skel_kwargs["chapter_context"] = deepcopy(author_context)
             skel = skeleton_cb(**skel_kwargs)
             evidence["attempts"].append({"skeleton": deepcopy(skel), "feedback": skel_feedback})
-            skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec)
+            if isinstance(skel, dict):
+                skel = deepcopy(skel)
+                skel.pop("actor_identity_contract", None)
+                if actor_identity_proof is not None:
+                    skel["actor_identity_contract"] = deepcopy(actor_identity_proof)
+            skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec,
+                                                required_visual_actors=required_visual_actors,
+                                                capacity_requirements=capacity_requirements, episode_index=child_index)
             # Spend at most one local edit per skeleton, from the shared compile allowance.
-            opening_errors = native_opening_issues(skel, opening)
+            malformed_root = any(issue["code"] in {"SKELETON_ROOT_MISSING", "INVALID_IR"}
+                                 and issue["path"] == "$" for issue in skel_errors)
+            opening_errors = [] if malformed_root else native_opening_issues(skel, opening)
             skel_errors.extend(opening_errors)
+            if (not opening_errors and any(e["code"] == "SPEECH_TEXT_GAP" for e in skel_errors)
+                    and all(e["code"] in {"SPEECH_TEXT_GAP", "SPEECH_SPLIT_MISMATCH"} for e in skel_errors)):
+                fixed, span_records = restore_frozen_voice_terminal_punctuation(skel, frozen_plan)
+                if span_records:
+                    errors = validate_author_skeleton(fixed, frozen_plan, max_duration_sec=ceiling_sec,
+                                                      required_visual_actors=required_visual_actors,
+                                                      capacity_requirements=capacity_requirements, episode_index=child_index)
+                    errors.extend(native_opening_issues(fixed, opening))
+                    if not errors:
+                        evidence["attempts"][-1]["frozen_terminal_punctuation_normalizations"] = span_records
+                        skel, skel_errors = fixed, errors
+            if not opening_errors and any(issue["code"] == "INVALID_FUNCTIONAL_SCALE" for issue in skel_errors):
+                pruned, region_notes = prune_unused_inherited_scale_regions(
+                    skel, frozen_plan, opening, max_duration_sec=ceiling_sec,
+                    capacity_requirements=capacity_requirements, episode_index=child_index,
+                )
+                if region_notes:
+                    evidence["attempts"][-1]["inherited_region_normalizations"] = region_notes
+                    skel = pruned
+                    skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec,
+                                                required_visual_actors=required_visual_actors,
+                                                capacity_requirements=capacity_requirements, episode_index=child_index)
+                    skel_errors.extend(native_opening_issues(skel, opening))
             scale = next((issue for issue in skel_errors if issue["code"] == "INVALID_FUNCTIONAL_SCALE"), None)
             if opening_errors:
                 scale = None
             match = re.fullmatch(r"scene_objects\[(\d+)\]", scale["path"]) if scale else None
+            if match and opening:
+                _scale_asset = skel["scene_objects"][int(match[1])]
+                if any(obj["id"] == _scale_asset.get("id") for obj in opening.get("scene_objects", [])):
+                    skel_errors.append({"code": "INHERITED_FUNCTIONAL_SCALE_CONFLICT", "path": scale["path"],
+                        "message": "继承载具资产尺寸不可修改；复用原有区域，或仅在原尺度足够且确需时增加区域。"
+                                   "已使用新增区域请修订骨架位置登记，不得请求尺度修改。"})
+                    match = None
             if (match and compile_patch_cb and compile_session.compile_patch_calls < compile_limit
                     and budget.has_remaining(2)):
                 idx = int(match[1])
@@ -3301,13 +3557,16 @@ def _run_v2_chapter_pipeline_inner(
                 except SpatialIrError as rejected:
                     evidence["attempts"][-1]["rejected_edit"] = str(rejected)
                 else:
-                    errors = validate_author_skeleton(fixed, frozen_plan, max_duration_sec=ceiling_sec)
+                    errors = validate_author_skeleton(fixed, frozen_plan, max_duration_sec=ceiling_sec,
+                                                      required_visual_actors=required_visual_actors,
+                                                capacity_requirements=capacity_requirements, episode_index=child_index)
+                    errors.extend(native_opening_issues(fixed, opening))
                     if not errors:
                         skel, skel_errors = fixed, errors
             if not skel_errors:
                 locked_skeleton = normalize_flashback_timelines(skel, skeleton_only=True)
                 break
-            reset_skeleton = any(err["code"].startswith("FLASHBACK_") or err["code"] == "UNUSED_TIMELINE"
+            reset_skeleton = malformed_root or any(err["code"].startswith("FLASHBACK_") or err["code"] == "UNUSED_TIMELINE"
                                  for err in skel_errors)
             prev_skel = None if reset_skeleton else skel
             skel_feedback = "\n".join(
@@ -3338,7 +3597,7 @@ def _run_v2_chapter_pipeline_inner(
                 "novel_text": novel_text,
                 "plan_bundle": plan_bundle,
                 "skeleton": deepcopy(locked_skeleton),
-                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "prior_handoff": author_prior_handoff,
                 "retry_feedback": feedback,
                 "previous_details": deepcopy(prev_details) if prev_details is not None else None,
             }
@@ -3354,6 +3613,7 @@ def _run_v2_chapter_pipeline_inner(
                     det_out,
                     identity=identity,
                     plan_sha256=plan_bundle["plan_sha256"],
+                    offset_trace=evidence["attempts"][-1].setdefault("sample_clock_normalizations", []),
                 )
             except SpatialIrError as merge_exc:
                 last_error = merge_exc
@@ -3368,7 +3628,7 @@ def _run_v2_chapter_pipeline_inner(
                 "identity": deepcopy(identity),
                 "novel_text": novel_text,
                 "plan_bundle": plan_bundle,
-                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "prior_handoff": author_prior_handoff,
                 "retry_feedback": feedback,
             }
             if _accepts_chapter_context and author_context is not None:
@@ -3377,6 +3637,12 @@ def _run_v2_chapter_pipeline_inner(
                 author_kwargs["previous_ir"] = deepcopy(prev_ir)
             ir = deepcopy(author_cb(**author_kwargs))
             evidence["attempts"].append({"authored_ir": deepcopy(ir), "feedback": feedback})
+        ir.pop("actor_identity_contract", None)
+        if actor_identity_proof is not None:
+            ir["actor_identity_contract"] = deepcopy(actor_identity_proof)
+        ir.pop("identity_handoff_projection", None)
+        if opening and opening.get("identity_handoff_projection"):
+            ir["identity_handoff_projection"] = deepcopy(opening["identity_handoff_projection"])
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
@@ -3402,15 +3668,39 @@ def _run_v2_chapter_pipeline_inner(
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
         evidence["attempts"][-1]["normalized_ir"] = deepcopy(ir)
-        integrity = voice_assignment_issues(ir, {v["id"]: v for v in plan_bundle["voice_index"]})
+        frozen_voices = {v["id"]: v for v in plan_bundle["voice_index"]}
+        integrity = voice_assignment_issues(ir, frozen_voices, plan=frozen_plan)
+        carrier_conflicts = voice_carrier_binding_issues(ir, frozen_voices)
+        integrity.extend(carrier_conflicts)
         integrity.extend(native_opening_issues(ir, opening))
+        if carrier_conflicts:
+            # A mount mismatch cannot be fixed by a spatial patch. Obtain the
+            # first independent compiler error too, before wasting repair calls.
+            # Full compile here is a read-only diagnostic, never admission.
+            from .chapter import compile_chapter
+            try:
+                compile_chapter(ir, frozen_plan)
+            except SpatialIrError as exc:
+                if not any(x["code"] == exc.code and x["path"] == exc.path for x in integrity):
+                    integrity.append({"code": exc.code, "path": exc.path, "message": str(exc)})
         # Invalid vehicle bindings cannot be fixed by extending a flashback.
         if "spaces" in ir:
             try:
                 _space_data(ir)
             except SpatialIrError as exc:
                 integrity.append({"code": exc.code, "path": exc.path, "message": str(exc)})
-        frozen_errors = frozen_frame_issues(ir)
+        typed_placement = requires_placement_review(ir)
+        if typed_placement:
+            # An author can describe a source-bound placement but cannot supply
+            # its own independent approval. Do not spend compiler repair calls
+            # or silently perform a new independent model request.
+            try:
+                placement_archive.context(ir, frozen_plan)
+            except SpatialIrError as exc:
+                setattr(exc, "call_counters", budget.snapshot())
+                setattr(exc, "call_budget_detail", budget.detail_snapshot())
+                raise
+        frozen_errors = frozen_frame_issues(ir, _reviewed_placement=typed_placement)
         if frozen_errors or integrity:
             # An omitted continuation can cease to be a switch. Only defer it
             # if the very same bounded extension would leave all switches legal.
@@ -3533,6 +3823,8 @@ def _run_v2_chapter_pipeline_inner(
                     audit_limit=audit_limit,
                     record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
                     compile_session=compile_session,
+                    **({"placement_archive": placement_archive} if typed_placement else {}),
+                    **({"native_opening": opening} if opening else {}),
                 )
                 trial_candidate = trial_repair.compile_initial()
                 compiled_ir = trial_repair.source_for(trial_candidate)
@@ -3546,6 +3838,8 @@ def _run_v2_chapter_pipeline_inner(
                             prior_dir=prior_ctx["prior_dir"],
                             current_dir=target_dir,
                             current_plan=frozen_plan,
+                            **({"current_archive": placement_archive, "current_receipt": trial_candidate.get(REVIEW_FIELD)}
+                               if typed_placement else {}),
                         )
                     else:
                         verify_next_initial_from_v1(
@@ -3553,8 +3847,64 @@ def _run_v2_chapter_pipeline_inner(
                             prior_ctx["handoff"],
                             prior_dir=prior_ctx["prior_dir"],
                             allow_time_jump=allow_time_jump,
+                            **({"current_plan": frozen_plan, "current_archive": placement_archive,
+                                "current_receipt": trial_candidate.get(REVIEW_FIELD)} if typed_placement else {}),
                         )
                 preaudit_findings = review(trial_candidate, compiled_ir)
+                region_misses = [f for f in preaudit_findings if f.get("code") == "CHAPTER_REGION_ARRIVAL_MISSING"]
+                if region_misses:
+                    from sys import modules as _runtime_modules
+                    _region_native_commit = commit_fn is None or commit_cb is getattr(
+                        _runtime_modules.get("step01_script_gen.orchestrator.commit"), "_commit_step01_outputs", None,
+                    )
+                    if (not regional_author_repair_attempted and adapter is not None and _region_native_commit
+                            and all(cb is None for cb in (author_fn, author_skeleton_fn, author_details_fn, compile_patch_fn, audit_patch_fn))
+                            and len(region_misses) == 1 and budget.has_remaining(2)):
+                        regional_author_repair_attempted = True
+                        from .author_span_repair import SPAN_REPAIR_PROMPT, apply_span_response, build_span_packet
+                        finding = region_misses[0]
+                        region_entry = None
+                        try:
+                            idx = int(finding["shot_id"]) - 1
+                            aid = finding["actor_id"]
+                            if not aid:
+                                raise ValueError("Required region arrival has no verified actor identity")
+                            packet = build_span_packet(compiled_ir, frozen_plan, idx, idx + 1,
+                                                       actor_ids=[aid], findings=region_misses)
+                            region_entry = {"kind": "local_required_region_author", "packet": deepcopy(packet), "offset_trace": []}
+                            evidence["repairs"].append(region_entry)
+                            budget.consume("author", detail="bounded exact region arrival")
+                            response = adapter._call_json(
+                                system_prompt=SPAN_REPAIR_PROMPT + "\n这是冻结区域入场义务。必须让目标实体在指定节拍对应镜头真实 enter/move 到 destination，且实际同帧可见，完成后再合法移动到后续需要的位置；不可只补文字或改区域尺寸。",
+                                user_prompt=json.dumps(packet, ensure_ascii=False), phase="step01_v2_author_span",
+                                reasoning_effort=adapter._author_reasoning_effort(),
+                            )
+                            region_entry["response"] = deepcopy(response)
+                            repaired_ir, repaired_projection = apply_span_response(compiled_ir, frozen_plan, packet, response,
+                                                                                   offset_trace=region_entry["offset_trace"])
+                            after_findings = review(repaired_projection, repaired_ir)
+                            if any(f.get("code") == "CHAPTER_REGION_ARRIVAL_MISSING" for f in after_findings):
+                                raise ValueError("Local author repair did not fulfill the real region arrival")
+                            before_hard = {(f.get("code"), str(f.get("shot_id")), str(f.get("entity_id"))) for f in preaudit_findings if f.get("severity") == "hard"}
+                            after_hard = {(f.get("code"), str(f.get("shot_id")), str(f.get("entity_id"))) for f in after_findings if f.get("severity") == "hard"}
+                            if not after_hard <= before_hard:
+                                raise ValueError("Local region repair introduced a new hard readiness finding")
+                            region_entry["verified"] = True
+                            region_entry["new_ir_sha256"] = plan_digest(repaired_ir)
+                            trial_candidate = trial_repair._register(repaired_projection, repaired_ir)
+                            compiled_ir = repaired_ir
+                            preaudit_findings = after_findings
+                            region_misses = []
+                        except (ValueError, RuntimeError, TypeError, KeyError, IndexError, AttributeError) as region_exc:
+                            if region_entry is not None:
+                                region_entry["rejection"] = str(region_exc)
+                            print(f"[STEP01-V2] local required-region author rejected: {region_exc}", flush=True)
+                    if region_misses:
+                        first_region = region_misses[0]
+                        err = SpatialIrError("CHAPTER_REGION_ARRIVAL_MISSING", f"shots[{first_region.get('shot_id')}].frames.events",
+                                             first_region.get("detail") or "Frozen physical region arrival is missing")
+                        setattr(err, "preaudit_findings", preaudit_findings)
+                        raise err
                 if preaudit_findings:
                     _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
                     print(
@@ -3709,7 +4059,10 @@ def _run_v2_chapter_pipeline_inner(
 
     _cand_ir = repair.source_for(candidate)
     candidate_pkg = package(candidate, _cand_ir, preaudit_findings, "candidate")
-    coherence_issues = verify_candidate_package_coherence(candidate_pkg)
+    package_archive = (placement_archive if requires_placement_review(_cand_ir)
+                       or (baseline_package and requires_placement_review(baseline_package.get("director_ir") or {}))
+                       else None)
+    coherence_issues = verify_candidate_package_coherence(candidate_pkg, placement_archive=package_archive)
     if coherence_issues:
         return {
             "status": "BLOCK",
@@ -3740,7 +4093,7 @@ def _run_v2_chapter_pipeline_inner(
                 baseline_package = package(old_script, old_source, old_findings, "baseline")
 
     if isinstance(baseline_package, dict) and baseline_package:
-        best_decision = select_best_candidate(baseline_package, candidate_pkg)
+        best_decision = select_best_candidate(baseline_package, candidate_pkg, placement_archive=package_archive)
         if best_decision["winner"] == "baseline":
             return {
                 "status": "BLOCK",
@@ -3767,10 +4120,10 @@ def _run_v2_chapter_pipeline_inner(
         source = repair.source_for(script)
         findings = review(script, source)
         final_pkg = package(script, source, findings, "final")
-        errors = verify_candidate_package_coherence(final_pkg)
+        errors = verify_candidate_package_coherence(final_pkg, placement_archive=package_archive)
         errors.extend(f for f in findings if f.get("severity") == "hard")
         if not errors and baseline_package:
-            if select_best_candidate(baseline_package, final_pkg)["winner"] == "baseline":
+            if select_best_candidate(baseline_package, final_pkg, placement_archive=package_archive)["winner"] == "baseline":
                 errors.append({"code": "baseline_retained_by_best_guard",
                                "detail": "Repaired candidate does not improve on the verified baseline"})
         return errors
@@ -3821,6 +4174,8 @@ def _run_v2_chapter_pipeline_inner(
                         final_ir_in_txn, prior_ctx["handoff"], prior_source=prior_ctx["prior_source"],
                         prior_plan=prior_ctx["prior_plan"], prior_dir=prior_ctx["prior_dir"],
                         current_dir=pub_dir, current_plan=frozen_plan,
+                        **({"current_archive": placement_archive, "current_receipt": saved_script.get(REVIEW_FIELD)}
+                           if requires_placement_review(final_ir_in_txn) else {}),
                     )
             if not can_recheck and plan_digest(saved_script) != candidate_pkg["script_sha256"]:
                 if problems := final_candidate_check(saved_script):
@@ -3893,6 +4248,90 @@ def _run_v2_chapter_pipeline_inner(
                 summary = {"status": "BLOCK", "revision": ""}
             else:
                 raise
+    # A genuine structural audit blocker can require a local re-authoring unit,
+    # not another leaf patch. Use only in the native pipeline, once, with the
+    # same frozen plan and call budget. The old blockers must be explicitly
+    # re-reviewed before a new normal commit attempt; absence in a new audit
+    # alone is never historical closure.
+    from sys import modules as _loaded_modules
+    _native_commit = commit_fn is None or commit_cb is getattr(
+        _loaded_modules.get("step01_script_gen.orchestrator.commit"), "_commit_step01_outputs", None,
+    )
+    if (summary.get("status") == "BLOCK" and adapter is not None and can_recheck
+            and _commit_accepts_post_hook and _txn_v2_state["error"] is None
+            and not baseline_package and budget.has_remaining(3)
+            and _native_commit
+            and all(cb is None for cb in (author_fn, author_skeleton_fn, author_details_fn,
+                                          compile_patch_fn, audit_patch_fn))
+            and (frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2"):
+        from .author_span_repair import (
+            HISTORICAL_REVIEW_PROMPT, SPAN_REPAIR_PROMPT, apply_span_response,
+            build_historical_review_packet, build_recovery_packets, validate_historical_review,
+        )
+        proposal = None
+        span_record = None
+        try:
+            old_source = repair.source_for(saved)
+            packets = build_recovery_packets(old_source, frozen_plan, summary.get("blocking") or [])
+            if packets:
+                packet = {"spans": packets, "source_sha256": plan_digest(old_source)}
+                span_record = {"kind": "local_author_span_recovery", "previous_summary": deepcopy(summary),
+                               "packet": deepcopy(packet), "offset_trace": []}
+                evidence["repairs"].append(span_record)
+                budget.consume("author", detail="bounded local structural author span")
+                response = adapter._call_json(
+                    system_prompt=SPAN_REPAIR_PROMPT + '\n本次返回 {"spans":[{"start":整数,"shots":[...]}]}，严格对应每个 packet span 的顺序与 start。',
+                    user_prompt=json.dumps(packet, ensure_ascii=False), phase="step01_v2_author_span",
+                    reasoning_effort=adapter._author_reasoning_effort(),
+                )
+                span_record["response"] = deepcopy(response)
+                if (not isinstance(response, dict) or response.keys() != {"spans"}
+                        or not isinstance(response["spans"], list) or len(response["spans"]) != len(packets)):
+                    raise ValueError("Invalid local author span response envelope")
+                new_source = old_source
+                for grant, row in zip(packets, response["spans"], strict=True):
+                    if not isinstance(row, dict) or row.keys() != {"start", "shots"} or row["start"] != grant["start"]:
+                        raise ValueError("Local author span response is out of scope")
+                    new_source, new_projection = apply_span_response(
+                        new_source, frozen_plan, grant, {"shots": row["shots"]},
+                        offset_trace=span_record["offset_trace"],
+                    )
+                if [finding for finding in review(new_projection, new_source) if finding.get("severity") == "hard"]:
+                    raise ValueError("Local author span failed production pre-audit readiness")
+                historical_packet = build_historical_review_packet(new_source, new_projection, packets)
+                span_record["historical_packet"] = historical_packet
+                budget.consume("final_audit", detail="explicit prior-blocker closure review")
+                historical_response = adapter._call_json(
+                    system_prompt=HISTORICAL_REVIEW_PROMPT, user_prompt=json.dumps(historical_packet, ensure_ascii=False),
+                    phase="step01_v2_historical_closure_review", reasoning_effort=adapter._author_reasoning_effort(),
+                )
+                span_record["historical_response"] = deepcopy(historical_response)
+                validate_historical_review(historical_packet, historical_response)
+                span_record["new_ir_sha256"] = plan_digest(new_source)
+                span_record["historical_review_verified"] = True
+                proposal = repair._register(new_projection, new_source)
+        except (ValueError, RuntimeError, TypeError, KeyError, IndexError, AttributeError) as span_exc:
+            if span_record is not None:
+                span_record["rejection"] = str(span_exc)
+                print(f"[STEP01-V2] local author span rejected: {span_exc}", flush=True)
+        if span_record is not None:
+            from shared.paths import snapshots_dir_for
+            _span_path = snapshots_dir_for(target_dir) / f"director_span_recovery_{evidence['run_id']}.json"
+            _persist_json_atomic(_span_path, span_record)
+        if proposal is not None:
+            print("[STEP01-V2] local author span verified; retrying normal commit gate", flush=True)
+            try:
+                saved, summary = commit_cb(proposal, novel_text, **commit_kwargs)
+            except Exception:
+                if _txn_v2_state["error"] is not None:
+                    saved = proposal
+                    summary = {"status": "BLOCK", "revision": _txn_v2_state["revision"]}
+                else:
+                    raise
+            summary["local_author_span_recovery"] = {
+                "historical_review_verified": True, "ir_sha256": span_record["new_ir_sha256"],
+                "evidence_path": str(_span_path),
+            }
     replan_reqs = classify_v2_replan_backflow(summary)
     replan_rounds = 0
     if (

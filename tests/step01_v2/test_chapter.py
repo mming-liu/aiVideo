@@ -992,3 +992,536 @@ def test_director_pre_audit_cannot_adopt_legacy_healer(monkeypatch):
     assert verdict["status"] == "needs_llm_repair"
     assert verdict["script"] is None
     assert verdict["hard_after"] == verdict["hard_before"]
+
+
+@pytest.mark.parametrize("ending", ["。", "；", ";"])
+def test_director_motion_join_does_not_duplicate_existing_boundary(ending):
+    from shared.motion_segments import format_motion_segments
+
+    ir, plan = _director2()
+    text = "合上图册" + ending
+    ir["shots"][0]["segments"][0]["motion"] = text
+    shot = compile_chapter(ir, plan)["shots"][0]
+    segments = build_motion_segments(shot)
+    assert segments[0] == {"start": 0.0, "end": 3.0, "text": text}
+    assert text + "3-" in shot["motion_desc"]
+    assert text + "3-" in format_motion_segments(segments)
+    assert ending + "；" not in shot["motion_desc"]
+    assert ending + "；" not in format_motion_segments(segments)
+
+
+def test_director_motion_join_adds_separator_only_when_missing():
+    ir, plan = _director2()
+    ir["shots"][0]["segments"][0]["motion"] = "合上图册"
+    shot = compile_chapter(ir, plan)["shots"][0]
+    assert "合上图册；3-" in shot["motion_desc"]
+
+
+def _same_region_crop_case():
+    ir, plan = _director2()
+    ir["initial"]["actors"]["guest"] = {"space_id": "hall", "region_id": "counter"}
+    frame = ir["shots"][0]["frames"]["first"]
+    frame["framing"] = copy.deepcopy(frame["framing"])
+    frame["visual_note"] = "近景仅取值班员，访客乙在画幅右外。"
+    frame["framing"]["visible_actor_ids"] = ["staff"]
+    return ir, plan, frame
+
+
+def test_explicit_crop_keeps_same_region_occupancy_without_legacy_whitelist():
+    ir, plan, frame = _same_region_crop_case()
+    before = compile_chapter(ir, plan)
+    assert next(r for r in before["shots"][0]["frame_layouts"]["ff"] if r["name"] == "访客乙")["on_screen"]
+    frame["framing"]["cropped_actors"] = [{"actor_id": "guest", "basis": "访客乙在画幅右外"}]
+    after = compile_chapter(ir, plan)
+    shot = after["shots"][0]
+    row = next(r for r in shot["frame_layouts"]["ff"] if r["name"] == "访客乙")
+    assert row["presence"] == "present" and row["on_screen"] is False
+    assert row["support"] == {"id": "hall", "region_id": "counter"}
+    assert shot["director_frame_views"]["ff"]["actor_crops"][0]["actor_id"] == "guest"
+    assert shot["director_state_delta"] == before["shots"][0]["director_state_delta"]
+    assert not [f for f in replay_world_state(after)["findings"] if f["code"] == "world_offscreen_inside_coverage"]
+    damaged = copy.deepcopy(after)
+    damaged["shots"][0]["director_frame_views"]["ff"]["actor_crops"][0]["basis"] = "伪造无依据"
+    assert any(f["code"] == "world_offscreen_inside_coverage" for f in replay_world_state(damaged)["findings"])
+
+
+@pytest.mark.parametrize("damage", ["basis", "full", "visible", "duplicate", "outside", "absent"])
+def test_explicit_crop_rejects_unproven_or_conflicting_actor(damage):
+    ir, plan, frame = _same_region_crop_case()
+    crop = {"actor_id": "guest", "basis": "访客乙在画幅右外"}
+    frame["framing"]["cropped_actors"] = [crop]
+    if damage == "basis":
+        crop["basis"] = "没有在本帧描述中的依据"
+    elif damage == "full":
+        frame["framing"] = {"space_id": "hall", "coverage": "full", "cropped_actors": [crop]}
+    elif damage == "visible":
+        frame["framing"]["visible_actor_ids"].append("guest")
+    elif damage == "duplicate":
+        frame["framing"]["cropped_actors"].append(dict(crop))
+    elif damage == "outside":
+        ir["initial"]["actors"]["guest"]["region_id"] = "bench"
+    elif damage == "absent":
+        ir["initial"]["actors"]["guest"] = {"state": "absent"}
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == "INVALID_ACTOR_CROP"
+
+
+def test_explicit_crop_cannot_hide_a_visible_speaker():
+    ir, plan, _ = _same_region_crop_case()
+    target = ir["shots"][0]["frames"]["samples"][1]
+    target["framing"] = {"space_id": "hall", "coverage": "partial", "included_regions": ["counter"],
+        "regions_complete": True, "cropped_actors": [{"actor_id": "staff", "basis": "值班员在画幅外"}]}
+    target["visual_note"] = "值班员在画幅外"
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == "SPEAKER_VISIBILITY_CONFLICT"
+
+
+def _unestablished_preview_case():
+    ir, plan = _director2()
+    ir["initial"]["actors"]["guest"] = {"state": "unestablished"}
+    ir["shots"][1]["frames"]["first"]["events"].append({
+        "op": "establish", "actor_id": "guest", "to": {"space_id": "station", "region_id": "table"},
+        "basis": "源文已在桌边", "placement": {"mode": "established_after_cut", "evidence": [{"test": True}]}})
+    return ir, plan
+
+
+def test_unestablished_preview_never_fakes_absence_or_arrival_and_native_still_rejects():
+    from step01_v2.compiler import _project, _replay, replay_entry_state
+
+    ir, plan = _unestablished_preview_case()
+    with pytest.raises(SpatialIrError):
+        compile_chapter(ir, plan)  # No independent review integration yet.
+    ledger = _replay(ir, chapter=True, _placement_preview=True)
+    assert ledger.shots[0].frames[0].view_of_actor("guest") == "unknown"
+    assert ledger.shots[1].frames[0].view_of_actor("guest") == "on_screen"
+    projected = _project(ledger, expose_state_delta=True)
+    row = next(x for x in projected["shots"][0]["frame_layouts"]["ff"] if x["name"] == "访客乙")
+    assert row == {"name": "访客乙", "presence": "unknown", "on_screen": False}
+    change = next(x for x in projected["shots"][1]["director_state_delta"]["changes"] if x["id"] == "guest")
+    assert change["before"] == {"state": "unestablished"} and change["after"] == {"space_id": "station", "region_id": "table"}
+    assert not any(x["name"] == "访客乙" for x in projected["shots"][1]["spatial_transitions"])
+    assert replay_entry_state(ir, 1, _placement_preview=True)["actors"]["guest"] == {"state": "unestablished"}
+    assert replay_entry_state(ir, 2, _placement_preview=True)["actors"]["guest"] == change["after"]
+    assert not replay_world_state(projected)["findings"]
+
+
+@pytest.mark.parametrize("damage", ["enter", "move", "exit", "absent", "visible", "crop", "held", "late", "result_absent"])
+def test_unestablished_preview_must_not_be_treated_as_absent_or_present(damage):
+    from step01_v2.compiler import _replay
+
+    ir, _ = _unestablished_preview_case()
+    shot = ir["shots"][1]
+    event = shot["frames"]["first"]["events"][-1]
+    ff = ir["shots"][0]["frames"]["first"]
+    if damage in ("enter", "move", "exit"):
+        event["op"] = damage
+        event.pop("placement")
+        if damage == "exit":
+            event.pop("to")
+    elif damage == "absent":
+        ir["initial"]["actors"]["guest"] = {"state": "absent"}
+    elif damage == "visible":
+        ff["framing"]["visible_actor_ids"] = ["guest"]
+    elif damage == "crop":
+        ff["framing"]["cropped_actors"] = [{"actor_id": "guest", "basis": "在画幅外"}]
+        ff["visual_note"] = "在画幅外"
+    elif damage == "held":
+        ir["initial"]["props"]["folder"] = {"state": "held", "actor_id": "guest"}
+    elif damage == "late":
+        shot["frames"]["first"]["events"].pop()
+        shot["frames"]["last"]["events"].append(event)
+    elif damage == "result_absent":
+        ff["intent"] = {"result_states": [{"actor_id": "guest", "absent": True}]}
+    with pytest.raises(SpatialIrError):
+        _replay(ir, chapter=True, _placement_preview=True)
+
+
+def test_placement_packets_are_derived_from_replay_not_model_supplied_before():
+    from step01_v2.source_placement import placement_review_packets
+
+    ir, plan = _unestablished_preview_case()
+    novel = "初始情况。后来访客乙已经坐在设备室桌边。"
+    excerpt = "后来访客乙已经坐在设备室桌边。"
+    start = novel.index(excerpt)
+    import hashlib
+    voice = {"lock": {"source_revision": hashlib.sha256(novel.encode()).hexdigest(),
+                      "facts": [{"uid": "F2", "sources": [{"start": start, "end": len(novel)}]}]}}
+    plan["voice_contract"] = voice
+    plan["lightweight_plan"] = {"route": "two_stage_v2", "voice_lock_sha256": plan_digest(voice)}
+    plan["fact_locks"] = {"f02": {"evidence_spans": [excerpt]}}
+    plan["shot_beats"][1] = "节拍：在桌边｜原文依据：" + excerpt + "｜载体：画面"
+    ir["plan_sha256"] = plan_digest(plan)
+    ir["shots"][1]["frames"]["first"]["events"][-1]["placement"]["evidence"] = [
+        {"fact_id": "f02", "lock_fact_id": "F2", "beat_ref": 2, "start": start,
+         "end": len(novel), "excerpt": excerpt}]
+    packet, = placement_review_packets(ir, plan, novel)
+    assert packet["before"] == {"state": "unestablished"}
+    assert packet["event"]["op"] == "establish"
+    assert packet["event"]["actor_id"] == "guest"
+    ir["initial"]["actors"]["guest"] = {"state": "absent"}
+    with pytest.raises(SpatialIrError):
+        placement_review_packets(ir, plan, novel)
+
+
+def _habitual_preview_case():
+    ir, plan = _director2()
+    # Second shot illustrates the everyday work in a different room. None of
+    # its actor, prop, or vehicle events may change the actual present state.
+    first = ir["shots"][1]["frames"]["first"]
+    local = copy.deepcopy(ir["initial"])
+    local["actors"]["staff"] = {"space_id": "station", "region_id": "door"}
+    local["actors"]["guest"] = {"state": "absent"}
+    first["events"] = []
+    ir["shots"][1]["timeline"] = "daily"
+    ir["shots"][2]["frames"]["first"]["events"] = []
+    ir["illustrations"] = [{"id": "daily", "initial": local, "evidence": [{"test": True}]}]
+    return ir, plan
+
+
+def test_habitual_illustration_preview_never_overwrites_present_ledger():
+    from step01_v2.compiler import _project, _replay, replay_entry_state
+
+    ir, plan = _habitual_preview_case()
+    with pytest.raises(SpatialIrError):
+        compile_chapter(ir, plan)
+    ledger = _replay(ir, chapter=True, _placement_preview=True)
+    assert ledger.shots[1].presentation_kind == "habitual_illustration"
+    assert ledger.shots[1].frames[-1].props["folder"].state == "placed"
+    assert ledger.shots[1].frames[-1].actors["guest"] is None
+    assert ledger.shots[2].frames[0].props == ledger.shots[0].frames[-1].props
+    assert ledger.shots[2].frames[0].actors == ledger.shots[0].frames[-1].actors
+    assert replay_entry_state(ir, 2, _placement_preview=True)["actors"] == ir["initial"]["actors"]
+    # Native legacy projection remains unavailable until the typed timeline
+    # consumer and independent semantic receipt have been integrated.
+    with pytest.raises(SpatialIrError):
+        _project(ledger)
+
+
+@pytest.mark.parametrize("damage", ["first", "terminal", "duplicate", "empty_evidence", "return_event"])
+def test_habitual_illustration_preview_requires_bounded_isolated_lane(damage):
+    from step01_v2.compiler import _replay
+
+    ir, _ = _habitual_preview_case()
+    if damage == "first":
+        ir["shots"][0]["timeline"] = "daily"
+    elif damage == "terminal":
+        ir["shots"][2]["timeline"] = "daily"
+    elif damage == "duplicate":
+        ir["flashbacks"] = [{"id": "daily", "initial": copy.deepcopy(ir["initial"])}]
+    elif damage == "empty_evidence":
+        ir["illustrations"][0]["evidence"] = []
+    elif damage == "return_event":
+        ir["shots"][2]["frames"]["first"]["events"] = [{"op": "exit", "actor_id": "guest", "basis": "虚构离场"}]
+    with pytest.raises(SpatialIrError):
+        _replay(ir, chapter=True, _placement_preview=True)
+
+
+def test_habitual_illustration_packet_requires_exact_beat_and_positive_independent_decision():
+    import hashlib
+    from step01_v2.source_placement import illustration_review_packets, verify_illustration_review
+
+    ir, plan = _habitual_preview_case()
+    novel = "平时值班员独自在设备室工作。今日设备室另有人围桌。"
+    excerpt = "平时值班员独自在设备室工作。"
+    voice = {"lock": {"source_revision": hashlib.sha256(novel.encode()).hexdigest(),
+                      "facts": [{"uid": "F1", "sources": [{"start": 0, "end": len(excerpt)}]}]}}
+    plan["voice_contract"] = voice
+    plan["lightweight_plan"] = {"route": "two_stage_v2", "voice_lock_sha256": plan_digest(voice)}
+    plan["fact_locks"] = {"f01": {"evidence_spans": [excerpt]}}
+    plan["shot_beats"][1] = "节拍：惯常工作｜原文依据：" + excerpt + "｜载体：画面"
+    ir["plan_sha256"] = plan_digest(plan)
+    evidence = {"fact_id": "f01", "lock_fact_id": "F1", "beat_ref": 2,
+                "start": 0, "end": len(excerpt), "excerpt": excerpt}
+    ir["illustrations"][0]["evidence"] = [evidence]
+    packet, = illustration_review_packets(ir, plan, novel)
+    assert packet["shot_indices"] == [1] and packet["beat_refs"] == [2]
+    response = {"packet_sha256": packet["packet_sha256"], "habitual_exposition_supported": True,
+                "no_present_state_claim": True, "no_required_present_action_omitted": True}
+    assert verify_illustration_review(packet, response) == response
+    response["no_present_state_claim"] = False
+    with pytest.raises(SpatialIrError):
+        verify_illustration_review(packet, response)
+    ir["shots"][1]["beat_refs"].append(3)
+    with pytest.raises(SpatialIrError):
+        illustration_review_packets(ir, plan, novel)  # Not all depicted beats have evidence.
+    ir["shots"][1]["beat_refs"] = [2]
+    evidence["beat_ref"] = 1
+    with pytest.raises(SpatialIrError):
+        illustration_review_packets(ir, plan, novel)
+
+
+@pytest.mark.parametrize("damage", [None, "duplicate", "wrong_phase", "truncated", "body", "prompt",
+                                    "missing", "negative", "extra", "changed_candidate", "wrong_path"])
+def test_independent_review_archive_binds_exact_candidate(tmp_path, damage):
+    import hashlib
+    from types import SimpleNamespace
+    from shared import call_ledger
+    from step01_v2.source_placement_review import (
+        build_review_batch, review_prompt, read_review_archive, REVIEW_SCHEMA, REVIEW_PHASE, SYSTEM,
+    )
+
+    ir, plan = _habitual_preview_case()
+    novel = "平时值班员独自在设备室工作。今日设备室另有人围桌。"
+    excerpt = "平时值班员独自在设备室工作。"
+    voice = {"lock": {"source_revision": hashlib.sha256(novel.encode()).hexdigest(),
+                      "facts": [{"uid": "F1", "sources": [{"start": 0, "end": len(excerpt)}]}]}}
+    plan["voice_contract"] = voice
+    plan["lightweight_plan"] = {"route": "two_stage_v2", "voice_lock_sha256": plan_digest(voice)}
+    plan["fact_locks"] = {"f01": {"evidence_spans": [excerpt]}}
+    plan["shot_beats"][1] = "节拍：惯常工作｜原文依据：" + excerpt + "｜载体：画面"
+    ir["plan_sha256"] = plan_digest(plan)
+    ir["illustrations"][0]["evidence"] = [{"fact_id": "f01", "lock_fact_id": "F1", "beat_ref": 2,
+                                            "start": 0, "end": len(excerpt), "excerpt": excerpt}]
+    batch = build_review_batch(ir, plan, novel)
+    response = {"batch_sha256": batch["batch_sha256"], "initial_unestablished_supported": True,
+                "decisions": [{"packet_sha256": batch["packets"][0]["packet_sha256"],
+                               "habitual_exposition_supported": True, "no_present_state_claim": True,
+                               "no_required_present_action_omitted": True}]}
+    if damage == "missing":
+        response["decisions"] = []
+    elif damage == "negative":
+        response["decisions"][0]["no_present_state_claim"] = False
+    elif damage == "extra":
+        response["decisions"].append(copy.deepcopy(response["decisions"][0]))
+    req = SimpleNamespace(system_prompt=SYSTEM, user_prompt=review_prompt(batch, ir, novel),
+                          json_schema={"name": REVIEW_SCHEMA}, model="fixture", purpose="test")
+    res = SimpleNamespace(text=json.dumps(response, ensure_ascii=False), success=True,
+                          truncated=damage == "truncated", error="", finish_reason="stop", usage={})
+    ledger = tmp_path / "step01_calls.jsonl"
+    old = call_ledger.ledger_path()
+    try:
+        call_ledger.set_ledger_path(ledger)
+        with call_ledger.call_phase("wrong" if damage == "wrong_phase" else REVIEW_PHASE):
+            call_ledger.record_call("fixture", req, res, elapsed_ms=1, call_id="fixture123")
+    finally:
+        call_ledger.set_ledger_path(old)
+    body = tmp_path / "step01_call_bodies" / "fixture123.txt"
+    sent = tmp_path / "step01_call_bodies" / "fixture123.prompt.txt"
+    assert sent.is_file()
+    if damage == "duplicate":
+        ledger.write_text(ledger.read_text(encoding="utf-8") * 2, encoding="utf-8")
+    elif damage == "body":
+        body.write_text("{}", encoding="utf-8")
+    elif damage == "prompt":
+        sent.write_text("forged", encoding="utf-8")
+    elif damage == "changed_candidate":
+        ir["illustrations"][0]["evidence"][0]["excerpt"] += "假"
+    elif damage == "wrong_path":
+        row = json.loads(ledger.read_text(encoding="utf-8"))
+        row["response_path"] = str(sent)
+        ledger.write_text(json.dumps(row), encoding="utf-8")
+    if damage:
+        with pytest.raises(SpatialIrError):
+            read_review_archive(ledger, "fixture123", batch, ir, novel)
+    else:
+        receipt = read_review_archive(ledger, "fixture123", batch, ir, novel)
+        assert receipt["batch_sha256"] == batch["batch_sha256"]
+        assert receipt["call_id"] == "fixture123"
+        from step01_v2.native_placement import verify_projection_receipt
+        from step01_v2.source_placement_review import reviewed_projection_context
+
+        context = reviewed_projection_context(ir, plan, novel, ledger, "fixture123")
+        assert verify_projection_receipt(ir, plan, novel, ledger=ledger, receipt=context) == context
+        for bogus in (None, {**context, "call_id": "fakecall"},
+                      {**context, "response_sha1": "0" * 40},
+                      {**context, "ledger": str(ledger)}):
+            with pytest.raises(SpatialIrError):
+                verify_projection_receipt(ir, plan, novel, ledger=ledger, receipt=bogus)
+        with pytest.raises(SpatialIrError):
+            verify_projection_receipt(ir, plan, novel + "假", ledger=ledger, receipt=context)
+        with pytest.raises(SpatialIrError):
+            verify_projection_receipt({}, plan, novel, ledger=ledger, receipt=context)
+        assert verify_projection_receipt({}, plan, novel, ledger=ledger, receipt=None) is None
+        from step01_v2.native_placement import PlacementReviewArchive, compile_archive_bound
+        archive = PlacementReviewArchive(novel, ledger)
+        assert archive.context(ir, plan) == context
+        assert archive.context(ir, plan, receipt=context) == context
+        with pytest.raises(SpatialIrError):
+            archive.context(ir, plan, receipt=None)
+        changed = copy.deepcopy(ir)
+        changed["shots"][1]["visual"]["prompt"] += " altered"
+        with pytest.raises(SpatialIrError):
+            archive.context(changed, plan)
+        # Extra successful indexed row for the same request is ambiguous for
+        # automatic discovery, while an explicit valid call ID remains exact.
+        row = json.loads(ledger.read_text(encoding="utf8"))
+        with ledger.open("a", encoding="utf8") as out:
+            out.write(json.dumps({**row, "call_id": "fixture456"}) + "\n")
+        with pytest.raises(SpatialIrError):
+            archive.context(ir, plan)
+        assert archive.context(ir, plan, receipt=context) == context
+        # Without a trusted archive, even a genuine receipt cannot enable compile.
+        with pytest.raises(SpatialIrError):
+            compile_archive_bound(ir, plan, receipt=context)
+        body.write_text("{}", encoding="utf8")
+        with pytest.raises(SpatialIrError):
+            archive.context(ir, plan, receipt=context)
+
+
+
+def test_reviewed_habitual_projection_resumes_actual_present_tail():
+    from shared.director_timeline import FIELD, REVIEW_FIELD, reviewed_illustration_contexts
+    from shared.quality_gate import compute_script_revision
+    from step01_script_gen.constraints.world_state import present_timeline_shot_positions, replay_world_state
+    from step01_v2.compiler import _project, _replay
+
+    ir, _ = _habitual_preview_case()
+    ledger = _replay(ir, chapter=True, _placement_preview=True)
+    packet_sha = "a" * 64
+    script = _project(ledger, expose_state_delta=True, _reviewed_illustrations={"daily": packet_sha})
+    # Deliberately synthetic test receipt. Production must build this field from
+    # actual archive, not accept an author-supplied record.
+    script["step01_v2_source_sha256"] = plan_digest(ir)
+    script[REVIEW_FIELD] = {"schema": "step01.source_placement_projection.v1",
+                            "ir_sha256": plan_digest(ir), "batch_sha256": "b" * 64,
+                            "call_id": "fixture", "prompt_sha256": "c" * 64,
+                            "response_sha1": "d" * 40, "illustrations": {"daily": packet_sha}}
+    assert reviewed_illustration_contexts(script) == {2: "enter", 3: "return"}
+    assert list(present_timeline_shot_positions(script["shots"], script=script)) == [0, 2]
+    report = replay_world_state(script)
+    assert not report["findings"], report["findings"]
+    assert report["shots"]["3"]["ff"]["people"] == report["shots"]["1"]["lf"]["people"]
+    assert report["shots"]["3"]["ff"]["props"] == report["shots"]["1"]["lf"]["props"]
+    assert report["shots"]["2"]["lf"]["props"]["folder"]["state"] == "placed"
+    assert report["shots"]["3"]["ff"]["props"]["folder"]["state"] == "held"
+    base_rev = compute_script_revision(script)
+    script["shots"][1]["spatial_continuity"][FIELD]["packet_sha256"] = "f" * 64
+    assert compute_script_revision(script) != base_rev
+    assert any(row["severity"] == "hard" for row in replay_world_state(script)["findings"])
+    with pytest.raises(ValueError):
+        list(present_timeline_shot_positions(script["shots"], script=script))
+
+
+@pytest.mark.parametrize("damage", [None, "spoken", "inner", "flashback", "on_screen", "sync", "gap", "wrong_beat", "nonadjacent"])
+def test_frozen_narration_bridge_is_only_for_habitual_non_diegetic_contiguous_voice(damage):
+    from step01_v2.chapter import _habitual_narration_cut
+
+    def window(a, b):
+        return {"voice_ref": "N1", "text_span": [a, b], "speaker_visibility": "off_screen",
+                "mouth_visibility": "out_of_frame", "sync_requirement": "none"}
+    source = {"illustrations": [{"id": "daily"}], "shots": [
+        {"timeline": "present", "beat_refs": [1], "speech": []},
+        {"timeline": "daily", "beat_refs": [2], "speech": [window(0, 2)]},
+        {"timeline": "present", "beat_refs": [2], "speech": [window(2, 4)]}]}
+    voice = {"kind": "narration", "delivery": "narration", "speaker_name": "", "beats": [2], "text": "甲乙丙丁"}
+    if damage in ("spoken", "inner"):
+        voice["delivery"] = "spoken" if damage == "spoken" else "inner_monologue"
+    elif damage == "flashback":
+        source["illustrations"] = []
+    elif damage == "on_screen":
+        source["shots"][1]["speech"][0]["speaker_visibility"] = "on_screen"
+    elif damage == "sync":
+        source["shots"][1]["speech"][0]["sync_requirement"] = "required"
+    elif damage == "gap":
+        source["shots"][1]["speech"][0]["text_span"] = [0, 1]
+    elif damage == "wrong_beat":
+        source["shots"][1]["beat_refs"] = [1]
+    elif damage == "nonadjacent":
+        source["shots"].insert(2, {"timeline": "daily", "beat_refs": [2], "speech": []})
+    assert _habitual_narration_cut(source, "N1", voice, {"daily", "present"}) is (damage is None)
+
+
+def test_native_placement_detection_preserves_legacy_frame_protocol():
+    from step01_v2.native_placement import requires_placement_review
+    v1, _ = _trial()
+    v2, _ = _director2()
+    assert not requires_placement_review(v1)
+    assert not requires_placement_review(v2)
+    v2["initial"]["actors"]["a"] = {"state": "unestablished"}
+    assert requires_placement_review(v2)
+    v2, _ = _director2()
+    v2["shots"][0]["frames"]["first"]["events"] = [{"op": "establish"}]
+    assert requires_placement_review(v2)
+
+
+def _reviewed_return_case():
+    import hashlib
+    ir, plan = _habitual_preview_case()
+    habitual = "平时值班员独自在设备室工作。"
+    current = "今日值班员已站在前厅长椅旁。"
+    novel = habitual + current
+    voice = {"lock": {"source_revision": hashlib.sha256(novel.encode()).hexdigest(),
+                      "facts": [{"uid": "F1", "sources": [{"start": 0, "end": len(habitual)}]},
+                                {"uid": "F2", "sources": [{"start": len(habitual), "end": len(novel)}]}]}}
+    plan["voice_contract"] = voice
+    plan["lightweight_plan"] = {"route": "two_stage_v2", "voice_lock_sha256": plan_digest(voice)}
+    plan["fact_locks"] = {"f01": {"evidence_spans": [habitual]}, "f02": {"evidence_spans": [current]}}
+    plan["shot_beats"][1] = "节拍：惯常工作｜原文依据：" + habitual + "｜载体：画面"
+    plan["shot_beats"][2] = "节拍：今日观察｜原文依据：" + current + "｜载体：画面"
+    ir["plan_sha256"] = plan_digest(plan)
+    ir["illustrations"][0]["evidence"] = [{"fact_id": "f01", "lock_fact_id": "F1", "beat_ref": 2,
+                                            "start": 0, "end": len(habitual), "excerpt": habitual}]
+    ir["shots"][2]["frames"]["first"]["events"] = [{
+        "op": "move", "actor_id": "staff", "to": {"space_id": "hall", "region_id": "bench"},
+        "basis": current, "placement": {"mode": "established_after_cut", "evidence": [
+            {"fact_id": "f02", "lock_fact_id": "F2", "beat_ref": 3, "start": len(habitual),
+             "end": len(novel), "excerpt": current}]}}]
+    return ir, plan, novel
+
+
+def test_habitual_return_placement_uses_saved_present_for_packet_replay_and_transition():
+    from step01_v2.compiler import _replay, _project, replay_entry_state
+    from step01_v2.source_placement import placement_review_packets, build_placement_review_packet
+    from shared.director_timeline import REVIEW_FIELD, reviewed_return_predecessors
+    from shared.spatial_contract import verified_spatial_transition_indexes
+
+    ir, plan, novel = _reviewed_return_case()
+    packet, = placement_review_packets(ir, plan, novel)
+    assert packet["before"] == {"space_id": "hall", "region_id": "counter"}
+    assert packet["return_boundary"] == {"lane": "daily", "playback_predecessor_index": 1,
+                                         "state_predecessor_index": 0,
+                                         "present_tail_sha256": plan_digest(replay_entry_state(
+                                             ir, 2, _placement_preview=True))}
+    ledger = _replay(ir, chapter=True, _placement_preview=True)
+    assert ledger.shots[1].frames[-1].actors["staff"].space_id == "station"
+    assert ledger.shots[2].frames[0].actors["staff"].region_id == "bench"
+    assert ledger.shots[2].frames[0].props["folder"].state == "held"
+    with pytest.raises(SpatialIrError):
+        build_placement_review_packet(ir, plan, novel, shot_index=2, event_index=0,
+                                      before={"space_id": "station", "region_id": "door"})
+    with pytest.raises(SpatialIrError):
+        compile_chapter(ir, plan)
+    script = _project(ledger, expose_state_delta=True, _reviewed_illustrations={"daily": "a" * 64})
+    script["step01_v2_source_sha256"] = plan_digest(ir)
+    script[REVIEW_FIELD] = {"schema": "step01.source_placement_projection.v1",
+                            "ir_sha256": plan_digest(ir), "batch_sha256": "b" * 64,
+                            "call_id": "fixture", "prompt_sha256": "c" * 64,
+                            "response_sha1": "d" * 40, "illustrations": {"daily": "a" * 64}}
+    assert reviewed_return_predecessors(script) == {3: 1}
+    assert not [row for row in spatial_contract_findings(script) if row["severity"] == "hard"], spatial_contract_findings(script)
+    assert verified_spatial_transition_indexes(script)[3] == {0}
+    assert not replay_world_state(script)["findings"], replay_world_state(script)["findings"]
+    delta = script["shots"][2]["director_state_delta"]["changes"]
+    assert len(delta) == 1 and delta[0]["before"] == packet["before"]
+    assert delta[0]["after"] == packet["event"]["to"]
+    script[REVIEW_FIELD]["illustrations"]["daily"] = "f" * 64
+    assert any(row["severity"] == "hard" for row in spatial_contract_findings(script))
+    assert 3 not in verified_spatial_transition_indexes(script)
+
+
+@pytest.mark.parametrize("damage", ["ordinary_move", "establish", "prop", "mixed", "historical"])
+def test_habitual_return_never_grants_general_boundary_events(damage):
+    from step01_v2.compiler import _replay
+    from step01_v2.source_placement import placement_review_packets
+    ir, plan, novel = _reviewed_return_case()
+    events = ir["shots"][2]["frames"]["first"]["events"]
+    if damage == "ordinary_move":
+        events[0].pop("placement")
+    elif damage == "establish":
+        ir["initial"]["actors"]["staff"] = {"state": "unestablished"}
+        events[0]["op"] = "establish"
+    elif damage == "prop":
+        events[0] = {"op": "set_prop", "prop_id": "folder", "basis": "另作改变",
+                     "to": {"state": "not_present"}}
+    elif damage == "mixed":
+        events.append({"op": "exit", "actor_id": "guest", "basis": "普通离场"})
+    elif damage == "historical":
+        lane = ir.pop("illustrations")[0]
+        lane.pop("evidence")
+        ir["flashbacks"] = [lane]
+    with pytest.raises(SpatialIrError):
+        _replay(ir, chapter=True, _placement_preview=True)
+    with pytest.raises(SpatialIrError):
+        placement_review_packets(ir, plan, novel)

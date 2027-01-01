@@ -67,7 +67,8 @@ class PlanContractInvalidError(Exception):
 # ---------------------------------------------------------------------------
 def evaluate_plan(plan: dict | None, *, novel_text: str = "",
                   budget_min: float | None = None,
-                  budget_max: float | None = None) -> dict:
+                  budget_max: float | None = None,
+                  _verified_narration_episode: bool = False) -> dict:
     """给出计划的**可行性判定**（纯函数：不改计划、不产出精简稿）.
 
     `novel_text` 是原文（事实与台词的依据）；核验与预算都用它，缺原文即不可评估
@@ -162,7 +163,14 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
         _hybrid = (_plan_contract_version(plan) >= PRESENTATION_MIN_VERSION
                    and isinstance(plan.get("presentation"), dict))
         # ---- 分支 ①：新模式 + 没有任何台词（也没被剔除的台词）⇒ 合法，继续 ----
-        if _hybrid and not lines and not rejected:
+        verified_child = (
+            _verified_narration_episode and plan.get("evidence_locked") is True
+            and isinstance(plan.get("lightweight_plan"), dict)
+            and plan["lightweight_plan"].get("route") == "two_stage_v2"
+            and isinstance(plan.get("episode_context"), dict)
+            and bool(plan_narration_entries(plan))
+        )
+        if (_hybrid or verified_child) and not lines and not rejected:
             kept = []
         # ---- 分支 ②：有台词但**全部**不在原文（新旧模式都拒，逐条反馈）----
         elif rejected:

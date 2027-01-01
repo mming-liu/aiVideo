@@ -48,8 +48,17 @@ def build_bound_handoff(source, plan, chapter_dir):
     exporter. It verifies that the source's present state is also what the
     legacy committed world-state consumer sees.
     """
-    candidate, ledger = _compile(source, plan)
+    from .native_placement import REVIEW_FIELD, committed_placement_context, requires_placement_review
+
     directory = Path(chapter_dir)
+    placement_context = None
+    if requires_placement_review(source):
+        try:
+            accepted, _ = _read(directory / "script_result.json")
+            placement_context = committed_placement_context(source, plan, directory, accepted)
+        except (OSError, ValueError) as exc:
+            raise SpatialIrError("HANDOFF_COMMIT_UNVERIFIED", "source_placement", str(exc)) from exc
+    candidate, ledger = _compile(source, plan, _placement_review=placement_context)
     chapter = candidate["chapter_index"]
     book = candidate["book_name"]
     part = candidate["book_index"]
@@ -80,6 +89,9 @@ def build_bound_handoff(source, plan, chapter_dir):
             or legacy.get("rule_source_fingerprint") != manifest["rule_source_fingerprint"]):
         raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "handoff",
                              "Chapter, book, revision, or rule fingerprint disagrees with the commit")
+    if accepted.get(REVIEW_FIELD) != candidate.get(REVIEW_FIELD):
+        raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", REVIEW_FIELD,
+                             "Committed independent placement receipt differs from the verified archive")
     if accepted.get("step01_v2_source_sha256") != candidate["step01_v2_source_sha256"]:
         raise SpatialIrError("HANDOFF_SOURCE_MISMATCH", "handoff", "Commit was produced from a different director IR")
     # Ignore unrelated finalizer annotations, never ignore the executable fields
@@ -109,8 +121,18 @@ def build_bound_handoff(source, plan, chapter_dir):
                                  "Committed present timeline disagrees with the source")
     for key, prop in props.items():
         seen = tail["props"].get(key)
-        known = ((seen or {}).get("state") == prop["state"]
-                 if prop["state"] not in UNLOCATED else seen is None)
+        former = prop.get("former_actor_id")
+        former_name = ledger.actors[former]["name"] if former else None
+        if prop["state"] == "not_present" and former_name:
+            known = ((seen or {}).get("state") == "not_present"
+                     and (seen or {}).get("former_worn_by") == former_name)
+        else:
+            known = ((seen or {}).get("state") == prop["state"]
+                     if prop["state"] not in UNLOCATED else seen is None)
+        if prop["state"] == "worn":
+            known = known and (seen or {}).get("worn_by") == ledger.actors[prop["actor_id"]]["name"]
+        if former_name and prop["state"] not in UNLOCATED:
+            known = known and (seen or {}).get("former_worn_by") == former_name
         if not known:
             raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"handoff.props.{key}",
                                  "Committed present timeline changes prop availability")
@@ -125,7 +147,230 @@ def build_bound_handoff(source, plan, chapter_dir):
                    for key, loc in actors.items()},
         "props": {key: {"label": ledger.props[key]["label"], **state} for key, state in props.items()},
         **({"vehicle_locations": vehicles} if vehicles else {}),
+        **({"identity_handoff_projection": validate_identity_handoff_projection(
+            source["identity_handoff_projection"], source["actors"])}
+           if source.get("identity_handoff_projection") is not None else {}),
     }
+
+
+IDENTITY_PROJECTION_SCHEMA = "step01.identity-handoff-projection/1"
+
+
+def _identity_projection_error(detail):
+    raise SpatialIrError("HANDOFF_IDENTITY_PROJECTION_INVALID", "identity_handoff_projection", detail)
+
+
+def _identity_values(value):
+    if isinstance(value, dict):
+        for child in value.values():
+            yield from _identity_values(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _identity_values(child)
+    elif isinstance(value, str):
+        yield value
+
+
+def validate_identity_handoff_projection(receipt, actors=None):
+    if receipt is None:
+        return None
+    if (not isinstance(receipt, dict) or receipt.get("schema") != IDENTITY_PROJECTION_SCHEMA
+            or not isinstance(receipt.get("retired"), list) or not receipt["retired"]):
+        _identity_projection_error("Invalid identity boundary receipt")
+    body = {k: v for k, v in receipt.items() if k != "projection_sha256"}
+    if plan_digest(body) != receipt.get("projection_sha256"):
+        _identity_projection_error("Identity boundary receipt digest changed")
+    retired = set()
+    for row in receipt["retired"]:
+        if (not isinstance(row, dict) or set(row) != {"actor_id", "name", "representative_id", "representative_name"}
+                or not all(isinstance(v, str) and v for v in row.values())
+                or row["actor_id"] == row["representative_id"] or row["actor_id"] in retired):
+            _identity_projection_error("Invalid retired actor binding")
+        retired.add(row["actor_id"])
+    if any(row["representative_id"] in retired for row in receipt["retired"]):
+        _identity_projection_error("A retired actor cannot represent another actor")
+    if actors is not None:
+        names = {row["id"]: row["name"] for row in actors}
+        for row in receipt["retired"]:
+            if (row["actor_id"] in names or row["name"] in names.values()
+                    or names.get(row["representative_id"]) != row["representative_name"]):
+                _identity_projection_error("Retired identity was reintroduced or its representative changed")
+    return deepcopy(receipt)
+
+
+def _identity_projection_history(prior_dir):
+    # Local import avoids a module cycle; every historical source is verified
+    # against its real COMMITTED and legacy handoff before it may certify absence.
+    from .production import load_prior_handoff_context
+    from step01_script_gen.chapter_handoff import prior_chapter_dir
+
+    history = []
+    seen = set()
+    directory = Path(prior_dir).resolve()
+    while directory is not None:
+        if directory in seen:
+            _identity_projection_error("Cyclic identity history")
+        seen.add(directory)
+        context = load_prior_handoff_context(directory)
+        if context["mode"] != "v2":
+            _identity_projection_error("Complete native historical identity evidence is required")
+        legacy, _ = _read(directory / HANDOFF_FILENAME)
+        replay = _replay(context["prior_source"], chapter=True)
+        positions = [
+            {aid: _location_state(loc) for aid, loc in frame.actors.items()}
+            for shot in replay.shots for frame in shot.frames
+        ]
+        history.append({"source": context["prior_source"], "handoff": context["handoff"],
+                        "legacy": legacy, "positions": positions})
+        directory = prior_chapter_dir(directory)
+    return history
+
+
+def _project_identity_boundary(handoff, proof, current_plan, history):
+    """Pure, conservative identity projection over already-verified history."""
+    from .actor_identity import identity_groups, verify_identity_proof
+
+    inherited = validate_identity_handoff_projection(handoff.get("identity_handoff_projection"))
+    rows = handoff["actors"]
+    prior_registry = [{"id": aid, "name": row["name"]} for aid, row in rows.items()]
+    validate_identity_handoff_projection(inherited, prior_registry)
+    if proof is None:
+        return handoff
+    verified = verify_identity_proof(proof, current_plan)
+    groups = []
+    for group in identity_groups(verified):
+        names = {group["canonical"], *group["aliases"]}
+        ids = [aid for aid, row in rows.items() if row["name"] in names]
+        if len(ids) > 1:
+            groups.append((group, names, ids))
+    if not groups:
+        return handoff
+    if not history or history[0]["handoff"] != handoff:
+        _identity_projection_error("Identity projection requires the entire verified predecessor chain")
+    projected = deepcopy(handoff)
+    retired = list((inherited or {}).get("retired", []))
+    previous_retired = {row["actor_id"] for row in retired}
+    for group, names, ids in groups:
+        member_ids = set(ids)
+        if len({plan_digest(rows[aid]["location"]) for aid in ids}) != 1:
+            _identity_projection_error("Proven aliases have conflicting inherited locations")
+        if previous_retired & member_ids or any(r["representative_id"] in member_ids for r in retired):
+            _identity_projection_error("A new group conflicts with an already established representative")
+        usage = {aid: 0 for aid in ids}
+        for item in history:
+            source = item["source"]
+            historical = {a["id"]: a["name"] for a in source["actors"]}
+            if any(aid in historical and historical[aid] not in names for aid in ids):
+                _identity_projection_error("A historical member ID was assigned to a different identity")
+            historical_ids = {aid for aid, name in historical.items() if name in names}
+            if len(historical_ids) > 1:
+                positions = item.get("positions")
+                if not isinstance(positions, list) or not positions:
+                    _identity_projection_error("Historical replay location evidence is unavailable")
+                for frame in positions:
+                    if not isinstance(frame, dict):
+                        _identity_projection_error("Invalid historical location sample")
+                    observed = [frame[aid] for aid in historical_ids if aid in frame
+                                and frame[aid].get("state") != "absent"]
+                    if len({plan_digest(loc) for loc in observed}) > 1:
+                        _identity_projection_error("Proven aliases have simultaneous incompatible historical positions")
+            for shot in source["shots"]:
+                touched = historical_ids.intersection(_identity_values(shot))
+                if len(touched) > 1:
+                    _identity_projection_error("Historical shot contains separate alias actor references")
+                for aid in touched & member_ids:
+                    usage[aid] += 1
+            # Explicit death/lifecycle contradictions in one historical boundary
+            # cannot be reconciled merely from spatial coincidence.
+            characters = item["legacy"].get("characters") or {}
+            states = [characters[n] for n in names if isinstance(characters.get(n), dict)]
+            alive = {r["alive"] for r in states if type(r.get("alive")) is bool}
+            if len(alive) > 1:
+                _identity_projection_error("Conflicting historical alive/dead evidence for aliases")
+        active_holders = {p["actor_id"] for p in handoff["props"].values()
+                          if p.get("actor_id") in member_ids}
+        if len(active_holders) > 1:
+            _identity_projection_error("Distinct alias IDs carry simultaneous inherited props")
+        ref_counts = {aid: sum(p.get(key) == aid for p in handoff["props"].values()
+                               for key in ("actor_id", "former_actor_id")) for aid in ids}
+        rep = min(ids, key=lambda aid: (-ref_counts[aid], -usage[aid],
+                                        rows[aid]["name"] != group["canonical"], aid))
+        removed = member_ids - {rep}
+        # The independently verified native snapshot owns physical prop state.
+        # Do not silently discard other persistent state held under a retired name.
+        legacy = history[0]["legacy"]
+        persistent = legacy.get("persistent_states") or {}
+        for aid in removed:
+            name = rows[aid]["name"]
+            old = (legacy.get("characters") or {}).get(name)
+            kept = (legacy.get("characters") or {}).get(rows[rep]["name"])
+            if isinstance(old, dict) and (old.get("persistent_states") or old.get("alive") is False) and old != kept:
+                _identity_projection_error("Retired alias has distinct persistent lifecycle state")
+            if name in set(_identity_values({k: v for k, v in persistent.items() if k != "prop_owners"})):
+                _identity_projection_error("Retired alias has additional inherited persistent state")
+            owners = persistent.get("prop_owners") or {}
+            if name in set(_identity_values(owners)):
+                # Only current owner records with a matching native relation
+                # can be reconciled by this physical-state projection.
+                if not isinstance(owners, dict) or name in set(_identity_values(
+                        {k: v for k, v in owners.items() if k != "owners"})):
+                    _identity_projection_error("Retired alias has unsupported ownership history")
+                for owner in owners.get("owners") or []:
+                    if name not in set(_identity_values(owner)):
+                        continue
+                    prop = handoff["props"].get(owner.get("prop")) if isinstance(owner, dict) else None
+                    if (not isinstance(owner, dict) or owner.get("owner") != name or not prop
+                            or not member_ids.intersection({prop.get("actor_id"), prop.get("former_actor_id")})):
+                        _identity_projection_error("Retired alias ownership conflicts with native state")
+            retired.append({"actor_id": aid, "name": name, "representative_id": rep,
+                            "representative_name": rows[rep]["name"]})
+            del projected["actors"][aid]
+        for prop in projected["props"].values():
+            for key in ("actor_id", "former_actor_id"):
+                if prop.get(key) in removed:
+                    prop[key] = rep
+        # Any unsupported actor reference is a stop, not a best-effort rewrite.
+        unsupported = {k: v for k, v in projected.items()
+                       if k not in ("actors", "identity_handoff_projection")}
+        if removed.intersection(_identity_values(unsupported)):
+            _identity_projection_error("Unresolved reference to a retired actor")
+    body = {
+        "schema": IDENTITY_PROJECTION_SCHEMA,
+        "prior_handoff_sha256": plan_digest(handoff),
+        "prior_source_binding": deepcopy(handoff["source_binding"]),
+        "current_plan_sha256": plan_digest(current_plan),
+        "identity_proof_sha256": verified["proof_sha256"],
+        "previous_projection_sha256": (inherited or {}).get("projection_sha256"),
+        "history": [deepcopy(item["handoff"]["source_binding"]) for item in history],
+        "retired": sorted(retired, key=lambda row: row["actor_id"]),
+        "effective_handoff_sha256": plan_digest({k: v for k, v in projected.items()
+                                                if k != "identity_handoff_projection"}),
+    }
+    receipt = {**body, "projection_sha256": plan_digest(body)}
+    validate_identity_handoff_projection(receipt, [
+        {"id": aid, "name": row["name"]} for aid, row in projected["actors"].items()
+    ])
+    projected["identity_handoff_projection"] = receipt
+    return projected
+
+
+def effective_identity_handoff(handoff, prior_source, prior_dir, current_plan, proof, current_dir):
+    """Read verified history only when a newly proven group actually conflicts."""
+    from .actor_identity import identity_groups, verify_identity_proof
+    from step01_script_gen.chapter_handoff import episode_index_of
+
+    if not proof:
+        return _project_identity_boundary(handoff, proof, current_plan, [])
+    verified = verify_identity_proof(proof, current_plan)
+    registered = [row["name"] for row in handoff["actors"].values()]
+    duplicate = any(sum(n in {g["canonical"], *g["aliases"]} for n in registered) > 1
+                    for g in identity_groups(verified))
+    if not duplicate:
+        return _project_identity_boundary(handoff, verified, current_plan, [])
+    if (prior_dir is None or current_dir is None or episode_index_of(current_dir) not in (None, 1)
+            or plan_digest(prior_source) != handoff["source_binding"]["ir_sha256"]):
+        _identity_projection_error("New identity equivalence is allowed only at a verified chapter boundary")
+    return _project_identity_boundary(handoff, verified, current_plan, _identity_projection_history(prior_dir))
 
 
 def native_opening_contract(handoff, prior_source):
@@ -148,6 +393,8 @@ def native_opening_contract(handoff, prior_source):
         "props": [{"id": key, "label": row["label"]} for key, row in props.items()],
         "spaces": spaces,
         "scene_objects": [row for row in prior_source.get("scene_objects", []) if row["id"] in assets],
+        **({"identity_handoff_projection": handoff["identity_handoff_projection"]}
+           if handoff.get("identity_handoff_projection") else {}),
     })
 
 
@@ -179,6 +426,12 @@ def native_opening_issues(source, contract):
     if not contract or not isinstance(source, dict):
         return []
     issues = list(_inherited_space_issues(source, contract))
+    if contract.get("identity_handoff_projection"):
+        try:
+            validate_identity_handoff_projection(contract["identity_handoff_projection"], source.get("actors", []))
+        except (KeyError, TypeError, SpatialIrError) as exc:
+            issues.append({"code": "HANDOFF_STATE_MISMATCH", "path": "actors.identity_projection",
+                           "message": str(exc)})
     initial = source.get("initial")
     for kind, rows in contract["initial"].items():
         actual = initial.get(kind) if isinstance(initial, dict) else None
@@ -197,7 +450,7 @@ def native_opening_issues(source, contract):
 
 
 def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir,
-                        current_dir=None, current_plan=None):
+                        current_dir=None, current_plan=None, current_archive=None, current_receipt=None):
     """Validate next chapter's explicit opening; return consumed prior revision.
 
     Rebuild and compare against the prior commit rather than trusting the JSON
@@ -232,11 +485,29 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir,
             or type(identity["chapter_index"]) is not int
             or identity["chapter_index"] != binding["chapter_index"] + (0 if same_chapter else 1)):
         raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "identity", "Expected next chapter of the same part")
+    if ((current_plan or {}).get("lightweight_plan") or {}).get("route") == "two_stage_v2":
+        from .actor_identity import verify_identity_lineage
+
+        prior_proof = prior_source.get("actor_identity_contract")
+        current_proof = source.get("actor_identity_contract")
+        if same_chapter:
+            if ((prior_proof or {}).get("lineage") or (current_proof or {}).get("lineage")) and prior_proof != current_proof:
+                _identity_projection_error("Episode identity lineage differs from the accepted predecessor")
+        else:
+            verify_identity_lineage(current_proof, current_plan, {
+                "mode": "v2", "prior_source": prior_source, "prior_plan": prior_plan, "handoff": expected})
+    expected = effective_identity_handoff(
+        expected, prior_source, prior_dir, current_plan,
+        source.get("actor_identity_contract"), current_dir,
+    )
+    if source.get("identity_handoff_projection") != expected.get("identity_handoff_projection"):
+        _identity_projection_error("Current identity projection differs from independently rebuilt boundary")
+    validate_identity_handoff_projection(source.get("identity_handoff_projection"), source["actors"])
     contract = native_opening_contract(expected, prior_source)
     mismatch = next(_inherited_space_issues(source, contract), None)
     if mismatch:
         raise SpatialIrError(mismatch["code"], mismatch["path"], mismatch["message"])
-    ledger = _replay(source, chapter=True)
+    ledger = _current_opening_ledger(source, current_plan, current_archive, current_receipt)
     opening = ledger.shots[0].frames[0]
     for key, actor in expected["actors"].items():
         location = opening.actors.get(key)
@@ -438,7 +709,15 @@ def build_v1_bound_handoff(chapter_dir, *, expected_book=None, expected_part=Non
     }
 
 
-def verify_next_initial_from_v1(source, handoff, *, prior_dir, allow_time_jump=False):
+def _current_opening_ledger(source, plan, archive, receipt):
+    from .native_placement import compile_archive_bound
+    if archive is None and receipt is None:
+        return _replay(source, chapter=True)
+    return compile_archive_bound(source, plan, archive=archive, receipt=receipt)[1]
+
+
+def verify_next_initial_from_v1(source, handoff, *, prior_dir, allow_time_jump=False,
+                                current_plan=None, current_archive=None, current_receipt=None):
     """Validate a V2 chapter's explicit opening against a committed V1 chapter.
 
     Rebuilds the bound V1 handoff from disk instead of trusting the passed JSON
@@ -462,7 +741,7 @@ def verify_next_initial_from_v1(source, handoff, *, prior_dir, allow_time_jump=F
             or identity["chapter_index"] != binding["chapter_index"] + 1):
         raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "identity", "Expected next chapter of the same part")
 
-    ledger = _replay(source, chapter=True)
+    ledger = _current_opening_ledger(source, current_plan, current_archive, current_receipt)
     opening = ledger.shots[0].frames[0]
     actors_by_name = {info["name"]: actor_id for actor_id, info in ledger.actors.items()}
 
@@ -478,6 +757,9 @@ def verify_next_initial_from_v1(source, handoff, *, prior_dir, allow_time_jump=F
                     f"initial.actors.{actor_id}",
                     "Deceased character from prior V1 chapter must start absent in the present timeline",
                 )
+        elif char_state["present_at_tail"] and _location_state(opening_loc) == {"state": "unestablished"}:
+            raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.actors.{actor_id}",
+                                 "A known prior V1 presence cannot be downgraded to unestablished")
         elif char_state["present_at_tail"] and not allow_time_jump and opening_loc is None:
             raise SpatialIrError(
                 "HANDOFF_STATE_MISMATCH",

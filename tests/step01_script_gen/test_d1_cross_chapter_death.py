@@ -231,3 +231,35 @@ def test_opening_observer_motion_does_not_hide_a_dead_character_coming_back_aliv
     opening = {"shots": [_shot(1, ff=[_e("角色甲", pose="确认角色乙气绝后站起"),
                                      _e("角色乙")])]}
     assert any(x["code"] == "dead_on_screen" for x in ch.check_entry_detailed(before, opening))
+
+
+def test_explicit_perception_of_corpse_does_not_make_the_observer_dead():
+    for verb in ("见到", "看到", "看见", "望见", "瞥见", "目睹"):
+        observer = _e("角色甲", pose=verb + "尸首")
+        handoff = _handoff({"shots": [_shot(1, ff=[observer], lf=[observer],
+                                            motion="", ff_desc="", lf_desc="",
+                                            prompt="角色甲" + verb + "尸首")]})
+        assert _alive(handoff, "角色甲") is True
+        assert "角色甲" not in handoff.get("death_evidence", {})
+        assert handoff.get("pending_death_review")
+        named = _handoff({"shots": [_shot(1, ff=[_e("角色甲"), _e("角色乙")],
+                                           lf=[_e("角色甲"), _e("角色乙")],
+                                           motion="", ff_desc="", lf_desc="",
+                                           prompt="角色甲" + verb + "角色乙的尸首")]})
+        assert _alive(named, "角色甲") is True
+        assert _alive(named, "角色乙") is False
+
+
+def test_corpse_perception_does_not_cancel_distinct_death_evidence():
+    for phrase in ("角色甲的尸首被角色乙发现", "角色甲见到尸首，随后角色甲身亡",
+                   "众人见到角色甲的尸首"):
+        state = _handoff({"shots": [_shot(1, ff=[_e("角色甲"), _e("角色乙")],
+                                          lf=[_e("角色甲"), _e("角色乙")],
+                                          motion="", ff_desc="", lf_desc="", prompt=phrase)]})
+        assert _alive(state, "角色甲") is False
+        assert _alive(state, "角色乙") is True
+    for phrase in ("角色甲见到自己的尸首", "角色甲见到角色甲的尸首"):
+        state = _handoff({"shots": [_shot(1, ff=[_e("角色甲")], lf=[_e("角色甲")],
+                                          motion="", ff_desc="", lf_desc="", prompt=phrase)]})
+        assert "角色甲" not in state.get("death_evidence", {})
+        assert state.get("pending_death_review")

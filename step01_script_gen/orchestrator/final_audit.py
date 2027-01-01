@@ -1025,10 +1025,31 @@ def _blocking_shot_advisories(audit: "dict | None", blocking_records: "list | No
 
 
 
+def _filter_director_original_availability_refutations(issues, script):
+    """Preserve exact false assertions and their deterministic proof separately."""
+    if not script.get("step01_v2_source_sha256"):
+        return issues, []
+    from step01_script_gen.director_closure import director_availability_original_assertion_refutation
+
+    shot_rows = {}
+    for shot in script.get("shots") or []:
+        if isinstance(shot, dict):
+            shot_rows.setdefault(str(shot.get("index")), []).append(shot)
+    refuted, retained = [], []
+    for issue in issues:
+        candidates = shot_rows.get(str(issue.get("shot_id")), []) if isinstance(issue, dict) else []
+        proof = director_availability_original_assertion_refutation(candidates[0], issue) if len(candidates) == 1 else None
+        if proof:
+            refuted.append({"issue": issue, "proof": proof})
+        else:
+            retained.append(issue)
+    return retained, refuted
+
+
 _VERIFY_PROP_AVAILABILITY = re.compile(r"director_prop_availability\[\d+\]\.state")
 _VERIFY_PROP_OCCUPANCY = re.compile(r"frame_prop_states\.(ff|lf|kfs\[(\d+)\])\[\d+\]\.state")
 _VERIFY_UNLOCATED = frozenset(("not_present", "unknown"))
-_VERIFY_LOCATED = frozenset(("held", "placed"))
+_VERIFY_LOCATED = frozenset(("held", "worn", "placed"))
 
 
 def _director_prop_verify_refutations(issues, script, *, changed_shots, pending_issues):
@@ -1459,6 +1480,13 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
             % (sorted(delta_scope or ()), bool(verify_only), _delta_diag["carried"],
                _delta_diag["dropped_in_scope"], _delta_diag["dropped_dup"],
                len(payload.get("issues") or []) - _delta_diag["carried"]))
+    # Original structured availability assertions refuted by the actual
+    # projection are not physical repairs or ordinary model-silence closures.
+    # Preserve the unaltered report and positive evidence separately.
+    if str(result.status).strip().lower() == "ok":
+        payload["issues"], refuted = _filter_director_original_availability_refutations(payload.get("issues") or [], script)
+        if refuted:
+            payload["original_assertion_refuted"] = {"count": len(refuted), "items": refuted}
     # 2026-12-07（用户口径）：终审结果规整的**确定性兜底**——LLM 偶发无视
     # 「on_screen=false 是合法离场记录」的规则，把已经离场的角色判成「仍留在帧里」。
     # 只要该角色在点名帧里**只有** false 条目，这条断言就是假阳性：直接剔除，

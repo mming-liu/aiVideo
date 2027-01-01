@@ -90,6 +90,28 @@ def test_r10_run14_n2_speech_window_overflow_caught_and_split_passes():
     assert not any(e["code"] == "speech_window_overflow_planned" for e in errs_ok)
 
 
+def test_restore_frozen_voice_terminal_punctuation_only():
+    ir, plan = fresh_director2()
+    baseline = _skeleton_from_ir(ir)
+    skeleton = deepcopy(baseline)
+    skeleton["shots"][0]["speech"][0]["text_span"][1] -= 1
+    before = deepcopy(skeleton)
+    original_plan = deepcopy(plan)
+    assert any(e["code"] == "SPEECH_TEXT_GAP" for e in skel_mod.validate_author_skeleton(skeleton, plan))
+    repaired, records = skel_mod.restore_frozen_voice_terminal_punctuation(skeleton, plan)
+    assert repaired == baseline and skeleton == before and plan == original_plan
+    assert records == [{"voice_ref": "D1", "shot_index": 0, "speech_index": 0,
+                        "before": [0, 5], "after": [0, 6]}]
+    assert skel_mod.validate_author_skeleton(repaired, plan) == []
+    damaged = deepcopy(skeleton)
+    damaged["shots"][0]["speech"][0]["text_span"][1] -= 1
+    assert skel_mod.restore_frozen_voice_terminal_punctuation(damaged, plan) == (damaged, [])
+    internal_gap = deepcopy(skeleton)
+    internal_gap["shots"][0]["speech"][0]["text_span"][0] = 1
+    assert skel_mod.restore_frozen_voice_terminal_punctuation(internal_gap, plan) == (internal_gap, [])
+    assert skel_mod.restore_frozen_voice_terminal_punctuation(baseline, plan) == (baseline, [])
+
+
 def test_r10_run14_empty_vehicle_scene_object_caught():
     ir, plan = fresh_director2()
     skel = _skeleton_from_ir(ir)

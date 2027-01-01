@@ -20,6 +20,7 @@ AUDIT_REPAIR_PROMPT = """
 只修改 event_scopes 在该路径授权的实体与事件类型。其他事件不得增删、改写或重排。
 你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。每条输出的 operation 必须对应真实变更后的目标值，优先选择最直接的最小路径（画幅覆盖不足优先调整 framing，画外提及优先改写对应 visual_note/prompt/segments）。
+对 time_of_day_jump，若原文确实发生时段推移且首帧 visual_note 已获授权，在该首帧写出真实时间推进；只改 prompt 不会使连续性门禁闭合，不得无依据改掉正确时段。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象；不能给它们加一层引号。不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。当某镜头无对应冻结 `speech` 窗口时，`visual.prompt`、`visual_note` 与 `segments[].motion` 仅描述可见物理动作与神态，不写入带引号的口语台词。
 真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
@@ -28,7 +29,8 @@ events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象
 - enter / move：{"op":"enter"|"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
 - exit：{"op":"exit","actor_id":<角色ID>,"basis":<依据>}
 - move_vehicle：{"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
-- set_prop：{"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）"""
+涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
+- set_prop：{"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"worn","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）"""
 
 AUDIT_REPAIR_PROMPT += (
     "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
@@ -373,7 +375,7 @@ def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
         location = prop_state.get("location")
         if prop_state.get("state") == "placed" and isinstance(location, dict):
             return str(location.get("space_id") or "") in vehicles
-        if prop_state.get("state") == "held":
+        if prop_state.get("state") in ("held", "worn"):
             holder_id = prop_state.get("actor_id")
             return isinstance(holder_id, str) and actor_spaces.get(holder_id, "") in vehicles
         return False
@@ -419,7 +421,7 @@ def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
                         prop_state.pop("actor_id", None)
                     elif new_state == "placed":
                         prop_state.pop("actor_id", None)
-                    elif new_state == "held":
+                    elif new_state in ("held", "worn"):
                         prop_state.pop("location", None)
                 if "location" in payload:
                     prop_state["location"] = payload.get("location")
@@ -428,6 +430,27 @@ def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
                 if _check_in_vehicle():
                     return True
     return False
+
+
+def _unregistered_positive_subject(source, projected, issue):
+    """Missing positive physical actor must go to author, not prose camouflage."""
+    from .visual_actor_obligations import SUBJECT_CODES
+
+    if (not isinstance(issue, dict) or str(issue.get("code") or "").lower() not in SUBJECT_CODES
+            or str(issue.get("severity") or "").lower() not in {"hard", "visual_risk", "blocking"}
+            or not str(issue.get("field_path") or "").startswith(("frame_layouts.", "frame_coverage."))):
+        return False
+    name = issue.get("entity_id")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    registered = set()
+    for table, label in (("actors", "name"), ("props", "label")):
+        for row in source.get(table) or []:
+            if isinstance(row, dict):
+                registered.update((row.get("id"), row.get(label)))
+    # The compiler-projected identity aliases are bound to the same IR source.
+    registered.update((projected.get("director_actor_aliases") or {}).keys())
+    return name not in registered
 
 
 def _allowed(source, projected, blockers, frozen_projection, *, require_source_revision: bool = False):
@@ -441,8 +464,12 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
     strict_missing = require_source_revision or explicit_rev
     from step01_script_gen.rule_registry import classify_issue_responsibility
 
+    protected_subject_shots = {_shot_id(issue.get("shot_id")) for issue in blockers
+                               if _unregistered_positive_subject(source, projected, issue)}
     for issue in blockers:
         if not isinstance(issue, dict):
+            continue
+        if _unregistered_positive_subject(source, projected, issue):
             continue
         return_path = str(issue.get("return_path") or "").strip().lower()
         if return_path in {"replan_or_voice_budget", "roster_entity_sync", "hard_block"}:
@@ -478,6 +505,8 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
             if not isinstance(target, dict):
                 continue
             shot_id = _shot_id(target.get("shot_id"))
+            if shot_id in protected_subject_shots:
+                continue
             if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
                 continue
             is_cross_shot = issue_sid > 0 and shot_id != issue_sid and shot_id not in related_sids
@@ -508,8 +537,29 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                 touches.add((*prefix, "frames", "first" if root == "ff_desc" else "last", "visual_note"))
             elif root == "prompt":
                 touches.add((*prefix, "visual", "prompt"))
+            elif root == "camera_movement":
+                # An exact local visual leaf, never movement, timing or event authority.
+                from step01_script_gen.continuity_semantics import camera_conflicts
+                if (key == ("camera_movement",) and issue_sid == shot_id and not is_cross_shot
+                        and str(issue.get("code") or "").lower() == "intra_shot_camera_conflict"
+                        and isinstance(observed, str) and observed
+                        and (raw.get("visual") or {}).get("camera_movement") == observed
+                        and any(rec.get("severity") == "visual_risk"
+                                and rec.get("field") == "camera_movement"
+                                and str(rec.get("evidence") or "")[:160] == issue_evidence
+                                for rec in camera_conflicts(derived))):
+                    touches.add((*prefix, "visual", "camera_movement"))
             elif root == "time_of_day":
                 touches.add((*prefix, "visual", "time_of_day"))
+                # The transition gate consumes the first-frame note, not the visual prompt.
+                # Grant this exact same-shot leaf only for a currently reproduced gate finding.
+                if (issue_sid == shot_id and key == ("time_of_day",)
+                        and str(issue.get("code") or "").lower() == "time_of_day_jump"
+                        and issue_evidence):
+                    from step01_script_gen.quality_issues import _time_of_day_issues
+                    if any(rec.code == "time_of_day_jump" and _shot_id(rec.shot_id) == shot_id
+                           and rec.evidence == issue_evidence for rec in _time_of_day_issues(projected)):
+                        touches.add((*prefix, "frames", "first", "visual_note"))
             elif root in {"motion_desc", "motion_segments"}:
                 indexes = [key[1]] if len(key) > 1 and type(key[1]) is int else range(len(raw["segments"]))
                 touches.update((*prefix, "segments", i, "motion") for i in indexes if i < len(raw["segments"]))
@@ -1121,8 +1171,10 @@ _PROJECTION_DIFF_FIELDS = (
     "director_state_delta",
     "director_vehicle_locations",
     "spatial_transitions",
+    "spatial_continuity",
     "director_required_handoffs",
     "time_of_day",
+    "camera_movement",
 )
 
 
@@ -1296,7 +1348,7 @@ class DirectorRepair:
 
     def __init__(self, source, plan, *, request_compile_patch, request_audit_patch,
                  compile_limit=4, audit_limit=2, pre_audit_repair_limit=2,
-                 record=None, compile_session=None):
+                 record=None, compile_session=None, native_opening=None, placement_archive=None):
         if source.get("schema") != DIRECTOR_SCHEMA or type(audit_limit) is not int or not 0 <= audit_limit <= 2:
             raise ValueError("Director repair requires IR/2 and a maximum of two audit repair rounds")
         self._initial = deepcopy(source)
@@ -1306,6 +1358,8 @@ class DirectorRepair:
         self._record = record or (lambda *_: None)
         self._compile_limit = compile_limit
         self._compile_session = compile_session
+        self._native_opening = deepcopy(native_opening) if native_opening else None
+        self._placement_archive = placement_archive
         self.audit_limit = audit_limit
         self.pre_audit_repair_limit = max(0, int(pre_audit_repair_limit))
         self._sources = {}
@@ -1333,6 +1387,8 @@ class DirectorRepair:
                 limit=self._compile_limit,
                 progress_out=progress,
                 session=self._compile_session,
+                **({"placement_archive": self._placement_archive} if self._placement_archive is not None else {}),
+                **({"native_opening": self._native_opening} if self._native_opening else {}),
             )
         finally:
             self.last_compile_progress = progress
@@ -1359,11 +1415,22 @@ class DirectorRepair:
         from .preflight import check_commit_asset_scale
 
         source = self.source_for(candidate)
-        compiled = compile_chapter(source, self._plan)
+        if self._placement_archive is None:
+            compiled = compile_chapter(source, self._plan)
+        else:
+            from .native_placement import REVIEW_FIELD, compile_archive_bound
+            compiled = compile_archive_bound(source, self._plan, archive=self._placement_archive,
+                                             receipt=candidate.get(REVIEW_FIELD))[0]
         if paths := projection_drift(compiled, candidate):
             raise ValueError("director_projection_drift: " + ", ".join(paths))
         scale_report = check_commit_asset_scale(candidate, raise_on_hard=True)
         self.last_asset_scale_advisories = list(scale_report.get("advisories") or [])
+
+    def _compile_source(self, source):
+        if self._placement_archive is None:
+            return _compile(source, self._plan)
+        from .native_placement import compile_archive_bound
+        return compile_archive_bound(source, self._plan, archive=self._placement_archive)
 
     def has_authorized_targets(self, candidate, blocking, *, require_source_revision: bool = False) -> bool:
         """R8-06/R9-B2-2: unified authorization check shared by commit routing and DirectorRepair."""
@@ -1374,7 +1441,7 @@ class DirectorRepair:
 
         @cache
         def frozen_projection():
-            return _compile(original, self._plan)
+            return self._compile_source(original)
 
         allowed, insert, scopes, _event_scopes, _handoffs = _allowed(
             original, candidate, blocking or [], frozen_projection,
@@ -1399,7 +1466,7 @@ class DirectorRepair:
         def frozen_projection():
             # Recompile the registered source only if the repair touches a
             # handoff. Every event grant and downstream guard shares this goal.
-            return _compile(original, self._plan)
+            return self._compile_source(original)
 
         allowed, insert, scopes, event_scopes, handoffs = _allowed(
             original, candidate, blocking, frozen_projection,
@@ -1531,7 +1598,7 @@ class DirectorRepair:
                 err = ValueError(f"semantic_regression_rejected: {regs}")
                 setattr(err, "_semantic_regressions", regs)
                 raise err
-            comp, ledg = _compile(upd, self._plan)
+            comp, ledg = self._compile_source(upd)
             if boundary is not None:
                 verify_handoff_repair(original, upd, old_ledger, ledg, comp["shots"], handoffs, boundary)
             verify_handoff_staging(upd, comp, ledg, conflicts)
@@ -1802,7 +1869,7 @@ class DirectorRepair:
                 regs = detect_semantic_regressions(step_base, upd, step.get("event_scopes"))
                 if regs:
                     return None
-                comp, ledg = _compile(upd, self._plan)
+                comp, ledg = self._compile_source(upd)
                 boundary = step.get("boundary")
                 if boundary is not None:
                     verify_handoff_repair(
@@ -1879,7 +1946,8 @@ class DirectorRepair:
                     "attempted": False,
                 })
                 continue
-            if layers == {"entity_roster"}:
+            if layers == {"entity_roster"} or any(
+                    _unregistered_positive_subject(original, candidate, it) for it in issues):
                 outcomes.append({
                     "timeline": grp["timeline"],
                     "entity_id": grp["entity_id"],

@@ -1326,8 +1326,9 @@ def test_frozen_route_a_three_episodes_through_production(monkeypatch, tmp_path,
     directory = tmp_path / "chapter_001"
     captured = {}
 
-    def capture_dispatch(path, schedule, plans, text, *_):
+    def capture_dispatch(path, schedule, plans, text, *_, prior_actors=None):
         assert path == directory and text == novel
+        assert not prior_actors
         captured.update(schedule=schedule, plans=plans)
         return {"status": "offline"}
 

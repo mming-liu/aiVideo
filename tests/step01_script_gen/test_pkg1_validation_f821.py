@@ -35,3 +35,19 @@ def test_kf_missing_segment_hint_includes_segment_text():
     cov = res.get("coverage_warnings") or []
     assert cov, res
     assert any("缺段内容：[" in w and "拔刀" in w for w in cov), cov
+
+
+def test_prop_consistency_distinguishes_framing_from_a_physical_picture():
+    def result(prompt, narration="", next_prompt="继续劳作。", next_narration=""):
+        return v._check_prop_consistency([
+            {"index": 1, "prompt": prompt, "narration_segment": narration},
+            {"index": 2, "prompt": next_prompt, "narration_segment": next_narration},
+        ])
+
+    assert result("人物走入画面。")["pass"]
+    assert result("人物停步。", "画面转向院落。")["pass"]
+    assert not result("人物手持一幅画走入画面。")["pass"]
+    assert not result("人物走入画面。", "他手中的画还未展开。")["pass"]
+    assert not result("人物手持一幅画。", next_prompt="画面中他继续劳作。")["pass"]
+    assert result("人物手持一幅画走入画面。", next_prompt="继续手持画。")["pass"]
+    assert not result("人物提着灯走入画面。")["pass"]

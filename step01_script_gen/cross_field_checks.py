@@ -830,6 +830,8 @@ def _camera_conflict_issues(shot: dict, shot_id) -> list[Issue]:
             shot_id=shot_id, frame_id="",
             field_path=str(rec.get("field") or "camera_movement"),
             evidence=str(rec.get("evidence") or "")[:160],
+            repair_targets=[{"shot_id": str(shot_id), "field_path": "camera_movement"}]
+            if severity == "visual_risk" and rec.get("field") == "camera_movement" else None,
             repairable=severity == "visual_risk",
         ))
     return issues

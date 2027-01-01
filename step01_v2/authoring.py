@@ -27,13 +27,14 @@ from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUID
 from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
 from .preflight import IndependentIrErrors, _event_entity, apply_batch_response, build_batch_request, collect_independent_targets
 
-AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
+AUTHOR_PROMPT = """涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
+你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
 按原文和冻结的节拍、必要事实和声音表编完整章，不改台词、不改因果；内部注释不是观众证据。
 根键必填 spaces, actors, props, initial, shots；scene_objects、flashbacks 可选；绑定字段由调用方提供。
 spaces 每项 {id,kind,regions:[{id},...]}，kind 只能 area/vehicle/support；vehicle 还须 scene_object 指向已登记的资产 ID。
 scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸须全章一致；载具与大型承载物的 length_m、width_m 与 subtype 必须按原文实际剧情动作、同时在场人数、分区结构与舱内/台面功能反推（如须容纳仰卧、多人同处、摆放器物或分设多区时，严禁低估宽度与长度），不得脱离剧情空间需求随意缩窄，并满足编译功能尺寸下限：≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m（同时承载 ≥3 道具时面积 ≥ 0.45m²）。
 actors 每项 {id,name}，须将冻结计划 voice_index 中所有 delivery="spoken" 条目的 speaker_name 逐字原样注册到 actors[].name；props 每项 {id,label}；initial 为 {actors:{角色ID:位置},props:{道具ID:状态}}，登记初态必须全。
-位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
+位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id}、{state:"worn",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
 故事确有回忆才写 flashbacks:[{id,initial,span?}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。当多个连续镜头共同呈现同一段回忆或插叙时，应在同一回忆时间线内连续推进，并通过 span 声明起止镜头（start_shot_index、end_shot_index、return_timeline）与核心在场角色（required_actor_ids），在连续回忆镜头内保持主体角色位于当前回忆空间并在画幅中可见。span 的 start_shot_index、end_shot_index 均为 0-based（对应 shots[0..N-1]），return_timeline 固定填 "present"（不要写 "main"）；同一段回忆或插叙即便连续切换多个过去地点/空间，其中每一个镜头都必须显式写明 "timeline": "<该回忆id>"，直到真正切回当前主线时空为止。每段回忆的 initial.actors 与 initial.props 同样须列出全部已登记角色/道具（回忆中未出场的角色填 {state:"absent"}）。
 每条时间线的 initial.props 均允许 {state:"not_present"}（该时点明确不存在）或 {state:"unknown"}（状态无证据）。
 为两种未定位状态编造位置或持有人是错误；制成或首次确认占位时，用正常事件记录并交代依据。
@@ -45,7 +46,7 @@ intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mention
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
 不手算毫秒；如确有精确时标，仅可用严格小于段长的正整数 offset_ms 代替 position，不能同时给两个键或放在段界。
-framing 为 {space_id,coverage,included_regions?,regions_complete?,additional_views?,visible_actor_ids?}。full 覆盖该空间全部区域；
+framing 为 {space_id,coverage,included_regions?,regions_complete?,additional_views?,visible_actor_ids?,cropped_actors?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
 跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。visible_actor_ids 仅列出当帧已在场且位于 framing 或 additional_views 覆盖区域内的角色。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
@@ -53,7 +54,7 @@ partial 要列同一空间可见区并设 regions_complete:true；不知道覆�
 - {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。若某角色在另一空间开场时本就在场、切镜后直接出镜说话（无入场动作），应直接在 initial.actors（或对应回忆的 initial.actors）登记其所在空间与区域，不要写成 absent，否则 on_screen 发言会触发 SPEAKER_VISIBILITY_CONFLICT。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
 - {op:"exit",actor_id,basis} 明确离场且位置不再由当前叙事跟踪；仅出画、遮挡或仍在车内不能写 exit。
 - {op:"move_vehicle",space_id:载具ID,from?:外部起点,to:外部终点,basis} 移动载具，载具内人和物留在原局部位置。外部位置引用已登记的非载具区域；首次未定位时必须写 from，或在 initial.vehicle_locations 登记起点（键必须是载具的 spaces[].id，不是 scene_object 资产 ID）。不能把乘员 move 到道路来表示随车离开。
-- {op:"set_prop",prop_id,to:状态,basis} 改道具状态（to 取 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}} 或 {"state":"not_present"}；道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）。
+- {op:"set_prop",prop_id,to:状态,basis} 改道具状态（to 取 {"state":"held","actor_id":"角色ID"}、{"state":"worn","actor_id":"角色ID"}、{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}} 或 {"state":"not_present"}；道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）。
 events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
@@ -1194,7 +1195,8 @@ def _apply_actor_path(source, packet, response, exc):
     return candidate
 
 
-def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None):
+def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None,
+                              native_opening=None, placement_archive=None):
     """Repair a rejected voice ID, split a tail collision, or apply a strictly guarded single-shot patch.
 
     The injected callback receives a JSON-safe packet. No provider, file or
@@ -1212,7 +1214,10 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
         session.seen_candidates.add(baseline_sha)
     last_progressed_sha = baseline_sha
     last_progressed_ir = None
-    if _apply_deterministic_frame_invalid_ir_fixes(current) > 0:
+    from .frame_protocol import normalize_sample_offsets
+    sample_clock_trace = normalize_sample_offsets(current.get("shots", [])) if isinstance(current, dict) else []
+    shape_fixes = _apply_deterministic_frame_invalid_ir_fixes(current)
+    if shape_fixes or sample_clock_trace:
         last_progressed_sha = plan_digest(current)
         last_progressed_ir = deepcopy(current)
         session.seen_candidates.add(last_progressed_sha)
@@ -1241,12 +1246,24 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             "residual_issue": list(residual_issue) if residual_issue is not None else None,
             "patch_history": deepcopy(patch_history),
             "compile_patch_calls": session.compile_patch_calls,
+            "sample_clock_normalizations": deepcopy(sample_clock_trace),
             "last_progressed_ir": deepcopy(last_progressed_ir) if last_progressed_ir is not None else None,
         })
 
     for attempt in range(limit + 1):
+        if native_opening:
+            from .handoff import native_opening_issues
+            mismatches = native_opening_issues(current, native_opening)
+            if mismatches:
+                issue = mismatches[0]
+                _emit_progress(compiled=False, resumable=False, stalled_reason="inherited_opening_mismatch")
+                raise SpatialIrError(issue["code"], issue["path"], issue["message"])
         try:
-            compiled = compile_chapter(current, plan)
+            if placement_archive is None:
+                compiled = compile_chapter(current, plan)
+            else:
+                from .native_placement import compile_archive_bound
+                compiled = compile_archive_bound(current, plan, archive=placement_archive)[0]
             if pending_issue is not None:
                 resolved_issues.append(pending_issue)
             if pending_patch_meta is not None:
@@ -1256,6 +1273,9 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             _emit_progress(compiled=True, resumable=False)
             return compiled, current
         except SpatialIrError as exc:
+            if exc.code == "SOURCE_PLACEMENT_INVALID":
+                _emit_progress(compiled=False, resumable=False, stalled_reason="independent_placement_review_required")
+                raise
             issue_id = _issue_identity(current, exc)
             cur_sha = plan_digest(current)
             # Verify whether the previous patch made genuine forward progress upon recompilation.
@@ -1365,6 +1385,12 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     so_idx = int(m_so.group(1))
                     if 0 <= so_idx < len(scene_objs) and isinstance(scene_objs[so_idx], dict):
                         orig_so = scene_objs[so_idx]
+                        if native_opening and any(row["id"] == orig_so.get("id")
+                                                  for row in native_opening.get("scene_objects", [])):
+                            _emit_progress(compiled=False, resumable=False,
+                                           stalled_reason="inherited_functional_scale", residual_issue=issue_id)
+                            raise SpatialIrError("INHERITED_FUNCTIONAL_SCALE_CONFLICT", exc.path,
+                                                 "Inherited asset dimensions are frozen; revise the region layout") from exc
                         so_packet = scale_repair_packet(exc, so_idx, orig_so)
                         so_req_sha = plan_digest(so_packet)
                         if so_req_sha in seen_requests:
@@ -1435,7 +1461,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                         "targets": fi_targets,
                         "allowed_framing_fields": [
                             "space_id", "coverage", "included_regions",
-                            "regions_complete", "additional_views", "visible_actor_ids",
+                            "regions_complete", "additional_views", "visible_actor_ids", "cropped_actors",
                         ],
                         "allowed_intent_fields": ["visible_actors", "mentioned_only_actors"],
                     }
@@ -1468,7 +1494,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     allowed_edit_keys = {"shot_index", "frame_key", "framing", "intent", "abstain"}
                     allowed_framing_keys = {
                         "space_id", "coverage", "included_regions",
-                        "regions_complete", "additional_views", "visible_actor_ids",
+                        "regions_complete", "additional_views", "visible_actor_ids", "cropped_actors",
                     }
                     allowed_intent_keys = {"visible_actors", "mentioned_only_actors"}
                     # Apply the whole batch to a clone; only a fully validated batch may replace current.
@@ -1727,14 +1753,16 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             shot = current["shots"][i]
             window = shot["speech"][j]
             voices = _locked_voices(current, plan)
+            from .actor_identity import actor_identity_lookup
+            speaker_lookup, _ = actor_identity_lookup(current["actors"], plan, current.get("actor_identity_contract"))
             candidates = {ref: dict(voice) for ref, voice in voices.items()
                           if set(shot["beat_refs"]).intersection(voice["beats"])
-                          and voice.get("speaker_name") in {a["name"] for a in current["actors"]}
+                          and voice.get("speaker_name") in speaker_lookup
                           and voice["delivery"] == "spoken"}
             # A speaker ID in a voice slot must not be rebound to someone else.
             actor = next((a for a in current["actors"] if a["id"] == window["voice_ref"]), None)
             if actor:
-                candidates = {ref: v for ref, v in candidates.items() if v["speaker_name"] == actor["name"]}
+                candidates = {ref: v for ref, v in candidates.items() if speaker_lookup[v["speaker_name"]] == actor["id"]}
             if not candidates:
                 _emit_progress(compiled=False, resumable=False, stalled_reason="no_voice_candidates", residual_issue=issue_id)
                 raise

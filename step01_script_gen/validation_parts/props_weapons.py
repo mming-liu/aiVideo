@@ -76,6 +76,14 @@ _FINE_FACE_WORDS = {
 }
 _HAND_EXCHANGE_WORDS = {"递出", "递交", "递到", "递", "接过", "接", "交接", "交换", "换", "奉上", "呈上", "交出"}
 _HAND_LOCK_WORDS = {"手部", "左手", "右手", "手中", "指间", "双手", "手背", "拇指"}
+def _prop_keyword_present(text: str, keyword: str) -> bool:
+    # Cinematographic framing is not a physical picture. Mask only those
+    # exact occurrences; a separate mention of the picture still counts.
+    if keyword == "画":
+        text = text.replace("画面", "\0\0")
+    return keyword in text
+
+
 def _check_prop_consistency(shots: list[dict]) -> dict:
     """检查道具连贯性（检查项2）：上一镜道具的状态、位置与下一镜是否一致."""
     issues = []
@@ -94,7 +102,7 @@ def _check_prop_consistency(shots: list[dict]) -> dict:
                  "令牌", "印信", "玉佩", "项链", "戒指", "手镯"]
 
         # 查找本镜头提到的道具
-        mentioned_props = [p for p in props if p in prompt or p in narration]
+        mentioned_props = [p for p in props if _prop_keyword_present(prompt, p) or _prop_keyword_present(narration, p)]
 
         # 与下一镜头对比
         if i < len(shots) - 1:
@@ -102,7 +110,7 @@ def _check_prop_consistency(shots: list[dict]) -> dict:
             next_idx = next_shot.get("index", "?")
             next_prompt = next_shot.get("prompt", "")
             next_narration = next_shot.get("narration_segment", "")
-            next_mentioned = [p for p in props if p in next_prompt or p in next_narration]
+            next_mentioned = [p for p in props if _prop_keyword_present(next_prompt, p) or _prop_keyword_present(next_narration, p)]
 
             # 如果本镜有道具，下一镜完全没提，可能不连贯
             for prop in mentioned_props:

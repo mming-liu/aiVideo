@@ -6,7 +6,6 @@ import copy
 import json
 from pathlib import Path
 
-import pytest
 
 from shared.execution_contract import script_digest, validate_execution_binding
 from shared.execution_semantics import codes_of
@@ -173,3 +172,33 @@ def test_plan_round_trips_to_explicit_path(tmp_path):
     assert loaded["execution_binding"]["source"]["source_digest"] == script_digest(
         family["baseline"]["script"])
     assert loaded["status"] == "planned"
+
+
+def test_native_main_subject_alias_and_keyframe_visibility_share_frame_facts(monkeypatch):
+    from step02a_frame_gen import execution_plan as mod
+
+    characters = [{"identifier": "甲", "aliases": ["蒙面人"]}, {"identifier": "乙"}]
+    visible = {"name": "蒙面人", "on_screen": True, "props": ["灯"]}
+    absent = {"name": "蒙面人", "on_screen": False, "props": ["灯"]}
+    other = {"name": "乙", "on_screen": True, "props": []}
+    unit = {"index": 1, "main_subject": "甲", "ff_desc": "乙在岸边。",
+            "lf_desc": "乙仍在岸边。", "keyframes": [{"desc": "蒙面人出现。", "time_ratio": 0.5}],
+            "frame_layouts": {"ff": [absent, other], "kfs": [[visible]], "lf": [absent, other]}}
+    assert set(mod._visible_names(unit, characters)) == {"甲", "乙"}
+    assert mod._visible_props(unit) == ["灯"]
+    assert not [i for i in mod._preflight_unit(unit, characters, {"ff", "lf", "kf"}, None)
+                if i["code"] == "required_character_missing"]
+    missing = copy.deepcopy(unit)
+    missing["frame_layouts"]["kfs"][0][0]["on_screen"] = False
+    assert any(i["code"] == "required_character_missing" for i in
+               mod._preflight_unit(missing, characters, {"ff", "lf", "kf"}, None))
+    ambiguous = characters + [{"identifier": "丙", "aliases": ["蒙面人"]}]
+    alias_subject = {**unit, "main_subject": "蒙面人"}
+    assert any(i["code"] == "frame_contract_invalid" for i in
+               mod._preflight_unit(alias_subject, ambiguous, {"ff", "lf", "kf"}, None))
+    monkeypatch.setattr(mod, "_frame_prompt", lambda *_a, **_k: ("frame", None))
+    monkeypatch.setattr(mod, "_frame_refs", lambda *_a, **_k: [])
+    ff = mod._frame_entry(unit, characters, "ff", "stub")
+    kf = mod._frame_entry(unit, characters, "kf", "stub", frame_label="kf0", kf_index=0)
+    assert ff["visible_characters"] == ["乙"] and ff["visible_props"] == []
+    assert kf["visible_characters"] == ["甲"] and kf["visible_props"] == ["灯"]

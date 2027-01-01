@@ -17,7 +17,7 @@ from shared.spatial_contract import (
 )
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
-PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
+PROP_STATES = frozenset({"held", "worn", "placed", "lost", "altered"})
 GENERATION_CONTRACT = """
 【跨镜空间与持久状态】同一载具实例出现在多镜时，必须输出 spatial_contract={"version":1,"spaces":[...]}，
 为使用到的载具、区域或承载空间实例登记稳定 id、name、regions。空间 kind 若填写，仅可为 "vehicle" | "area" | "support"。
@@ -90,6 +90,42 @@ def _covered(cov, space, region, register):
         cov.get("coverage") == "partial" and bool(region)
         and region in _seq(cov.get("included_regions"))
     )
+
+
+def _director_crop_witness(script, shot, fid, row, coverage):
+    """Recognize only the compiled frame-local crop evidence, never a bare flag.
+
+    Native commit compares director_frame_views with source IR; replay also
+    checks exact location, coverage, registry label and current frame text.
+    A missing or altered witness retains the original contradiction finding.
+    """
+    digest = script.get("step01_v2_source_sha256")
+    if (not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            or coverage.get("coverage") != "partial"):
+        return False
+    view = _obj(_at(shot, "director_frame_views", fid))
+    scopes = _seq(view.get("scopes"))
+    if not scopes or scopes[0] != coverage:
+        return False
+    matches = [item for item in _seq(view.get("actor_crops"))
+               if isinstance(item, dict) and item.get("name") == row.get("name")]
+    if len(matches) != 1:
+        return False
+    crop = matches[0]
+    aid = crop.get("actor_id")
+    basis = crop.get("basis")
+    sid, rid = _space(row)
+    if fid.startswith("kf"):
+        index = int(fid[2:])
+        frames = _seq(shot.get("keyframes"))
+        note = _obj(frames[index]).get("desc") if index < len(frames) else None
+    else:
+        note = shot.get(f"{fid}_desc")
+    return (crop.keys() == {"actor_id", "name", "location", "basis"}
+            and isinstance(aid, str) and bool(aid.strip())
+            and aid not in _seq(view.get("explicit_visible_actor_ids"))
+            and crop.get("location") == {"space_id": sid, "region_id": rid}
+            and isinstance(basis, str) and len(basis) >= 4 and isinstance(note, str) and basis in note)
 
 
 def _registrations(script):
@@ -167,8 +203,11 @@ def _person_appearance(layout, aliases, appearance):
 
 def temporal_reset_transition(edge):
     """Explicit temporal boundary, separate from an ordinary scene reset."""
+    from shared.director_timeline import ENTRY, FIELD, RETURN, illustration_phase
     edge = _obj(edge)
     basis = _s(edge.get("basis"))
+    if FIELD in edge or basis in (ENTRY, RETURN):
+        return {"enter": "illustration", "return": "illustration_return"}.get(illustration_phase(edge), "")
     if edge.get("mode") != "reset" or not basis:
         return ""
     for label, marker in (("present", _PRESENT), ("rewind", _REWIND)):
@@ -178,12 +217,19 @@ def temporal_reset_transition(edge):
     return ""
 
 
-def present_timeline_shot_positions(shots):
+def present_timeline_shot_positions(shots, *, script=None):
     """Zero-based shot positions that may contribute to the present handoff."""
+    from shared.director_timeline import reviewed_illustration_contexts
+    # No typed exclusions based only on author-supplied reset prose.
+    contexts = reviewed_illustration_contexts(script) if script is not None else {}
     historical = False
     for position, shot in enumerate(shots):
         boundary = temporal_reset_transition(_obj(shot).get("spatial_continuity"))
-        if boundary:
+        if boundary == "illustration" and contexts.get(position + 1) == "enter":
+            historical = True
+        elif boundary == "illustration_return" and contexts.get(position + 1) == "return":
+            historical = False
+        elif boundary in ("rewind", "present"):
             historical = boundary == "rewind"
         if not historical:
             yield position
@@ -264,6 +310,14 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
     previous = {}
     appearance, lost, worn = {}, {}, {}
     present_timeline = None
+    illustration_prior_id = None
+    from shared.director_timeline import reviewed_illustration_contexts
+    try:
+        illustration_contexts = reviewed_illustration_contexts(script)
+    except ValueError as exc:
+        illustration_contexts = {}
+        findings.append({"code": "world_continuity_timeline_conflict", "severity": "hard",
+                         "message": str(exc), "field_path": "spatial_continuity", "repairable": False})
     timeline, lanes = 0, {}
     static_tails = {}
     authored_ids = Counter(s["index"] for s in _seq(script.get("shots"))
@@ -301,7 +355,22 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
         possible_people = dict(previous["lf"]["people"]) if link_missing else {}
         reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
         temporal = temporal_reset_transition(edge) if reset else ""
-        if temporal == "present":
+        if temporal == "illustration" and illustration_contexts.get(order) == "enter":
+            present_timeline = (appearance, lost, worn)
+            illustration_prior_id = previous.get("sid")
+            appearance, lost, worn = {}, {}, {}
+            timeline = order
+        elif temporal == "illustration_return" and illustration_contexts.get(order) == "return":
+            if present_timeline is not None:
+                appearance, lost, worn = present_timeline
+                present_timeline = None
+                timeline = 0
+            # Resume the actual preceding present tail, never the illustrative one.
+            prior_id = illustration_prior_id
+            prior = shots.get(str(prior_id), {}).get("lf", {})
+            linked = bool(prior)
+            illustration_prior_id = None
+        elif temporal == "present":
             if present_timeline is not None:
                 appearance, lost, worn = present_timeline
                 present_timeline = None
@@ -427,7 +496,8 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                                     unverified_since=source.unverified_since or point)
                                 _trace.observe(sid, fid, "world_departure_unverified", name, (space, region),
                                                evidence)
-                    if _view(row) == "off_screen" and _covered(coverage, *_space(row), register):
+                    if (_view(row) == "off_screen" and _covered(coverage, *_space(row), register)
+                            and not _director_crop_witness(script, shot, fid, row, coverage)):
                         add("world_offscreen_inside_coverage", name, f"frame_layouts.{fid}",
                             "所处区域明确入镜，但角色被标为画外；若遮挡，注明遮挡物和位置",
                             unconfirmed=(coverage.get("coverage") == "partial"))
@@ -460,6 +530,17 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                     data["state"] = state
                     if state == "held" and not data["holder"]:
                         add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
+                    current_wearer = _s(row.get("worn_by"))
+                    former_wearer = _s(row.get("former_worn_by"))
+                    if state == "worn":
+                        if not current_wearer or data["holder"]:
+                            add("world_prop_wearer_invalid", pid, path, "佩戴状态必须有明确佩戴者，不能计为手持")
+                        if current_wearer:
+                            data["worn_by"] = aliases.get(current_wearer, current_wearer)
+                    if former_wearer:
+                        data["former_worn_by"] = aliases.get(former_wearer, former_wearer)
+                        if data.get("worn_by") == data["former_worn_by"]:
+                            add("world_prop_wearer_invalid", pid, path, "现佩戴人与已脱离佩戴人不能相同")
                     if state == "placed" and data["space_id"] not in register:
                         if data["space_id"] or coverage.get("coverage") != "unknown":
                             add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
@@ -476,7 +557,9 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                         lost[pid] = {**data, "holder": "", "space_id": "", "region_id": ""}
                     else:
                         lost.pop(pid, None)
-                        if holder and _WORN.fullmatch(data["appearance"]):
+                        if state == "worn" and data.get("worn_by"):
+                            worn[pid] = data["worn_by"]
+                        elif holder and _WORN.fullmatch(data["appearance"]):
                             worn[pid] = holder
                         elif not (state == "altered" and holder == worn.get(pid)):
                             worn.pop(pid, None)
@@ -496,7 +579,19 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                         else:
                             sources.pop(key, None)
                 static_props.difference_update(duplicate_props)
-                for pid in departed_props_by_frame.get(fid, ()):
+                # Director availability is not occupancy or a claim of loss.
+                # Carry only an explicitly replayed former wearer as an
+                # appearance exclusion; do not invent a location or holder.
+                detached = {}
+                for row in _seq(shot.get("director_prop_availability")):
+                    if not isinstance(row, dict) or row.get("frame") != fid:
+                        continue
+                    pid, owner = _s(row.get("id")), _s(row.get("former_worn_by"))
+                    if pid and owner and row.get("state") == "not_present":
+                        detached[pid] = {"state": "not_present", "appearance": _s(row.get("label")),
+                                         "former_worn_by": aliases.get(owner, owner),
+                                         "holder": "", "space_id": "", "region_id": ""}
+                for pid in set(departed_props_by_frame.get(fid, ())) | set(detached):
                     if pid in visible_props:
                         continue
                     props.pop(pid, None)
@@ -517,6 +612,7 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                             _trace.observe(sid, fid, "world_placed_prop_missing", pid,
                                            (prop["space_id"], prop["region_id"]),
                                            sources.get(("prop", pid), _Source()))
+                props.update(detached)
                 props.update(visible_props)
                 if (_projectable_placed is not None and unique_shot and valid_prop_slot
                         and None not in bad_coverage and fid not in bad_coverage):
@@ -540,7 +636,7 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
             _trace.tails[str(sid)] = sources
         if unique_shot:
             static_tails[sid] = static_props
-        previous = {"scene": scene, "spaces": space_ids, "lf": frames["lf"]}
+        previous = {"scene": scene, "spaces": space_ids, "lf": frames["lf"], "sid": sid}
     if typed:
         findings.extend(row for row in _generation_admission(script) if row["severity"] == "advisory")
     return {"typed": typed, "shots": shots, "findings": findings}

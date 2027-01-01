@@ -5,7 +5,7 @@ from collections import defaultdict
 from copy import deepcopy
 
 from shared import speech_execution as speech
-from shared.motion_segments import build_motion_segments
+from shared.motion_segments import build_motion_segments, join_timed_motion_labels
 from shared.plan_cache import plan_digest
 from shared.run_scope import ensure_script_identity
 from step01_script_gen.lightweight_plan import dialogue_speakers
@@ -50,7 +50,7 @@ def _timing(source_shot, shot, path, *, structured=False):
             raise SpatialIrError("INVALID_SEGMENT", where + ".motion", "Expected visible motion or a hold")
         labels.append(f"{_time_text(left)}-{_time_text(end)}秒：{text}")
         expected.append({"start": left / 1000, "end": end / 1000, "text": text if structured else meaningful})
-    motion = "；".join(labels)
+    motion = join_timed_motion_labels(labels)
     typed = {"motion_segments": expected} if structured else {}
     try:
         observed = build_motion_segments({"motion_desc": motion, "duration_sec": shot.duration_sec, **typed})
@@ -97,6 +97,11 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"or emit an enter event before speaking on_screen)"
                 )
             elif claimed == speech.SPEAKER_ON_SCREEN and view == "unknown":
+                from .compiler import UNESTABLISHED
+                if a.actors[actor_id] is UNESTABLISHED:
+                    raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility",
+                                         "Unestablished actor needs an independent source-supported placement, not framing or guessed movement",
+                                         entity_id=actor_id)
                 loc = a.actors[actor_id]
                 cam_space = getattr(a.framing, "space_id", None) or (
                     a.framing.get("space_id") if isinstance(a.framing, dict) else "?"
@@ -124,7 +129,7 @@ def _speaker_visible(shot, token, actor_id, path):
             raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility", detail, entity_id=actor_id)
 
 
-def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibility_sink=None):
+def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibility_sink=None, speaker_lookup=None):
     fragments = []
     lines = []
     windows = []
@@ -168,7 +173,8 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibilit
             visibility_sink.append(conflict.as_dict())
         speaker = voice["speaker_name"]
         if voice["delivery"] == speech.DELIVERY_SPOKEN:
-            if speaker not in actors:
+            speaker_actors = speaker_lookup if speaker_lookup is not None else actors
+            if speaker not in speaker_actors:
                 raise SpatialIrError(
                     "UNKNOWN_SPEAKER",
                     where + ".voice_ref",
@@ -176,7 +182,7 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibilit
                     f"verbatim in actors[].name (registered={sorted(actors)})",
                 )
             try:
-                _speaker_visible(shot, row, actors[speaker], where)
+                _speaker_visible(shot, row, speaker_actors[speaker], where)
             except SpatialIrError as exc:
                 if visibility_sink is None or exc.code != "SPEAKER_VISIBILITY_CONFLICT":
                     raise
@@ -213,11 +219,102 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path, *, visibilit
             "narration_segment": narration, "subtitle": subtitle}
 
 
-def voice_assignment_issues(source, voices):
+def voice_carrier_binding_issues(source, voices):
+    """Report every known-voice mount mismatch before spatial repair.
+
+    The predicate is identical to _speech_projection: a window belongs to
+    one of its shot's frozen beats. Unknown IDs keep their existing repair
+    owner. This function never alters beat or voice bindings.
+    """
+    shots = source.get("shots") if isinstance(source, dict) else None
+    if not isinstance(shots, list):
+        return []
+    mounted = {
+        b for shot in shots if isinstance(shot, dict)
+        for b in (shot.get("beat_refs") if isinstance(shot.get("beat_refs"), list) else [])
+        if type(b) is int
+    }
+    issues = []
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict) or not isinstance(shot.get("beat_refs"), list):
+            continue
+        beats = shot["beat_refs"]
+        if not beats or any(type(b) is not int for b in beats):
+            continue
+        windows = shot.get("speech")
+        if not isinstance(windows, list):
+            continue
+        for j, window in enumerate(windows):
+            ref = window.get("voice_ref") if isinstance(window, dict) else None
+            if not isinstance(ref, str) or ref not in voices:
+                continue
+            expected = set(voices[ref].get("beats") or ())
+            if not expected.intersection(beats):
+                missing = sorted(expected - mounted)
+                issues.append({
+                    "code": "SPEECH_CARRIER_MISMATCH",
+                    "path": f"shots[{i}].speech[{j}].voice_ref",
+                    "message": (
+                        f"{ref} 的合法冻结 beat_refs={sorted(expected)}，本镜={beats}；"
+                        f"全稿尚未挂载对应节拍={missing}。"
+                        "按原计划修复音声与节拍的真实归属，保留现有合法视觉绑定。"
+                    ),
+                })
+    return issues
+
+
+def _habitual_narration_cut(source, ref, voice, lanes):
+    """A non-diegetic narrator may bridge a reviewed illustration into present.
+
+    Never permit character dialogue or internal monologue across story lanes,
+    never alter the frozen text/beat/time spans, and never treat a flashback as
+    habitual exposition. Native compile separately requires reviewed placement.
+    """
+    habitual = {row.get("id") for row in source.get("illustrations") or [] if isinstance(row, dict)}
+    if (len(lanes) != 2 or "present" not in lanes or not (lanes - {"present"}) <= habitual
+            or voice.get("delivery") != speech.DELIVERY_NARRATION or voice.get("kind") != "narration"
+            or voice.get("speaker_name") or not voice.get("beats")):
+        return False
+    positions = []
+    spans = []
+    for i, shot in enumerate(source.get("shots") or []):
+        if not isinstance(shot, dict):
+            continue
+        for window in shot.get("speech") or []:
+            if not isinstance(window, dict) or window.get("voice_ref") != ref:
+                continue
+            if (window.get("speaker_visibility") != speech.SPEAKER_OFF_SCREEN
+                    or window.get("mouth_visibility") != speech.MOUTH_OUT_OF_FRAME
+                    or window.get("sync_requirement") != speech.SYNC_NONE
+                    or not set(shot.get("beat_refs") or []) & set(voice["beats"])):
+                return False
+            span = window.get("text_span")
+            if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)):
+                return False
+            positions.append(i)
+            spans.append(span)
+    if not positions or sorted(set(positions)) != list(range(positions[0], positions[-1] + 1)):
+        return False
+    cursor = 0
+    for left, right in spans:
+        if left != cursor or right <= left:
+            return False
+        cursor = right
+    return cursor == len(voice.get("text") or "")
+
+
+def voice_assignment_issues(source, voices, *, plan=None):
     """Check the frozen text in playback order before any spatial repair."""
     actors = {a["id"]: a.get("name") for a in source.get("actors", [])
               if isinstance(a, dict) and isinstance(a.get("id"), str)} if isinstance(source.get("actors"), list) else {}
     issues = []
+    speaker_ids = {name: aid for aid, name in actors.items() if isinstance(name, str)}
+    if source.get("actor_identity_contract") is not None:
+        from .actor_identity import actor_identity_lookup
+        try:
+            speaker_ids, _ = actor_identity_lookup(source["actors"], plan, source["actor_identity_contract"])
+        except SpatialIrError as exc:
+            return [exc.as_dict()]
     assigned = defaultdict(list)
 
     def report(code, path, message):
@@ -253,7 +350,7 @@ def voice_assignment_issues(source, voices):
                     continue
                 actor = actors.get(block["actor_id"])
                 interval = [v.get(key) for v in (window, block) for key in ("start_ms", "end_ms")]
-                if (actor and actor == voice.get("speaker_name") and all(type(t) is int for t in interval)
+                if (actor and block["actor_id"] == speaker_ids.get(voice.get("speaker_name")) and all(type(t) is int for t in interval)
                         and speech._overlap(*interval)):
                     report("speech_mouth_conflict", f"shots[{i}].mouth_blocks[{k}]",
                            f"{ref} 与 {actor} 的禁说区间重叠。说话本身不填 mouth_blocks；真实占嘴动作须错开发声。")
@@ -286,7 +383,7 @@ def voice_assignment_issues(source, voices):
             for i, _ in spans
             if 0 <= i < len(shots) and isinstance(shots[i], dict)
         }
-        if len(lanes) > 1:
+        if len(lanes) > 1 and not _habitual_narration_cut(source, ref, voice, lanes):
             report("SPEECH_TIMELINE_MISMATCH", path,
                    f"{ref} 跨镜发声必须位于同一故事时间线（实际: {', '.join(sorted(lanes))}）")
     return issues
@@ -314,7 +411,7 @@ def _attach_frozen_voice_contract(source, plan, voices):
                 if isinstance(ref, str) and ref in voices:
                     lanes_by_ref[ref].add(lane)
         for ref, lanes in lanes_by_ref.items():
-            if len(lanes) > 1:
+            if len(lanes) > 1 and not _habitual_narration_cut(source, ref, voices[ref], lanes):
                 raise SpatialIrError(
                     "SPEECH_TIMELINE_MISMATCH",
                     f"speech.{ref}",
@@ -390,14 +487,19 @@ def collect_visibility_issues(source, plan):
     ledger = _replay(source, chapter=True, _all_intent_sink=issues)
     voices = _locked_voices(source, plan)
     names = {item["name"]: n for n, item in ledger.actors.items()}
+    from .actor_identity import actor_identity_lookup
+    speaker_lookup, _ = actor_identity_lookup(source["actors"], plan, source.get("actor_identity_contract"))
     for i, shot in enumerate(ledger.shots):
         _speech_projection(source["shots"][i], shot, names, voices, len(plan.get("shot_beats") or []),
-                           f"shots[{i}]", visibility_sink=issues)
+                           f"shots[{i}]", visibility_sink=issues, speaker_lookup=speaker_lookup)
     return issues
 
 
-def _compile(source, plan):
-    ledger = _replay(source, chapter=True)
+def _compile(source, plan, *, _placement_review=None):
+    if _placement_review is not None and (_placement_review.get("schema") != "step01.source_placement_projection.v1"
+            or _placement_review.get("ir_sha256") != plan_digest(source)):
+        raise SpatialIrError("SOURCE_PLACEMENT_INVALID", "source_placement", "Review context does not bind this IR")
+    ledger = _replay(source, chapter=True, _placement_preview=_placement_review is not None)
     voices = _locked_voices(source, plan)
     identity = _object(source["identity"], "identity", required=("book_name", "book_index", "chapter_index"))
     book = _text(identity["book_name"], "identity.book_name")
@@ -407,7 +509,10 @@ def _compile(source, plan):
     chapter = identity["chapter_index"]
     if type(chapter) is not int or chapter < 1:
         raise SpatialIrError("INVALID_CHAPTER_IDENTITY", "identity.chapter_index", "Expected a positive chapter index")
-    script = _project(ledger, expose_state_delta=source["schema"] == DIRECTOR_SCHEMA)
+    script = _project(ledger, expose_state_delta=source["schema"] == DIRECTOR_SCHEMA,
+                      _reviewed_illustrations=(_placement_review or {}).get("illustrations"))
+    if _placement_review is not None:
+        script["director_source_placement_review"] = deepcopy(_placement_review)
     script.update(book_name=book, book_index=part, chapter_index=chapter, chapter_outline=deepcopy(plan),
                   step01_v2_source_sha256=plan_digest(source))
     # Supply explicit arguments so this pass never silently binds to the machine's
@@ -416,10 +521,17 @@ def _compile(source, plan):
         raise SpatialIrError("INVALID_CHAPTER_IDENTITY", "identity", issue[0]["message"])
     bind_plan_identity(script, plan)
     names = {item["name"]: n for n, item in ledger.actors.items()}
+    from .actor_identity import actor_identity_lookup, project_actor_roster
+    speaker_lookup, canonical = actor_identity_lookup(source["actors"], plan, source.get("actor_identity_contract"))
+    if canonical:
+        script["director_actor_aliases"] = {name: {"actor_id": speaker_lookup[name], "canonical_name": label}
+                                            for name, label in canonical.items()}
+        script["characters"] = project_actor_roster(script["characters"], script["director_actor_aliases"])
     for i, (raw, shot, target) in enumerate(zip(source["shots"], ledger.shots, script["shots"])):
         path = f"shots[{i}]"
         target.update(_timing(raw, shot, path, structured=source['schema'] == DIRECTOR_SCHEMA))
-        target.update(_speech_projection(raw, shot, names, voices, len(plan.get("shot_beats") or []), path))
+        target.update(_speech_projection(raw, shot, names, voices, len(plan.get("shot_beats") or []), path,
+                                         speaker_lookup=speaker_lookup))
     if source["schema"] == DIRECTOR_SCHEMA:
         from .handoff_evidence import bind_required_handoffs, verify_handoff_postconditions, verify_handoffs
 

@@ -364,7 +364,8 @@ def _episode_mentioned_fatal_victims(
 
 def split_speech_need_ms(pieces):
     """Use the same per-window upward rounding as V2 production admission."""
-    return sum(max(1, math.ceil(float(_estimate_duration(piece)) * 1000)) for piece in pieces)
+    from step01_script_gen.plan_voice_compiler import split_voice_need_ms
+    return split_voice_need_ms(pieces)
 
 
 def _packing_voice_map(voice_map, protected):
@@ -530,7 +531,7 @@ def _protected_cross_shot_voices(plan: dict, voice_map: dict) -> dict:
     lock_units = _frozen_lock_units(plan)
     if not lock_units:
         return {}
-    from step01_script_gen.plan_voice_compiler import validate_cross_shot_spans
+    from step01_script_gen.plan_voice_compiler import validate_cross_shot_spans, cross_shot_authorization_kind
 
     cap = float(active_shot_cap())
     authorized_texts: set[str] = set()
@@ -538,8 +539,8 @@ def _protected_cross_shot_voices(plan: dict, voice_map: dict) -> dict:
         if "cross_shot_spans" not in unit or unit.get("cross_shot_spans") is None:
             continue
         text = unit.get("text")
-        if not isinstance(text, str):
-            raise ValueError("cross_shot_voice_invalid: 冻结跨镜声音缺少文本")
+        if not isinstance(text, str) or not cross_shot_authorization_kind(unit.get("delivery"), unit.get("cross_shot_kind")):
+            raise ValueError("cross_shot_voice_invalid: 冻结跨镜声音缺少文本或独立载体授权")
         try:
             validate_cross_shot_spans(text, unit.get("cross_shot_spans"), cap=cap)
         except (TypeError, ValueError) as exc:
@@ -982,7 +983,29 @@ def diagnose_stage1_episode_pressure(data, voice_metric, cfg):
                   if isinstance(req, dict) and req.get("delivery") == "visual"]
     complete = bool(voice_metric.get("complete_obligations")
                     and not voice_metric.get("failed_groups"))
+    from step01_script_gen.plan_voice_compiler import exact_voice_cost_enabled
+    # On the versioned, exact physical voice basis, every unique frozen V
+    # must mount exactly once; the actual packer charges its same fixed lead.
+    # This is a lower bound for this selected lock only, never a bound for
+    # all possible semantic plans or an estimate of unknown visual-only beats.
+    mount_floor = sum(costs) + len(units) * DEFAULT_VOICE_LEAD_SEC
+    mount_floor_proven = bool(exact_voice_cost_enabled() and complete and units)
+    hard_mount_overflow = mount_floor_proven and mount_floor > hard * max_count + 1e-6
+    # Each occupied, frozen event is charged one boundary by both native packers.
+    # Counting only events with fixed voice cannot overestimate the retained floor.
+    declared_events = [str(row.get("id") or "").strip() for row in data.get("events") or ()
+                       if isinstance(row, dict)]
+    event_floor_proven = bool(mount_floor_proven and declared_events
+                              and all(declared_events) and len(set(declared_events)) == len(declared_events)
+                              and set(events) <= set(declared_events))
+    event_floor = len(set(events)) * DEFAULT_EVENT_BOUNDARY_SEC if event_floor_proven else 0.0
+    fixed_floor = mount_floor + event_floor
+    hard_fixed_overflow = event_floor_proven and fixed_floor > hard * max_count + 1e-6
     warnings = []
+    if hard_mount_overflow:
+        warnings.append("fixed_voice_mount_capacity_overflow")
+    if hard_fixed_overflow and not hard_mount_overflow:
+        warnings.append("fixed_voice_event_capacity_overflow")
     before = sum(costs[:first]) if first is not None else None
     through = before + costs[first] if first is not None else None
     if first is None:
@@ -1006,7 +1029,14 @@ def diagnose_stage1_episode_pressure(data, voice_metric, cfg):
         "basis": "stage1_observed_voice_only",
         "complete_voice_evidence": complete,
         "stage2_layout_known": False,
-        "hard_reject": False,
+        "hard_reject": bool(hard_mount_overflow or hard_fixed_overflow),
+        "mandatory_voice_event_floor_sec": round(fixed_floor, 3) if event_floor_proven else None,
+        "mandatory_voice_event_floor_proven": event_floor_proven,
+        "required_event_boundary_count": len(set(events)) if event_floor_proven else None,
+        "mandatory_voice_mount_floor_sec": round(mount_floor, 3) if mount_floor_proven else None,
+        "mandatory_voice_mount_floor_proven": mount_floor_proven,
+        "required_voice_mount_count": len(units) if mount_floor_proven else None,
+        "chapter_capacity_sec": hard * max_count,
         "hard_max_sec": hard, "max_count": max_count,
         "voice_sec": round(sum(costs), 3),
         "failed_voice_sec": float(voice_metric.get("failed_sec") or 0.0),
@@ -1110,6 +1140,26 @@ def _valid_episode_bins(bins, *, hard_max_sec, max_count, require_dialogue, prot
     return True
 
 
+def route_a_narration_subset_parent(plan, novel_text):
+    """Only a verified chapter-level Route A contract may omit local spoken.
+
+    Legacy/non-locked plans and purported already-projected children keep
+    their existing dialogue requirements. Parent-level spoken admission is
+    unchanged; readback verifies original frozen lock and all beat mounts.
+    """
+    from step01_script_gen.plan_voice_compiler import continuous_narration_enabled
+    from step01_script_gen.lightweight_plan_two_stage import evidence_lock_plan_problems
+
+    if (not continuous_narration_enabled() or not isinstance(plan, dict)
+            or plan.get("episode_context") is not None or plan.get("evidence_locked") is not True
+            or not isinstance(plan.get("lightweight_plan"), dict)
+            or plan["lightweight_plan"].get("route") != "two_stage_v2"
+            or not isinstance(plan.get("voice_contract"), dict)
+            or not isinstance(plan.get("dialogue_lines"), list) or not plan["dialogue_lines"]):
+        return False
+    return not evidence_lock_plan_problems(plan, novel_text)
+
+
 def plan_episodes(
     novel_text: str,
     outline_plan: dict,
@@ -1126,6 +1176,23 @@ def plan_episodes(
     h_sec = float(hard_max_sec if hard_max_sec is not None else cfg["hard_max_sec"])
     m_sec = float(min_sec if min_sec is not None else cfg["min_sec"])
     m_cnt = int(max_count if max_count is not None else cfg["max_count"])
+    # An explicitly scoped larger chapter budget permits more episodes, but
+    # does not require them. Keep the original four-episode packing whenever
+    # it fits; otherwise try each authorized count against the same plan.
+    # Explicit max_count is used for deterministic frozen-schedule replay.
+    if max_count is None and m_cnt > 4:
+        for count in range(4, m_cnt + 1):
+            schedule = plan_episodes(
+                novel_text, outline_plan, comfort_sec=c_sec,
+                hard_max_sec=h_sec, min_sec=m_sec, max_count=count,
+                visual_beat_sec=visual_beat_sec,
+            )
+            if (not schedule["over_max_count_cap"]
+                    and schedule["episode_count"] <= count
+                    and all(ep["est_sec"] <= h_sec + 1e-6
+                            for ep in schedule["episodes"])):
+                return schedule
+        return schedule
     if not (0 < m_sec <= c_sec <= h_sec) or m_cnt < 1:
         raise ValueError(f"非法分集阈值: min={m_sec}, comfort={c_sec}, hard_max={h_sec}, max_count={m_cnt}")
 
@@ -1169,7 +1236,8 @@ def plan_episodes(
                 f"cross_shot_voice_exceeds_hard_limit: 跨镜声音单元 {key[1]} 整条估时 "
                 f"{whole_sec:.2f}s 超过单集硬上限 {h_sec:g}s"
             )
-    require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+    require_dialogue = (str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+                        and not route_a_narration_subset_parent(outline_plan, novel_text))
     buckets = _assign_beats_to_events(
         events,
         beats,
@@ -1567,7 +1635,8 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
     events = [str(e) for e in (view.get("frozen_events") or []) if str(e).strip()]
     beats = list(view.get("beats") or [])
     voice_map = _voice_unit_map(view)
-    require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+    require_dialogue = (str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+                        and not route_a_narration_subset_parent(candidate_plan, novel_text))
     buckets = _assign_beats_to_events(events, beats, causal_chain=candidate_plan.get("causal_chain"))
     essential_uids = _diagnose_essential_beat_uids(candidate_plan, view, voice_map)
     handoffs = _handoff_groups(candidate_plan, beats)

@@ -28,16 +28,17 @@ from .compiler import (
     normalize_flashback_timelines,
     validate_flashback_spans,
 )
-from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE, normalize_sample_offsets
 
 MAX_HELD_PROPS_PER_ACTOR = 2
 
-AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
+AUTHOR_SKELETON_PROMPT = """涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
+你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
 根键必填 scene_objects, spaces, actors, props, initial, shots；flashbacks 可选。
 1. scene_objects 每项 {id, name, category, length_m, width_m, subtype?}，物理尺寸满足功能下限（≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m）。
-2. spaces 每项 {id, kind, regions:[{id},...], scene_object?}，kind 取 area/vehicle/support；每个 vehicle 空间必填非空 scene_object 并指向已登记的 scene_objects[].id。
+2. spaces 每项 {id, kind, regions:[{id, role?},...], scene_object?}，kind 取 area/vehicle/support；每个 vehicle 空间必填非空 scene_object 并指向已登记的 scene_objects[].id；若有章级 required_regions，须于首次登记为对应 region 的 role 原样填写证据标签，所有后续集保持 ID/role/资产尺寸不变。
 3. actors 每项 {id, name}，须完整注册本章所有出镜或参与动作的角色（包括冻结计划 voice_index 中全部 delivery="spoken" 条目的 speaker_name 逐字原样注册，以及冻结计划 shot_beats 和原著中所有无台词但出镜互动的人物）。props 每项 {id, label}。
-4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。每条时间线初态中仅开场即手持的道具标为 held（单角色同时至多 2 件），其余停放或后续才出现的道具标为 placed、not_present 或 unknown。开场尚未到场的角色在 initial.actors 中设为 {"state":"absent"}，待剧情节点通过 enter 进入现场，离场时通过 exit 结束在场状态。
+4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"worn","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。每条时间线初态中仅开场即手持的道具标为 held（单角色同时至多 2 件），其余停放或后续才出现的道具标为 placed、not_present 或 unknown。开场尚未到场的角色在 initial.actors 中设为 {"state":"absent"}，待剧情节点通过 enter 进入现场，离场时通过 exit 结束在场状态。
 5. 若含回忆或插叙，在 flashbacks 中声明 {id, initial, span:{start_shot_index, end_shot_index, return_timeline, required_actor_ids}}；同一回忆段在连续镜头内保持相同 timeline 与完整在场角色，返回时切回 return_timeline（固定填 "present"，不要写 "main"）。span 的 start_shot_index、end_shot_index 均为 0-based（对应 shots[0..N-1]）；同一段回忆或插叙即便连续切换多个过去地点/空间，其中每一个镜头都必须显式写明 "timeline": "<该回忆id>"，直到真正切回当前主线时空为止。每段回忆结束后先返回 "present"，相邻回忆段由 "present" 镜头分隔。`flashbacks[].initial` 结构与顶层 `initial` 一致，须完整枚举全章所有已登记 `actors` 与 `props`（该回忆段未出场角色标 `{"state":"absent"}`，未出现道具标 `{"state":"not_present"}`），载具位置通过 `vehicle_locations` 以 `{"space_id","region_id"}` 声明；返回 "present" 时保持离开前所在空间连续。
 6. shots 每项 {shot_index, duration_ms, timeline?, beat_refs, primary_space_id, speech[], mouth_blocks?}：
    - shot_index 从 0 连续递增；
@@ -54,24 +55,25 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - 有台词的近景或中近景若含占嘴动作（饮酒、进食、吹奏等），优先拆镜或错开时间窗口，并通过 mouth_blocks 显式标注占嘴区间，保留指定对白归属而不私自改为旁白。
 只输出上述骨架 JSON 对象。""" + "\n" + PROP_IDENTITY_GUIDANCE
 
-AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
+AUTHOR_DETAIL_PROMPT = """涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
+你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
 锁定骨架中的 scene_objects、spaces、actors、props、initial、flashbacks、timeline、duration_ms、beat_refs、speech、mouth_blocks 为唯一权威事实源。
 你只输出：
 {"shots_detail":[{"shot_index":<整数>,"segments":[{"end_ms":<整数>,"motion":<字符串>}],"frames":{"first":{"framing":{...},"visual_note":<字符串>,"events":[...],"intent"?:{...}},"samples"?:[...],"last":{"framing":{...},"visual_note":<字符串>,"events":[...],"intent"?:{...}}},"visual":{"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}}]}
 精确字段契约：
 1. shots_detail 逐镜覆盖骨架中的全部 shot_index，顺序一致、无缺漏、无重复；
 2. segments 每项 {end_ms, motion}，首段从 0 开始，段尾严格递增，末段恰好等于锁定骨架对应镜头的 duration_ms；
-3. framing 为 {"space_id":<已登记空间ID>,"coverage":"full"|"partial"|"unknown","included_regions"?:[<区域ID>],"regions_complete"?:true,"additional_views"?:[{"space_id":<空间ID>,"coverage":"full"|"partial","included_regions"?:[<区域ID>],"regions_complete"?:true}],"visible_actor_ids"?:[<角色ID>]}；full 覆盖该空间全部区域，partial 列出可见区域并设 regions_complete:true，跨空间同框补充 additional_views 与 visible_actor_ids；
+3. framing 为 {"space_id":<已登记空间ID>,"coverage":"full"|"partial"|"unknown","included_regions"?:[<区域ID>],"regions_complete"?:true,"additional_views"?:[{"space_id":<空间ID>,"coverage":"full"|"partial","included_regions"?:[<区域ID>],"regions_complete"?:true}],"visible_actor_ids"?:[<角色ID>],"cropped_actors"?:[{"actor_id":<角色ID>,"basis":<本帧visual_note中的实际裁切依据>}]}；full 覆盖该空间全部区域，partial 列出可见区域并设 regions_complete:true，跨空间同框补充 additional_views 与 visible_actor_ids；
 4. events 为每帧必填数组（全章第 0 镜及每次切换 timeline——进入回忆或从回忆返回 present——的边界镜，其 frames.first.events 保持为 []，本镜内发生的入场、离场或状态变化写入 frames.samples 或 frames.last.events；状态未变时填 []；每实体每帧最多一条；仅对当前 absent 角色使用 enter，仅对当前在场角色使用 move/exit），合法 op 精确结构如下：
    - {"op":"enter","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"exit","actor_id":<角色ID>,"basis":<依据>}
    - {"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
-   - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）
+   - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"worn","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）
    - 锁定骨架 initial.actors 中初态为 {"state":"absent"} 的角色，须先在对应帧的 events 中通过 {"op":"enter", ...} 进入现场后，再列入 framing.visible_actor_ids 或 intent.visible_actors；角色离场时在对应帧通过 {"op":"exit", ...} 结束在场状态。
 5. intent（可选）为 {"visible_actors"?:[<角色ID>],"active_props"?:[<道具ID>],"mentioned_only_actors"?:[<角色ID>],"result_states"?:[<结果态项>]}；按需填写，visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达。其中 result_states 每项二选一：
    - 角色结果态：{"actor_id":<角色ID>,"absent"?:true|false,"space_id"?:<空间ID>,"region_id"?:<区域ID>}；
-   - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；
+   - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"worn"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；
 6. samples（可选）每项 {"segment_index":<从0编号整数>,"position":"early"|"mid"|"late","framing":{...},"visual_note":<字符串>,"events":[...]}，或用严格小于段长的正整数 "offset_ms" 代替 "position"；
 7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。当某镜头无对应冻结 `speech` 窗口时，`visual.prompt`、`visual_note` 与 `segments[].motion` 仅描述可见物理动作与神态，不写入带引号的口语台词。
 8. 保持锁定骨架中的故事事实、因果顺序、空间与人物身份、镜头顺序、发声正文/归属与发声窗口不变；如发现动作密度过高或占嘴冲突，仅在当前镜头合法窗口内分离动作与开口时段，不私自改写对白或将其改为旁白。
@@ -116,11 +118,137 @@ def _held_prop_overload_issues(initial: Any, path: str) -> list[dict[str, str]]:
     return issues
 
 
+def prune_unused_inherited_scale_regions(skeleton, frozen_plan, opening, *, max_duration_sec=None,
+                                         capacity_requirements=None, episode_index=None):
+    """Prune only unreferenced new regions that invalidate locked asset scale.
+
+    A legal expansion is untouched. If the source requires the extra region,
+    the skeleton must be regenerated; immutable inherited scale is never
+    rewritten to satisfy local new geometry.
+    """
+    from .handoff import native_opening_issues
+    from .chapter_capacity import capacity_issues
+
+    # Route A's skeleton omits frame events. Silence is not proof of an unused region.
+    # Only a complete chapter region certificate can authorize an otherwise-unused extra.
+    if isinstance(frozen_plan, dict) and (frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2":
+        if capacity_requirements is None or any("required_regions" not in r for r in capacity_requirements):
+            return skeleton, []
+        if capacity_issues(skeleton, capacity_requirements, episode_index):
+            return skeleton, []
+    if (not opening or not isinstance(skeleton, dict)
+            or native_opening_issues(skeleton, opening)):
+        return skeleton, []
+    initial_errors = validate_author_skeleton(skeleton, frozen_plan, max_duration_sec=max_duration_sec)
+    scale_errors = [row for row in initial_errors if row.get("code") == "INVALID_FUNCTIONAL_SCALE"]
+    if not scale_errors:
+        return skeleton, []
+    inherited_assets = {x["id"] for x in opening.get("scene_objects", [])}
+    inherited_spaces = {x["id"]: x for x in opening.get("spaces", [])}
+    candidate = deepcopy(skeleton)
+    notes = []
+
+    def mentions(value, region_id):
+        if isinstance(value, str):
+            return region_id in value
+        if isinstance(value, dict):
+            return any(mentions(k, region_id) or mentions(v, region_id) for k, v in value.items())
+        if isinstance(value, list):
+            return any(mentions(v, region_id) for v in value)
+        return False
+
+    for scale in scale_errors:
+        path = str(scale.get("path", ""))
+        if not path.startswith("scene_objects[") or not path.endswith("]"):
+            return skeleton, []
+        number = path[len("scene_objects["):-1]
+        if not number.isascii() or not number.isdigit():
+            return skeleton, []
+        assets = candidate.get("scene_objects") or []
+        index = int(number)
+        if index >= len(assets) or assets[index].get("id") not in inherited_assets:
+            return skeleton, []
+        asset_id = assets[index]["id"]
+        if isinstance(frozen_plan, dict) and (frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2":
+            reviewed = [r for r in capacity_requirements or [] if r.get("asset_name") == assets[index].get("name")
+                        and episode_index in r.get("episode_indices", []) and "required_regions" in r]
+            if len(reviewed) != 1:
+                return skeleton, []
+        linked = [row for row in candidate.get("spaces") or [] if row.get("scene_object") == asset_id
+                  and row.get("id") in inherited_spaces]
+        if len(linked) != 1:
+            return skeleton, []
+        space = linked[0]
+        old_regions = inherited_spaces[space["id"]]["regions"]
+        extras = [row for row in space["regions"] if row not in old_regions]
+        if not extras or any(not isinstance(row, dict) or row.keys() != {"id"}
+                             or not isinstance(row["id"], str) or not row["id"] for row in extras):
+            return skeleton, []
+        # Test *all* skeleton structure after removing only the declarations:
+        # initial locations, shot/flashback framing, actor paths, props, other
+        # spaces and even textual mentions. No referenced new region is pruned.
+        space["regions"] = [row for row in space["regions"] if row in old_regions]
+        if any(mentions(candidate, row["id"]) for row in extras):
+            return skeleton, []
+        notes.append({"code": "pruned_unused_inherited_scale_regions", "space_id": space["id"],
+                      "scene_object_id": asset_id, "removed_region_ids": [row["id"] for row in extras]})
+    if (native_opening_issues(candidate, opening)
+            or capacity_issues(candidate, capacity_requirements, episode_index)
+            or validate_author_skeleton(candidate, frozen_plan, max_duration_sec=max_duration_sec)):
+        return skeleton, []
+    return candidate, notes
+
+
+def restore_frozen_voice_terminal_punctuation(skeleton: dict, frozen_plan: dict) -> tuple[dict, list[dict]]:
+    """Restore only omitted terminal punctuation in a continuous frozen voice prefix.
+
+    This proposes span-only changes, not new words, split choices or timing.
+    The caller must rerun the complete author and opening gates before use.
+    """
+    from unicodedata import category
+
+    candidate = deepcopy(skeleton)
+    windows = {}
+    records = []
+    for shot_index, shot in enumerate(candidate.get("shots") or []):
+        for speech_index, window in enumerate(shot.get("speech") or []):
+            windows.setdefault(window.get("voice_ref"), []).append((shot_index, speech_index, window))
+    for voice in authoring_voice_index(frozen_plan):
+        ref, text = voice.get("id"), voice.get("text")
+        refs = windows.get(ref) or []
+        if not isinstance(text, str) or not refs:
+            continue
+        cursor = 0
+        for _, _, window in refs:
+            span = window.get("text_span")
+            if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
+                    or not 0 <= span[0] == cursor < span[1] <= len(text)):
+                break
+            cursor = span[1]
+        else:
+            tail = text[cursor:]
+            if not tail or not all(category(char).startswith("P") or char.isspace() for char in tail):
+                continue
+            shot_index, speech_index, last = refs[-1]
+            before = list(last["text_span"])
+            after = [before[0], len(text)]
+            legal = voice.get("legal_split_spans")
+            if legal and [window["text_span"] for _, _, window in refs[:-1]] + [after] != legal:
+                continue
+            last["text_span"] = after
+            records.append({"voice_ref": ref, "shot_index": shot_index, "speech_index": speech_index,
+                            "before": before, "after": after})
+    return candidate, records
+
+
 def validate_author_skeleton(
     skeleton: dict,
     frozen_plan: dict,
     *,
     max_duration_sec: float | None = None,
+    required_visual_actors=(),
+    capacity_requirements=(),
+    episode_index=None,
 ) -> list[dict[str, str]]:
     """Deterministic zero-regex validation gate for Pass 1 Author Skeleton.
 
@@ -135,6 +263,10 @@ def validate_author_skeleton(
     if not isinstance(skeleton, dict):
         return [_err("INVALID_IR", "$", "Skeleton must be a JSON object")]
 
+    missing = sorted({"spaces", "actors", "props", "initial", "shots"} - skeleton.keys())
+    if missing:
+        return [_err("SKELETON_ROOT_MISSING", "$",
+                     f"Missing actual skeleton data fields: {missing}; return the concrete IR instance, not a skill, schema or procedure")]
     skeleton = normalize_flashback_timelines(skeleton, skeleton_only=True)
     # 1. Spaces, scene_objects (including non-empty vehicle scene_object), and static scale floors.
     spaces: dict[str, Any] = {}
@@ -144,6 +276,10 @@ def validate_author_skeleton(
         _validate_static_functional_scale(assets, spaces, regions)
     except SpatialIrError as exc:
         issues.append(_err(exc.code, exc.path, str(exc), "Register every vehicle scene_object and meet functional scale floors"))
+
+    if capacity_requirements:
+        from .chapter_capacity import capacity_issues
+        issues.extend(capacity_issues(skeleton, capacity_requirements, episode_index))
 
     # 2. Actors & props registries + spoken speaker verbatim registration.
     names: dict[str, Any] = {}
@@ -176,6 +312,19 @@ def validate_author_skeleton(
         for row in names.values()
         if isinstance(row, dict)
     }
+    approved_speaker_ids = {}
+    if skeleton.get("actor_identity_contract") is not None:
+        from .actor_identity import actor_identity_lookup
+        try:
+            approved_speaker_ids, _ = actor_identity_lookup(list(names.values()), frozen_plan, skeleton["actor_identity_contract"])
+            registered_names = set(approved_speaker_ids)
+        except SpatialIrError as exc:
+            issues.append(_err(exc.code, exc.path, str(exc)))
+    for name in required_visual_actors:
+        if name not in registered_names:
+            issues.append(_err("AUDITED_VISUAL_ACTOR_UNREGISTERED", "actors",
+                               f"Independently audited physical subject {name!r} must have one registered actor ID",
+                               "Register a single grounded physical actor even when its face is unseen; do not erase actions or invent a name."))
     for v in voices_list:
         if v.get("delivery") == "spoken":
             sp_name = str(v.get("speaker_name") or "").strip()
@@ -406,7 +555,15 @@ def validate_author_skeleton(
                         or voice_entry.get("speaker_name")
                         or voice_entry.get("speaker")
                     )
-                    spk_id = actor_id_by_name.get(str(raw_spk), str(raw_spk)) if raw_spk else ""
+                    # The frozen speaker label may be an independently approved
+                    # alias of an inherited raw actor name. Resolve that label to
+                    # the same physical ID, rather than asking the model to rename
+                    # the inherited actor. Explicit actor IDs remain literal.
+                    if token.get("speaker_actor_id"):
+                        spk_id = str(token["speaker_actor_id"])
+                    else:
+                        spk_id = (approved_speaker_ids.get(str(raw_spk), actor_id_by_name.get(str(raw_spk), str(raw_spk)))
+                                  if raw_spk else "")
                     if spk_id and isinstance(init_actors, dict):
                         act_st = init_actors.get(spk_id)
                         if not isinstance(act_st, dict) or act_st.get("state") == "absent":
@@ -502,7 +659,7 @@ def validate_author_skeleton(
                     except SpatialIrError as exc:
                         issues.append(_err(exc.code, exc.path, str(exc)))
 
-    issues.extend(voice_assignment_issues(skeleton, voices_by_id))
+    issues.extend(voice_assignment_issues(skeleton, voices_by_id, plan=frozen_plan))
 
     unused_flashbacks = sorted((valid_lanes - {PRESENT}) - used_flashbacks)
     if unused_flashbacks:
@@ -531,6 +688,7 @@ def merge_skeleton_and_details(
     *,
     identity: dict,
     plan_sha256: str,
+    offset_trace: list | None = None,
 ) -> dict:
     """Merge Pass 2 shot details into locked Pass 1 skeleton.
 
@@ -610,6 +768,11 @@ def merge_skeleton_and_details(
     }
     if skeleton.get("scene_objects") is not None:
         merged["scene_objects"] = deepcopy(skeleton["scene_objects"])
+    if skeleton.get("actor_identity_contract") is not None:
+        merged["actor_identity_contract"] = deepcopy(skeleton["actor_identity_contract"])
     if skeleton.get("flashbacks") is not None:
         merged["flashbacks"] = deepcopy(skeleton["flashbacks"])
+    corrections = normalize_sample_offsets(merged_shots)
+    if offset_trace is not None:
+        offset_trace.extend(corrections)
     return merged

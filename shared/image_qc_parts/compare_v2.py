@@ -42,6 +42,8 @@ from PIL import Image
 
 from shared.frame_world_projection import (
     frame_hair_override,
+    frame_detached_accessories,
+    frame_worn_accessories,
     frame_lost_accessories,
     frame_persistent_appearance,
     frame_world_props,
@@ -516,6 +518,12 @@ def frame_review_context(shot: dict | None, frame_kind: str,
     for holder, prop in frame_lost_accessories(world_props):
         if holder in visible:
             ctx["character_states"].append({"name": holder, "appearance": f"不得佩戴已遗失的{prop}"})
+    for holder, prop in frame_detached_accessories(world_props):
+        if holder in visible:
+            ctx["character_states"].append({"name": holder, "appearance": f"不得重新佩戴已脱离的{prop}"})
+    for holder, prop in frame_worn_accessories(world_props):
+        if holder in visible:
+            ctx["character_states"].append({"name": holder, "appearance": f"当前佩戴{prop}"})
     prop_names_map = (
         spatial_context.get("prop_names")
         if isinstance(spatial_context, dict) and isinstance(spatial_context.get("prop_names"), dict)

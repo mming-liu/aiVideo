@@ -160,15 +160,58 @@ def _issue(
     }
 
 
+def _authoritative_render_scope(script, assembled_prompts):
+    """A complete, explicit consumer-frame scope; None retains global hard checks."""
+    import json
+
+    from shared.spatial_contract import SpatialBindingError, build_spatial_context, is_v1
+    from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+
+    if not is_v1(script):
+        return None
+    shots = script.get("shots")
+    if not isinstance(shots, list) or not shots or script.get("hook"):
+        return None
+    context = build_spatial_context(script)
+    names, texts = set(), []
+    try:
+        for shot in shots:
+            if not isinstance(shot, dict):
+                return None
+            assets = shot.get("frame_assets")
+            keyframes = shot.get("keyframes") or []
+            if not isinstance(keyframes, list) or not isinstance(assets, dict):
+                return None
+            if not all(isinstance(assets.get(fid), list) for fid in ("ff", "lf")):
+                return None
+            buckets = assets.get("kfs", [])
+            if (not isinstance(buckets, list) or len(buckets) != len(keyframes)
+                    or any(not isinstance(bucket, list) for bucket in buckets)):
+                return None
+            for frame_id in ("ff", "lf", *(f"kf{i}" for i in range(len(keyframes)))):
+                specs, authoritative = _current_asset_specs(shot, context, frame_id)
+                if not authoritative:
+                    return None
+                names.update(row["scene_object"] for row in specs)
+            # Conservative text guard: any producer/consumer mention retains the hard check.
+            texts.append(json.dumps(shot, ensure_ascii=False, default=str))
+        texts.extend(str(text) for text in (assembled_prompts or {}).values())
+    except (SpatialBindingError, ValueError, TypeError, KeyError):
+        return None
+    return names, texts
+
+
 def check_script_asset_scale_consistency(
     script: dict[str, Any],
     *,
     props_bank: dict[str, Any] | None = None,
     scenes_bank: dict[str, Any] | None = None,
     assembled_prompts: dict[tuple[int, str], str] | None = None,
+    render_scope_only: bool = False,
 ) -> dict[str, Any]:
     """零模型调用跨字段一致性预检（资产规格 × 分镜 × 运动描述 × 最终提示词 × 参考图）."""
     issues: list[dict[str, Any]] = []
+    render_scope = _authoritative_render_scope(script, assembled_prompts) if render_scope_only else None
     scene_objects = script.get("scene_objects") or {}
     spaces = (script.get("spatial_contract") or {}).get("spaces") or script.get("spaces") or []
     space_by_obj: dict[str, dict[str, Any]] = {}
@@ -186,6 +229,7 @@ def check_script_asset_scale_consistency(
         if not isinstance(obj_data, dict):
             continue
         matched_prop = None
+        matched_prop_name = None
         obj_terms = set([obj_name] + list(obj_data.get("consistent_terms") or ()))
         for p_name, p_data in props_map.items():
             if not isinstance(p_data, dict):
@@ -193,6 +237,7 @@ def check_script_asset_scale_consistency(
             p_terms = set([p_name] + list(p_data.get("consistent_terms") or ()))
             if obj_terms & p_terms:
                 matched_prop = p_data
+                matched_prop_name = p_name
                 break
         specs[obj_name] = project_asset_physical_spec(
             obj_name,
@@ -200,6 +245,29 @@ def check_script_asset_scale_consistency(
             prop=matched_prop,
             space=space_by_obj.get(obj_name),
         )
+        # Compare independently declared dimensions before merging. Otherwise the
+        # scene-object dimension wins and silently hides a known bank contradiction.
+        if matched_prop is not None:
+            declared = project_asset_physical_spec(obj_name, obj=obj_data, space=space_by_obj.get(obj_name))
+            bank_spec = project_asset_physical_spec(matched_prop_name, prop=matched_prop)
+            terms = {term for term in obj_terms | set(specs[obj_name].identity.aliases)
+                     | {matched_prop_name} if isinstance(term, str) and term.strip()}
+            unreferenced = (render_scope is not None and obj_name not in render_scope[0]
+                            and not any(term in text for term in terms for text in render_scope[1]))
+            for dimension in ("length_m", "width_m", "height_m", "diameter_m"):
+                a_dim, b_dim = getattr(declared.intrinsic, dimension), getattr(bank_spec.intrinsic, dimension)
+                if a_dim is None or b_dim is None:
+                    continue
+                difference = abs(a_dim - b_dim)
+                if difference > 0.05 and difference / max(a_dim, b_dim, 1e-6) > 0.15:
+                    issues.append(_issue(
+                        "asset_bank_dim_conflict", "advisory" if unreferenced else "hard",
+                        f"已登记资产 {matched_prop_name} 的 {dimension}={b_dim:g}m 与当前场景物件 {obj_name}={a_dim:g}m 不一致；"
+                        + ("当前消费范围未绑定或提及该资产，后续使用须先核验。" if unreferenced
+                           else "须核验或选择兼容参考，不得静默合并。"),
+                        asset_name=obj_name, field=f"scene_objects.{obj_name}.{dimension}",
+                        evidence=f"{matched_prop_name}:{dimension}:{b_dim:g}->{a_dim:g}",
+                    ))
 
     for p_name, p_data in props_map.items():
         if not isinstance(p_data, dict):

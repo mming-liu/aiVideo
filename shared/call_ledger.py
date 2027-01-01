@@ -267,7 +267,9 @@ def record_call(provider: str, req, result, *, elapsed_ms: float,
         # 其它阶段每次存一份几十 KB 的 prompt 只会撑大工作区。
         _schema = getattr(req, "json_schema", None)
         _sname = (_schema or {}).get("name") if isinstance(_schema, dict) else ""
-        if _sname == "script_audit":
+        if _sname in ("script_audit", "director_source_placement_review"):
+            if _sname == "director_source_placement_review":
+                _rec["request_prompt_sha256"] = _rec["prompt_sha256"]
             try:
                 _rec.update(_archive_prompt(
                     str(call_id or ""), str(getattr(req, "user_prompt", "") or "")))

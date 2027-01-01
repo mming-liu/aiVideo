@@ -512,7 +512,7 @@ def _director_g1_target_owner(shot: dict, path: str) -> tuple[str, str] | None:
 
 def _director_g1_placement(issue, old, new, frame, entity, targets, condition) -> dict | None:
     root = "frame_prop_states"
-    expected = {"state": "placed", **condition["expected"]}
+    expected = {"state": "worn" if condition["kind"] == "prop_worn" else "placed", **condition["expected"]}
     watched = condition["watch_frames"]
     if frame not in watched:
         return None
@@ -544,13 +544,23 @@ def _director_g1_placement(issue, old, new, frame, entity, targets, condition) -
             or _director_g1_target_owner(old, issue.field_path) != (frame, entity)):
         return None
 
-    def satisfies(row):
-        return row is not None and all(row.get(k) == v for k, v in expected.items()) and row.get("holder") is None
+    def satisfies(shot, name, row):
+        if row is None or not all(row.get(k) == v for k, v in expected.items()) or row.get("holder") is not None:
+            return False
+        if expected["state"] == "worn":
+            wearer = _director_frame_entity(shot, "frame_layouts", name, "name", expected["worn_by"])
+            support = wearer.get("support") if isinstance(wearer, dict) else None
+            if (not isinstance(support, dict) or wearer.get("presence") != "present"
+                    or not row.get("space_id") or not row.get("region_id")
+                    or (row["space_id"], row["region_id"]) != (support.get("id"), support.get("region_id"))
+                    or row.get("former_worn_by") == expected["worn_by"]):
+                return False
+        return True
 
     # Reject an invented condition for an issue whose original focal state
     # already met it. Identity comes from the row ID, never from a text fragment.
     baseline = _director_frame_entity(old, root, frame, "id", entity)
-    if not baseline or satisfies(baseline):
+    if not baseline or satisfies(old, frame, baseline):
         return None
     # Check every frame in the explicitly anchored interval, including any
     # newly inserted sample that a model might otherwise leave unexamined.
@@ -558,7 +568,7 @@ def _director_g1_placement(issue, old, new, frame, entity, targets, condition) -
     observed = {}
     for name in current_frames[min(positions):max(positions) + 1]:
         row = _director_frame_entity(new, root, name, "id", entity)
-        if not satisfies(row):
+        if not satisfies(new, name, row):
             return None
         observed[name] = {key: row.get(key) for key in (*expected, "holder")}
     return {"expected": expected, "watch_frames": watched,
@@ -569,6 +579,7 @@ def _director_g1_placement(issue, old, new, frame, entity, targets, condition) -
 _DIRECTOR_G1_PREDICATES = {
     "actor_exit": ({"FACT_MISSING", "STATE_CHAIN_CONFLICT"}, _director_g1_actor_exit),
     "prop_placement": ({"PROP_CONTINUITY"}, _director_g1_placement),
+    "prop_worn": ({"PROP_CONTINUITY"}, _director_g1_placement),
 }
 
 
@@ -779,12 +790,120 @@ def _physical_g1(entry, script, audit, repair, verified):
     return None
 
 
+def _director_g1_prop_action(before, script, issue, condition, audit_verified_shots):
+    """Narrow visual-action correction; physical state must already be correct."""
+    from step01_script_gen.repair_fields import _shot_index_of
+
+    if (_identity_code(issue).removeprefix("model_audit_") != "PROP_CONTINUITY"
+            or getattr(issue, "related_shot_ids", None)):
+        return None
+    sid = _shot_index_of(getattr(issue, "shot_id", ""))
+    if not sid or sid not in {_shot_index_of(s) for s in audit_verified_shots or ()}:
+        return None
+    old, new = _issue_target_shot(before or {}, issue), _issue_target_shot(script, issue)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    # Only visual text is allowed to differ. Layout, exact voice, times,
+    # bindings, physical transitions, and keyframe timing must not drift.
+    allowed = {"ff_desc", "lf_desc", "prompt", "motion_desc", "motion_segments", "keyframes"}
+    if {k: v for k, v in old.items() if k not in allowed} != {k: v for k, v in new.items() if k not in allowed}:
+        return None
+    old_kf, new_kf = old.get("keyframes") or [], new.get("keyframes") or []
+    if len(old_kf) != len(new_kf) or any(
+        {k: v for k, v in a.items() if k != "desc"} != {k: v for k, v in b.items() if k != "desc"}
+        for a, b in zip(old_kf, new_kf)
+        if isinstance(a, dict) and isinstance(b, dict)
+    ):
+        return None
+    if not all(isinstance(x, dict) for x in [*old_kf, *new_kf]):
+        return None
+    old_seg, new_seg = old.get("motion_segments") or [], new.get("motion_segments") or []
+    if len(old_seg) != len(new_seg) or not all(isinstance(x, dict) for x in [*old_seg, *new_seg]):
+        return None
+    if any({k: v for k, v in a.items() if k != "text"} != {k: v for k, v in b.items() if k != "text"}
+           for a, b in zip(old_seg, new_seg)):
+        return None
+    if not isinstance(old.get("director_state_delta"), dict):
+        return None
+    expected, watched = condition["expected"], condition["watch_frames"]
+    frame, entity = _identity_frame_entity(issue)
+    if frame not in watched or entity not in (expected["action_actor"], expected["holder"]):
+        return None
+    evidence = str(getattr(issue, "evidence", "") or "").strip()
+    if not evidence or evidence not in expected["forbidden_excerpts"]:
+        return None
+    visual_fields = {"ff_desc", "lf_desc", "prompt", "motion_desc", "motion_segments", "keyframes"}
+    old_text = json.dumps({k: old.get(k) for k in visual_fields}, ensure_ascii=False)
+    new_text = json.dumps({k: new.get(k) for k in visual_fields | {"director_state_delta", "spatial_transitions"}},
+                          ensure_ascii=False)
+    if any(excerpt not in old_text or excerpt in new_text for excerpt in expected["forbidden_excerpts"]):
+        return None
+    targets = getattr(issue, "repair_targets", None) or []
+    if not targets:
+        return None
+    changed = []
+    for target in targets:
+        if not isinstance(target, dict) or _shot_index_of(target.get("shot_id")) != sid:
+            return None
+        path = str(target.get("field_path") or "")
+        if not _is_director_visual_fact_field(path):
+            return None
+        a, b = _get_path_values(old, path), _get_path_values(new, path)
+        if len(a) != 1 or len(b) != 1 or not a[0][0] or not b[0][0] or a[0][1] == b[0][1] or not b[0][1]:
+            return None
+        changed.append(path)
+    if getattr(issue, "field_path", "") not in changed:
+        return None
+    all_frames = ["ff", *(f"kf{i}" for i in range(len(old_kf))), "lf"]
+    if not all(f in all_frames for f in watched):
+        return None
+    observed = {}
+    positions = [all_frames.index(f) for f in watched]
+    for fid in all_frames[min(positions):max(positions)+1]:
+        if not _director_g1_frame_anchor(old, fid) or _director_g1_frame_anchor(old, fid) != _director_g1_frame_anchor(new, fid):
+            return None
+        for actor in {expected["action_actor"], expected["holder"]}:
+            row = _director_frame_entity(new, "frame_layouts", fid, "name", actor)
+            if not row or row.get("presence") != "present":
+                return None
+        holds = []
+        for pid in expected["prop_ids"]:
+            row = _director_frame_entity(new, "frame_prop_states", fid, "id", pid)
+            if not row or row.get("state") != "held" or row.get("holder") != expected["holder"]:
+                return None
+            holds.append(pid)
+        observed[fid] = holds
+    return {"shot_id": sid, "frame_id": frame, "entity_id": entity,
+            "code": _identity_code(issue), "criterion": "prop_action_visual_reaudited",
+            "condition_version": 1, "changed_fields": changed, "observed_held": observed,
+            "audit_verified": True}
+
+
 def _director_g1_closure(before, script, issue, *,
                          audit_verified_shots: set[str] | None = None) -> dict | None:
     condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
     kind = condition.get("kind") if isinstance(condition, dict) else condition
+    if kind == "prop_action_visual_reaudited":
+        return _director_g1_prop_action(before, script, issue, condition, audit_verified_shots)
     if not condition:
+        from step01_script_gen.director_closure import director_availability_original_assertion_refutation
+        sid = str(getattr(issue, "shot_id", ""))
+        old = _issue_target_shot(before or {}, issue)
+        new = _issue_target_shot(script, issue)
+        if (sid in {str(v) for v in audit_verified_shots or ()}
+                and isinstance(old, dict) and isinstance(new, dict)
+                and all(old.get(k) == new.get(k) for k in (
+                    "director_prop_availability", "frame_prop_states", "director_state_delta",
+                ))):
+            prior = director_availability_original_assertion_refutation(old, issue)
+            current = director_availability_original_assertion_refutation(new, issue)
+            if prior and current == prior:
+                return {"shot_id": sid, "code": _identity_code(issue), **current}
         return _director_g1_visual_fact_closure(before, script, issue, audit_verified_shots)
+    if kind == "prop_worn" and (
+        str(getattr(issue, "shot_id", "")) not in {str(sid) for sid in audit_verified_shots or ()}
+    ):
+        return None
     if kind not in _DIRECTOR_G1_PREDICATES or getattr(issue, "related_shot_ids", None):
         return None
     codes, predicate = _DIRECTOR_G1_PREDICATES[kind]
@@ -829,7 +948,7 @@ def _director_g1_repair_targets(before, script, issue) -> list[dict]:
         return []
     condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
     watch = set()
-    if (isinstance(condition, dict) and condition["kind"] == "prop_placement"
+    if (isinstance(condition, dict) and condition["kind"] in ("prop_placement", "prop_worn")
             and _identity_code(issue).removeprefix("model_audit_") == "PROP_CONTINUITY"
             and frame in condition["watch_frames"]):
         watch = {f for f in condition["watch_frames"] if _director_g1_frame_anchor(old, f)
@@ -861,6 +980,10 @@ def _director_g1_repair_targets(before, script, issue) -> list[dict]:
             # A collection path is valid only for this same uniquely identified
             # prop in a typed watched frame. DirectorRepair scopes the array edit
             # to this identity rather than granting every prop in the frame.
+            result.append({"shot_id": str(target_sid), "field_path": path})
+        elif (isinstance(condition, dict) and condition["kind"] == "prop_action_visual_reaudited"
+              and _identity_code(issue).removeprefix("model_audit_") == "PROP_CONTINUITY"
+              and old_owner is None and new_owner is None and _is_director_visual_fact_field(path)):
             result.append({"shot_id": str(target_sid), "field_path": path})
         elif (old_owner is None and new_owner is None
               and path in {"ff_desc" if frame == "ff" else "lf_desc" if frame == "lf" else "",

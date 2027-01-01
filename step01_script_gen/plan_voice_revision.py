@@ -2729,6 +2729,61 @@ def can_use_local_revision(baseline_stage1, problems) -> bool:
     return 0 < len(affected) < len(scope["all_fact_ids"])
 
 
+def targeted_allfact_semantic_scope(baseline, problems):
+    """Narrow recovery when localized semantic findings span every fact.
+
+    The ordinary local-vs-full preference is unchanged. Only explicit
+    requirement targets can use this special path; all their siblings and
+    fact/event identities remain protected even when every fact is touched.
+    """
+    if not is_valid_stage1_structure(baseline):
+        return None
+    blockers = blocking_problems(problems)
+    if not blockers or can_use_local_revision(baseline, blockers):
+        return None
+    scope = localize_baseline_scope(baseline, blockers)
+    if not scope["resolvable"] or set(scope["affected_fact_ids"]) != set(scope["all_fact_ids"]):
+        return None
+    # No implicit chapter-level permission and no global/ordering operations.
+    permitted_codes = {"anchor_omits_key_conclusion", "negation_polarity_error",
+                       "requirement_omits_key_obligation", "delivery_mode_mismatch",
+                       "speaker_attribution_error"}
+    targets = set()
+    for problem in blockers:
+        if problem.get("code") not in permitted_codes or problem.get("owner") != "stage1":
+            return None
+        rids = (problem.get("target_refs") or {}).get("requirement_ids") or ()
+        if not rids:
+            return None
+        targets.update(rids)
+    perms = compute_target_permissions(blockers, baseline)
+    if not targets or not targets <= set(perms):
+        return None
+    # Original guidance authorizes rewrites, but this fallback uses only the
+    # smaller split operation and already permitted targeted fields.
+    split_op = "resplit_affected_requirements"
+    if any(split_op not in perms[rid].get("ops", ()) for rid in targets):
+        return None
+    all_rids = {q["id"] for fact in baseline["facts"] for q in fact["requirements"]}
+    if not targets < all_rids:
+        return None
+    narrowed = {rid: {**perms[rid], "ops": [split_op]} for rid in targets}
+    facts = compute_fact_permissions(blockers, baseline)
+    fact_perms = {
+        fid: {**perm, "ops": [split_op], "full_rewrite": False,
+              "allow_reassign_event": False, "removable_source_ids": []}
+        for fid, perm in facts.items()
+    }
+    scope = {**scope, "target_req_ids": sorted(targets),
+             "protected_req_ids": sorted(all_rids - targets),
+             "readonly_sibling_req_ids": sorted(all_rids - targets),
+             "editable_req_ids": sorted(targets),
+             "allowed_ops": [split_op], "edit_granularity": "requirement",
+             "targeted_allfact_semantic": True}
+    return {"scope": scope, "allowed_ops": [split_op], "target_req_ids": sorted(targets),
+            "target_permissions": narrowed, "fact_permissions": fact_perms}
+
+
 class LocalRevisionError(ValueError):
     def __init__(self, code: str, path: str = "", reason: str = ""):
         self.code = code
@@ -2866,17 +2921,16 @@ def local_patch_schema(*, allow_reorder: bool = False, contract_version: str = "
     return _local_patch_schema(allow_reorder, contract_version, allowed_ops)
 
 
-STAGE1_LOCAL_PATCH_PROMPT = """按待修复问题对已锁定局部事实做事务性修订，只输出 JSON，保留受保护范围原样。
-字段：
-replace_facts：纯最小字段/名册/来源补丁填空数组 []；只要填写本数组（重写或拆分任一受影响事实），须完整覆盖本次全部受影响事实 ID（每项含 id、event_id、claim、source_ids、requirements），其余仅做字段修订或保持不变的受影响事实原样一并携带。
-replace_voice_picks：v2.1 在 requirements 内填 source_id 与 anchor_id，本字段填空数组 []；v2.0 填受影响声段。
-patch_requirements：目标义务最小字段补丁（fact_id、requirement_id、statement、delivery、speaker、source_id、anchor_id），同义务 ID 修订授权字段优先用此字段。
-update_fact_sources：按 fact_id 用 add_source_ids 追加来源；仅明确授权移除的非法编号可填 remove_source_ids，其余填 []。
-remove_voice_pick_ids：待移除的 visual 义务编号，其余填空数组 []。
-requirement_transitions：仅发生拆分 split、合并 merge 或已获 rewrite_affected_facts 授权的替代 replace 时填写（op、from_ids、to_ids、reason）；用 patch_requirements 修订同义务 ID、无身份流转时填空数组 []。keep 要求 statement、delivery、speaker、source_id、anchor_id 五字段原样不变，已改动字段不填 keep。
-update_characters：增补缺失角色名，其余填空数组 []。
-update_fatal_victims：补充或修正死亡记录，其余填空数组 []。
-规则：选材与锚点用原文表编号，重叠或逗号相邻会合并计时，多项义务可共用合法≤单镜上限编号或标记跨镜资格的完整闭合引语编号；保留主体、受事、时间、条件、否定、因果与言语意图，真实直接对白保留 spoken。选材在引语外且事实内无直接引语时，属第三人称叙述则用 patch_requirements 改为 delivery="narration"、speaker=""，属直接引语则先用 update_fact_sources 补齐来源再更新 source_id。局部原文菜单标秒数的编号可在单镜内选用，标「跨镜」的完整闭合引语可直接作为 source_id（方案 B 连续发声），标「仅来源」的编号仅用于 source_ids 或 visual。
+STAGE1_LOCAL_PATCH_PROMPT = """按问题事务性修订锁定局部事实，只输出 JSON，受保护范围原样。
+replace_facts：纯最小字段/名册/来源补丁填空数组 []；重写/拆分任一事实时，须完整覆盖本次全部受影响事实 ID（id、event_id、claim、source_ids、requirements），其余仅做字段修订或保持不变的受影响事实原样一并携带。
+replace_voice_picks：v2.1 在 requirements 内填 source_id 与 anchor_id，本字段填 []；v2.0 填受影响声段。
+patch_requirements：每项须全七字段（fact_id、requirement_id、statement、delivery、speaker、source_id、anchor_id）；未授权字段原样，优先同ID修订。
+update_fact_sources：按 fact_id 追加 add_source_ids，仅明确授权的非法编号填 remove_source_ids；每项至少一数组非空，来源不变则填 []。replace_facts 已追加的来源保持单次提交。
+remove_voice_pick_ids：待移除的 visual 义务编号，其余填 []。
+requirement_transitions：仅拆分 split、合并 merge 或已获 rewrite_affected_facts 授权的替代 replace 时填 op、from_ids、to_ids、reason；同ID字段修订填 []。keep 要求 statement、delivery、speaker、source_id、anchor_id 五字段原样不变。
+update_characters：增补缺失角色名，其余填 []。
+update_fatal_victims：补充或修正死亡记录，其余填 []。
+规则：原文表编号作选材及锚点，重叠/逗号相邻合并计时，多义务共用合法单镜编号或标跨镜的完整闭合引语。保留主体、受事、时间、条件、否定、因果、言语意图，真实直接对白保留 spoken。引语外选材且事实无直接引语，第三人称叙述用 patch_requirements 改 narration、speaker=""；直接引语先用 update_fact_sources 补足原话来源再更新 source_id。标秒数编号满足单镜，标「跨镜」完整闭合引语可作 source_id（方案B发声），标「仅来源」仅用于 source_ids 或 visual。
 """
 
 
@@ -3102,6 +3156,56 @@ def _compact_legal_actions_for_prompt(legal_actions):
     return compact
 
 
+def _local_reason_wire_text(reason):
+    """Keep the diagnostic, not legacy mechanical-only choice suggestions."""
+    if (not isinstance(reason, str)
+            or "anchor_union_unrepresentable" not in reason):
+        return reason
+    head, marker, tail = reason.partition("；同组可选锚点组合：")
+    if not marker:
+        return reason
+    _combinations, separator, suffix = tail.partition("；各锚点均须落在所属事实来源内")
+    if not separator:
+        return reason
+    return (
+        head + "；遗漏义务原文的组合不得选择；仅参考程序联合选材的完整授权示例，"
+        "无示例时须保留全部义务并考虑合法拆分，不可视为全章无解"
+        + separator + _local_reason_wire_text(suffix)
+    )
+
+
+def _local_problem_reason_for_prompt(problem):
+    reason = problem.get("reason")
+    return _local_reason_wire_text(reason) if planb_cross_shot_enabled() else reason
+
+
+def _local_problem_evidence_for_prompt(evidence):
+    """Project a copy, preserving the full rejection packet for offline audit."""
+    if not isinstance(evidence, dict):
+        return evidence
+    view = {key: value for key, value in evidence.items()
+            if key not in ("actual", "expected", "source_excerpt")}
+    if not planb_cross_shot_enabled():
+        return view
+    nested = view.get("rejection_feedback")
+    if isinstance(nested, dict):
+        # The rejection builder exposes the same lists at both levels. Keep
+        # unique attribution / rejection identity and each actionable list once.
+        # Keep the original nested wire contract; omit only identical
+        # flattened copies. Existing model/test consumers use this packet.
+        view = {key: value for key, value in view.items()
+                if key == "rejection_feedback" or key not in nested or nested[key] != value}
+
+    def project(value):
+        if isinstance(value, dict):
+            return {key: project(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [project(item) for item in value]
+        return _local_reason_wire_text(value)
+
+    return project(view)
+
+
 def build_local_revision_prompt(
     novel_text: str,
     baseline_stage1: dict,
@@ -3118,6 +3222,8 @@ def build_local_revision_prompt(
     target_req_ids=None,
     target_sec: float | None = None,
     episode_pressure: dict | None = None,
+    provisional_req_ids=(),
+    semantic_review_enabled: bool = False,
 ) -> str:
     affected = set(scope["affected_fact_ids"])
     affected_facts = [
@@ -3186,6 +3292,12 @@ def build_local_revision_prompt(
         baseline_stage1, problems, menu, novel_text, cap, budget,
         target_req_ids=target_req_ids if target_req_ids is not None else scope.get("target_req_ids"),
     ) if planb_cross_shot_enabled() else []
+    proposals = vr2.provisional_selection_proposals(
+        baseline_stage1, problems, menu, novel_text, cap, budget,
+        target_req_ids=target_req_ids if target_req_ids is not None else scope.get("target_req_ids"),
+        provisional_req_ids=provisional_req_ids, semantic_review_enabled=semantic_review_enabled,
+        strict_options=options,
+    )
     for component in options:
         for candidate in component["authorized_complete_examples"]:
             affected_keys.update(ref for ref in candidate["assignment"].values() if ref in menu)
@@ -3194,14 +3306,7 @@ def build_local_revision_prompt(
     for problem in problems or ():
         if not isinstance(problem, dict):
             continue
-        prompt_evidence = problem.get("evidence")
-        if isinstance(prompt_evidence, dict):
-            # Prompt copy drops derived duplicates already rendered in ``reason``
-            # (actual/expected/source_excerpt); structured problems keep them.
-            prompt_evidence = {
-                key: value for key, value in prompt_evidence.items()
-                if key not in ("actual", "expected", "source_excerpt")
-            }
+        prompt_evidence = _local_problem_evidence_for_prompt(problem.get("evidence"))
         problem_view.append({
             "category": problem.get("category"),
             "code": problem.get("code"),
@@ -3214,7 +3319,7 @@ def build_local_revision_prompt(
             "legal_actions": _compact_legal_actions_for_prompt(
                 problem.get("legal_actions")
             ),
-            "reason": problem.get("reason"),
+            "reason": _local_problem_reason_for_prompt(problem),
         })
     reorder_line = "reorder_event_ids：仅在需要调整事件顺序时填完整事件 id 数组，其余填空数组。\n" if allow_reorder else ""
     contract_line = (
@@ -3299,16 +3404,83 @@ def build_local_revision_prompt(
             ]
         else:
             extra_lines = []
+    if scope.get("targeted_allfact_semantic"):
+        extra_lines.insert(0, "本轮虽涉及全部事实，仍仅开放目标义务拆分；所有非目标义务、事实claim/event_id、旧来源保持原样。")
     if (contract_version == "v2.1" and "resplit_affected_requirements" in allowed_op_set
             and any(p.get("code") == "anchor_omits_key_conclusion" for p in problem_view)):
+        if vr2.carrier_skeleton_enabled() and isinstance(menu, dict):
+            refs = {q.get("source_id") for fact in affected_facts for q in fact.get("requirements") or []
+                    if q.get("id") in target_req_set and q.get("source_id") in menu}
+            report = vr2.skeleton_source_playability(novel_text, menu, cap, source_ids=refs)
+            from step01_script_gen.lightweight_plan_two_stage import _format_carrier_playability
+            if report:
+                extra_lines.insert(0, (
+                    "源组机械可播报告：未分派原文不是可删内容。对 no_full_coverage_in_menu 的长段，"
+                    "相邻纯旁白拆分仍不可行；按可观察动作/物体/姿态和必须听见的条件、否定、时间、"
+                    "身份、因果、感官与抽象结果分工。新旁白 statement 只写所选实际来源能完整表达的命题，"
+                    "不复制更广的旧陈述；任何非视觉结论仍须保留在合法声音义务。"
+                    "视觉义务只写原文真实可观察内容，来源覆盖该事实，独立语义复核仍必经。\n"
+                    + _format_carrier_playability(report)
+                ))
         extra_lines.insert(0, (
             "补齐结论：每条声音义务只播 source_id 对应原文，anchor_id 填空串沿用该段，"
             "或选完全落在该段内的编号。优先选同时覆盖前提和结论的合时长单段。"
-            "需要两段时，用 replace_facts 保留全部旧 source_ids 并追加缺少的编号，"
-            "将目标义务拆为两条，各按对应原文填写 statement、source_id 和 anchor_id，"
-            "保持原发声方式与说话人。requirement_transitions 填 op=split，"
-            "from_ids 列原义务 ID，to_ids 列拆后两个不同 ID，reason 说明分工。"
+            "需多段时，用 replace_facts 保留全部旧 source_ids 并追加缺少编号；"
+            "按实际合法句段数拆分（不固定两条），逐项完整覆盖 statement，核查重叠或逗号相邻合并后的时长。"
+            "原话分段保持原说话人与发声方式，禁止将引号外动作混入人物台词；仅明确授权时另立视觉义务。"
+            "requirement_transitions 填 op=split，from_ids 列原义务ID，to_ids 列全部不同子项ID（若仅两段，to_ids 列拆后两个不同 ID；多段全部列出），reason 说明分工。"
         ))
+    # Do not bury the exact reviewer evidence inside the full affected facts.
+    # A compact per-obligation matrix distinguishes the current broadcast from
+    # the omitted source and the actual menu alternatives. Source overlaps are
+    # only structural candidates, never proof of semantic completeness.
+    anchor_targets = {}
+    for item in problem_view:
+        if item.get("code") != "anchor_omits_key_conclusion":
+            continue
+        for rid in (item.get("target_refs") or {}).get("requirement_ids") or ():
+            anchor_targets[rid] = item
+    if anchor_targets and contract_version == "v2.1" and vr2.carrier_skeleton_enabled():
+        matrix = []
+        for fact in affected_facts:
+            for req in fact.get("requirements") or ():
+                rid = req.get("id")
+                if rid not in anchor_targets or req.get("source_id") not in menu:
+                    continue
+                raw_problem = next((it for it in problems if it.get("code") == "anchor_omits_key_conclusion"
+                                    and rid in (it.get("target_refs") or {}).get("requirement_ids", ())), {})
+                excerpt = str((raw_problem.get("evidence") or {}).get("source_excerpt") or "")
+                matches = statement_evidence_spans(novel_text, excerpt, limit=3) if excerpt else []
+                ref0 = req["source_id"]
+                same_base = ref0.split(".", 1)[0]
+                choices = []
+                # Restrict to the target's old source family or to real excerpts
+                # overlapping the reviewer's uniquely located source witness.
+                for ref, (left, right) in menu.items():
+                    span = Span(left, right)
+                    if not (ref.split(".", 1)[0] == same_base or
+                            (len(matches) == 1 and left < matches[0].end and matches[0].start < right)):
+                        continue
+                    cost = vr2._voice_mechanical_cost(novel_text, span, req["delivery"], cap)
+                    choices.append({"source_id": ref, "voice_sec": round(cost, 2) if cost is not None else None,
+                                    "contains_review_excerpt": bool(len(matches) == 1 and span.contains(matches[0])),
+                                    "already_in_fact": ref in fact.get("source_ids", ())})
+                    affected_keys.add(ref)
+                matrix.append({"fact_id": fact["id"], "requirement_id": rid, "current_source": ref0,
+                               "current_broadcast": novel_text[slice(*menu[ref0])],
+                               "reviewer_source_excerpt": excerpt, "source_options": choices})
+        if matrix:
+            menu_text = local_menu_slice(novel_text, menu, affected_keys, cap=cap)
+            extra_lines.insert(0, (
+                "【逐目标遗漏分工核对表】每条必须单独补齐；先比较 current_broadcast 与 reviewer_source_excerpt，"
+                "缺失的非视觉结论必须新选合法声音编号，真正可见动作才可独立拆成 visual。source_options 只是机械区间；"
+                "contains_review_excerpt=false 并不证明删减合法。voice_sec=null 仅证据/视觉，不可直接发声。"
+                "若一段不能完整表达旧义务，必须拆分不同子项并填写 split 的完整 lineage；只移动旧 source_id 不等于补齐。"
+                "需要拆分时 replace_facts 完整覆盖受影响事实且原义务语义由子项全覆盖；不要再用 patch_requirements 重复编辑"
+                "同一义务，也不要输出 add/remove 均为空的 update_fact_sources 条目。新来源已在 replace_facts 中追加就不要重复追加。"
+                "先核对所有目标及全章预算，再输出一份有效补丁。\n"
+                + json.dumps(matrix, ensure_ascii=False, separators=(",", ":"))
+            ))
     anchor_union_present = any(
         isinstance(p, dict)
         and isinstance(p.get("evidence"), dict)
@@ -3394,6 +3566,12 @@ def build_local_revision_prompt(
             "total_sec 仅计本组，status 和计数仅描述受限候选池，搜索耗尽时可行性未知，须独立语义复核。"
             "空示例不是证明章级无解）：" + json.dumps(options, ensure_ascii=False, separators=(",", ":"))
             if options else ""
+        ),
+        (
+            "未批准暂选来源提议（只证明单组机械改善，不能证明语义或全章可执行；"
+            "逐项核对完整原义务，缺失结论不得采用，采用仍须全七字段并独立复核）："
+            + json.dumps(proposals, ensure_ascii=False, separators=(",", ":"))
+            if proposals else ""
         ),
         "待修复结构化问题",
         json.dumps(problem_view, ensure_ascii=False, separators=(",", ":")),
@@ -5914,6 +6092,9 @@ def build_revision_diff_evidence(
         str(f.get("id") or ""): f for f in _seq(candidate_stage1.get("facts")) if isinstance(f, dict)
     }
     diffs: list[dict] = []
+    if baseline_stage1.get("events") != candidate_stage1.get("events"):
+        diffs.append({"kind": "events_modified", "before": copy.deepcopy(baseline_stage1.get("events")),
+                      "after": copy.deepcopy(candidate_stage1.get("events"))})
     for fid, cand_fact in cand_facts.items():
         base_fact = base_facts.get(fid)
         if base_fact is None:
@@ -5924,11 +6105,13 @@ def build_revision_diff_evidence(
                 "before": None,
                 "after": {
                     "claim": str(cand_fact.get("claim") or ""),
+                    "event_id": str(cand_fact.get("event_id") or ""),
                     "source_ids": list(_seq(cand_fact.get("source_ids"))),
                 },
             })
             continue
         if (str(cand_fact.get("claim") or "") != str(base_fact.get("claim") or "")
+                or cand_fact.get("event_id") != base_fact.get("event_id")
                 or list(_seq(cand_fact.get("source_ids"))) != list(_seq(base_fact.get("source_ids")))):
             diffs.append({
                 "kind": "fact_modified",
@@ -5936,10 +6119,12 @@ def build_revision_diff_evidence(
                 "requirement_id": "",
                 "before": {
                     "claim": str(base_fact.get("claim") or ""),
+                    "event_id": str(base_fact.get("event_id") or ""),
                     "source_ids": list(_seq(base_fact.get("source_ids"))),
                 },
                 "after": {
                     "claim": str(cand_fact.get("claim") or ""),
+                    "event_id": str(cand_fact.get("event_id") or ""),
                     "source_ids": list(_seq(cand_fact.get("source_ids"))),
                 },
             })

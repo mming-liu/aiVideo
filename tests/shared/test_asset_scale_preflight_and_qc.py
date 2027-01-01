@@ -608,3 +608,56 @@ def test_s5_framing_template_not_false_positive_and_domain_scoped():
     assert ("shape_trait_conflict", "敞口板车") in codes
     assert ("shape_trait_conflict", "木舟乙") not in codes
 
+
+
+def test_downstream_asset_dimension_conflict_scope_requires_authoritative_render_evidence():
+    from copy import deepcopy
+
+    base = {"spatial_contract": {"version": 1, "spaces": [
+        {"id": "sp_vehicle", "scene_object": "木车", "reference": "preferred"},
+        {"id": "sp_room"},
+    ]},
+        "scene_objects": {"木车": {"length_m": 4, "width_m": 1.8, "consistent_terms": ["马拉木车"]}},
+        "shots": [{"index": 1, "ff_desc": "甲正在室内阅读。", "lf_desc": "甲合上书。",
+                   "frame_assets": {"ff": [], "lf": []},
+                   "frame_layouts": {
+                       "ff": [{"name": "乙", "presence": "present", "support": {"id": "sp_vehicle"},
+                               "on_screen": False, "visibility_reason": "unknown"}],
+                       "lf": [{"name": "甲", "presence": "present", "support": {"id": "sp_room"},
+                               "on_screen": True}],
+                   }}]}
+    pb = {"props": {"马拉木车": {"length_m": 5, "width_m": 1.3}}}
+
+    def severities(script, render=True, **kwargs):
+        report = check_script_asset_scale_consistency(
+            script, props_bank=pb, render_scope_only=render, **kwargs)
+        return [i["severity"] for i in report["issues"] if i["code"] == "asset_bank_dim_conflict"]
+
+    before = deepcopy(base)
+    assert severities(base, render=False) == ["hard", "hard"]
+    assert severities(base) == ["advisory", "advisory"]
+    assert base == before
+    for kind in ("explicit", "visible", "occluded", "text", "assembled", "missing", "legacy", "unknown", "hook"):
+        candidate = deepcopy(base)
+        shot = candidate["shots"][0]
+        kwargs = {}
+        if kind == "explicit":
+            shot["frame_assets"]["ff"] = ["sp_vehicle"]
+        elif kind == "visible":
+            shot["frame_layouts"]["ff"][0]["on_screen"] = True
+        elif kind == "occluded":
+            shot["frame_layouts"]["ff"][0]["visibility_reason"] = "occluded"
+        elif kind == "text":
+            shot["ff_desc"] = "木车从窗前经过。"
+        elif kind == "assembled":
+            kwargs["assembled_prompts"] = {(1, "ff"): "马拉木车经过。"}
+        elif kind == "missing":
+            shot["frame_assets"].pop("ff")
+        elif kind == "legacy":
+            candidate.pop("spatial_contract")
+        elif kind == "unknown":
+            shot["frame_assets"]["ff"] = ["sp_unknown"]
+        elif kind == "hook":
+            candidate["hook"] = {"ff_desc": "未绑定的钩子"}
+        assert severities(candidate, **kwargs) == ["hard", "hard"], kind
+

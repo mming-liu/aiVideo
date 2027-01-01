@@ -109,7 +109,7 @@ def _evidence_coverage(original, candidate, replay):
                 findings.append(_finding("empty_visible_space_ledger", sid, fid, ",".join(sorted({s for s, _ in anchors}))))
             observed = replay[str(sid)][fid]["props"]
             for pid in sorted(visible_props):
-                if observed.get(pid, {}).get("state") not in ("held", "placed", "altered"):
+                if observed.get(pid, {}).get("state") not in ("held", "worn", "placed", "altered"):
                     findings.append(_finding("missing_visible_prop_ledger", sid, fid, pid))
     return findings
 

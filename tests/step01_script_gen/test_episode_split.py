@@ -648,3 +648,45 @@ def test_v2_handoffs_project_only_to_owner_episode(isolated_env, monkeypatch):
     goal["allow_followup_placement"]["beat_ref"] = len(plan["shot_beats"])
     with pytest.raises(ValueError, match="cross an episode boundary"):
         episodes.prepare_episodes(plan, novel, args["identity"], "")
+
+@pytest.mark.parametrize(("events", "count"), [(4, 4), (6, 6), (7, 7), (8, 7)])
+def test_scoped_extended_capacity_uses_first_feasible_count(isolated_env, monkeypatch, events, count):
+    from shared import config
+    from step01_v2 import episodes
+
+    monkeypatch.setattr(config, "DURATION_MAX_SEC", 170)
+    monkeypatch.setenv("EPISODE_SPLIT_ENABLED", "1")
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "170")
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "150")
+    novel, plan = _make_outline_from_events([
+        (f"第{i}组记录", [
+            (f"甲记录第{i}组第{j}项读数。", f"记录{i}-{j}", "none", "", "")
+            for j in range(50)
+        ] + [(f"甲说：“第{i}组核对完成。”", "核对完成", "dialogue",
+              f"第{i}组核对完成。", "甲")])
+        for i in range(1, events + 1)
+    ], characters=["甲"])
+    baseline = es.plan_episodes(novel, plan)
+    assert baseline["bounds"]["max_count"] == 4
+    monkeypatch.setenv("EPISODE_MAX_COUNT", "7")
+    expanded = es.plan_episodes(novel, plan)
+    assert expanded["bounds"]["max_count"] == count
+    assert expanded["over_max_count_cap"] is (events > 7)
+    if events == 4:
+        assert expanded == baseline
+    else:
+        assert baseline["over_max_count_cap"]
+    if events <= 7:
+        assert expanded["episode_count"] == events
+        assert all(ep["est_sec"] <= 170 for ep in expanded["episodes"])
+        assert expanded == es.plan_episodes(novel, plan, max_count=count)
+        assert episodes.frozen_schedule_max_count(expanded) == count
+        assert expanded["total_voice_sec"] == baseline["total_voice_sec"]
+        assert expanded["total_beats"] == baseline["total_beats"]
+    monkeypatch.delenv("EPISODE_MAX_COUNT")
+    if count > 4:
+        with pytest.raises(ValueError, match="configured chapter scope"):
+            episodes.frozen_schedule_max_count(expanded)
+    else:
+        assert episodes.frozen_schedule_max_count(expanded) == 4
+    assert es.plan_episodes(novel, plan) == baseline
