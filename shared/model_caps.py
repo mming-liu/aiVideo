@@ -325,6 +325,56 @@ def clamp_duration(value, cap) -> int:
     return max(lo, min(hi, d))
 
 
+def require_duration_within_cap(
+    value,
+    cap,
+    *,
+    allow_oversample_min: bool = False,
+) -> int:
+    """校验请求时长在模型能力区间内，禁止隐式缩短超长请求（WP3 §1）.
+
+    - 解析失败（None/空值）时回退区间中值；
+    - ``ceil(value) > cap.duration_range[1]``：抛出 ``VideoCapabilityError``
+      （``duration_exceeds_model_cap``），严禁隐式截短后继续提交；
+    - ``ceil(value) < cap.duration_range[0]``：仅在显式授权 ``allow_oversample_min=True``
+      时返回 ``lo``，否则抛出 ``VideoCapabilityError``（``duration_below_model_min``）。
+    """
+    from _video_gen.models import VideoCapabilityError
+
+    lo, hi = cap.duration_range
+    if value is None or value == "":
+        return (lo + hi) // 2
+    try:
+        import math as _math
+        raw = float(value)
+        if not _math.isfinite(raw) or raw <= 0:
+            raise ValueError("non-positive duration")
+        d = max(1, int(_math.ceil(raw)))
+    except (TypeError, ValueError) as exc:
+        raise VideoCapabilityError(
+            "invalid_duration",
+            f"非法视频时长参数: {value!r}",
+            field_path="parameters.duration",
+        ) from exc
+    if d > hi:
+        raise VideoCapabilityError(
+            "duration_exceeds_model_cap",
+            f"请求时长 {raw:g}s（向上取整 {d}s）超过模型能力上限 {hi}s，"
+            f"禁止隐式截短后提交；请先经视觉分段/能力适配拆分为合法 clip",
+            field_path="parameters.duration",
+        )
+    if d < lo:
+        if allow_oversample_min:
+            return lo
+        raise VideoCapabilityError(
+            "duration_below_model_min",
+            f"请求时长 {raw:g}s（向上取整 {d}s）低于模型最短时长 {lo}s，"
+            f"禁止隐式拉长；需显式提供超采裁剪动作完成证明或静帧方案",
+            field_path="parameters.duration",
+        )
+    return d
+
+
 def resolve_resolution(size: str | None, cap, override: str | None = None) -> str:
     """按模型能力推导分辨率：先按 size（如 720x1280）短边定档，再收敛到
     cap.resolutions 中「≤ 推导值」的最高档（如 2.5 只支持 720p，1080p 推导→720p）.
@@ -360,7 +410,25 @@ def model_duration_range(model: str | None) -> tuple[int, int]:
     for pat, rng in _VIDEO_DURATION_RANGES:
         if pat in m:
             return rng
+    for pat, cap in SEEDANCE_CAPS:
+        if pat in m:
+            return cap.duration_range
+    if "wan2-7" in m or "happyhorse" in m:
+        return (2, 15)
     return (0, 0)
+
+
+def active_video_duration_range(provider: str | None = None, model: str | None = None) -> tuple[int, int]:
+    """返回当前生效 provider + model 的 (min_sec, max_sec) 能力区间."""
+    prov = (provider or os.getenv("VIDEO_PROVIDER", "bailian") or "").strip().lower()
+    mdl = model or active_video_model()
+    if prov in ("volcengine", "agent_plan"):
+        return get_seedance_cap(mdl).duration_range
+    rng = model_duration_range(mdl)
+    if rng != (0, 0):
+        return rng
+    cap = active_video_duration_cap()
+    return (1, cap) if cap > 0 else (0, 0)
 
 
 def _model_duration_cap(model: str | None) -> int:

@@ -16,6 +16,8 @@ from typing import Any
 from shared.asset_physical_spec import (
     AssetPhysicalSpec,
     _extract_dims_from_text,
+    adjudicate_scale_conflict,
+    detect_scale_conflict,
     project_asset_physical_spec,
 )
 from shared.asset_ref_compat import (
@@ -224,7 +226,58 @@ def check_script_asset_scale_consistency(
         props_map = {}
 
     # 1. 投影所有已知资产规格（合并 scene_objects 与 props_bank）
+    #    WP2 §1 + #51：
+    #    - 若冻结 scene_object 与 props_bank 候选尺寸冲突，禁止自动择一或借填缺失维度
+    #      （如 height_m），并精确记录受影响镜头 ID，只隔离受影响资产/帧；
+    #    - 检查资产库内 canonical asset_id 唯一性，重复 ID 显式阻断。
     specs: dict[str, AssetPhysicalSpec] = {}
+    scale_adjudications: list[dict[str, Any]] = []
+    shots_list = [sh for sh in (script.get("shots") or ()) if isinstance(sh, dict)]
+
+    # Canonical asset_id uniqueness check across props_bank (#51)
+    seen_prop_asset_ids: dict[str, str] = {}
+    for p_name, p_data in props_map.items():
+        if not isinstance(p_data, dict):
+            continue
+        aid = str(p_data.get("asset_id") or "").strip()
+        if not aid:
+            continue
+        prev = seen_prop_asset_ids.get(aid)
+        if prev is not None and prev != str(p_name):
+            pair_terms = {prev, str(p_name)}
+            for nm in (prev, str(p_name)):
+                entry_obj = props_map.get(nm)
+                if isinstance(entry_obj, dict):
+                    pair_terms.update(str(t).strip() for t in (entry_obj.get("consistent_terms") or ()) if str(t or "").strip())
+            dup_unreferenced = (
+                render_scope is not None
+                and not (pair_terms & render_scope[0])
+                and not any(term in text for term in pair_terms for text in render_scope[1])
+            )
+            issues.append(_issue(
+                "duplicate_canonical_asset_id",
+                "advisory" if dup_unreferenced else "hard",
+                f"资产库存在重复 canonical asset_id={aid!r}：{prev} 与 {p_name}，禁止静默混用",
+                asset_name=str(p_name),
+                field=f"props_bank.{p_name}.asset_id",
+                evidence=f"{aid}:{prev}|{p_name}",
+            ))
+        else:
+            seen_prop_asset_ids[aid] = str(p_name)
+
+    def _affected_shots_for_spec(spec_obj: AssetPhysicalSpec) -> list[int]:
+        out_ids: list[int] = []
+        for sh in shots_list:
+            s_idx = sh.get("index")
+            if s_idx is None:
+                continue
+            blob = " ".join(
+                str(sh.get(k) or "") for k in ("location", "scene", "prompt", "ff_desc", "lf_desc", "motion_desc")
+            )
+            if _shot_mentions_asset(sh, blob, spec_obj):
+                out_ids.append(int(s_idx))
+        return out_ids
+
     for obj_name, obj_data in scene_objects.items():
         if not isinstance(obj_data, dict):
             continue
@@ -239,35 +292,66 @@ def check_script_asset_scale_consistency(
                 matched_prop = p_data
                 matched_prop_name = p_name
                 break
-        specs[obj_name] = project_asset_physical_spec(
-            obj_name,
-            obj=obj_data,
-            prop=matched_prop,
-            space=space_by_obj.get(obj_name),
-        )
-        # Compare independently declared dimensions before merging. Otherwise the
-        # scene-object dimension wins and silently hides a known bank contradiction.
+        declared = project_asset_physical_spec(obj_name, obj=obj_data, space=space_by_obj.get(obj_name))
         if matched_prop is not None:
-            declared = project_asset_physical_spec(obj_name, obj=obj_data, space=space_by_obj.get(obj_name))
             bank_spec = project_asset_physical_spec(matched_prop_name, prop=matched_prop)
+            conflict = detect_scale_conflict(declared, bank_spec)
+            if conflict["has_conflict"]:
+                # Preserve declared geometry intact (never back-fill missing dims like height_m from conflicting bank)
+                specs[obj_name] = declared
+            else:
+                specs[obj_name] = project_asset_physical_spec(
+                    obj_name,
+                    obj=obj_data,
+                    prop=matched_prop,
+                    space=space_by_obj.get(obj_name),
+                )
             terms = {term for term in obj_terms | set(specs[obj_name].identity.aliases)
-                     | {matched_prop_name} if isinstance(term, str) and term.strip()}
+                     | set(bank_spec.identity.aliases) | {matched_prop_name}
+                     if isinstance(term, str) and term.strip()}
             unreferenced = (render_scope is not None and obj_name not in render_scope[0]
                             and not any(term in text for term in terms for text in render_scope[1]))
+            affected_shots = _affected_shots_for_spec(specs[obj_name])
+            if conflict["has_conflict"]:
+                adjudication = adjudicate_scale_conflict(declared, bank_spec, decision="unadjudicated")
+                adjudication.update({
+                    "asset_name": obj_name,
+                    "candidate_asset_name": matched_prop_name,
+                    "affected_shot_ids": affected_shots,
+                    "unreferenced_in_scope": unreferenced,
+                })
+                scale_adjudications.append(adjudication)
             for dimension in ("length_m", "width_m", "height_m", "diameter_m"):
                 a_dim, b_dim = getattr(declared.intrinsic, dimension), getattr(bank_spec.intrinsic, dimension)
                 if a_dim is None or b_dim is None:
                     continue
                 difference = abs(a_dim - b_dim)
                 if difference > 0.05 and difference / max(a_dim, b_dim, 1e-6) > 0.15:
-                    issues.append(_issue(
+                    item = _issue(
                         "asset_bank_dim_conflict", "advisory" if unreferenced else "hard",
                         f"已登记资产 {matched_prop_name} 的 {dimension}={b_dim:g}m 与当前场景物件 {obj_name}={a_dim:g}m 不一致；"
                         + ("当前消费范围未绑定或提及该资产，后续使用须先核验。" if unreferenced
                            else "须核验或选择兼容参考，不得静默合并。"),
                         asset_name=obj_name, field=f"scene_objects.{obj_name}.{dimension}",
                         evidence=f"{matched_prop_name}:{dimension}:{b_dim:g}->{a_dim:g}",
-                    ))
+                    )
+                    item["affected_shot_ids"] = list(affected_shots)
+                    item["auto_selected"] = False
+                    item["missing_dims_preserved_none"] = True
+                    issues.append(item)
+            if not any(it["code"] == "asset_bank_dim_conflict" and it["asset_name"] == obj_name for it in issues):
+                for anom in conflict["anomalies"]:
+                    item = _issue(
+                        "asset_bank_dim_conflict", "advisory" if unreferenced else "hard",
+                        f"已登记资产 {matched_prop_name} 与当前场景物件 {obj_name} 存在比例/单位冲突（{anom}），禁止自动择一。",
+                        asset_name=obj_name, field=f"scene_objects.{obj_name}",
+                        evidence=f"{matched_prop_name}:{anom}",
+                    )
+                    item["affected_shot_ids"] = list(affected_shots)
+                    item["auto_selected"] = False
+                    issues.append(item)
+        else:
+            specs[obj_name] = declared
 
     for p_name, p_data in props_map.items():
         if not isinstance(p_data, dict):
@@ -432,6 +516,7 @@ def check_script_asset_scale_consistency(
         "hard_issues": hard_issues,
         "advisories": advisories,
         "issues": issues,
+        "scale_adjudications": scale_adjudications,
     }
 
 

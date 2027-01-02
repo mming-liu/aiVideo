@@ -1318,3 +1318,30 @@ def describe_kf_consuming_sources(sources: dict | None) -> str:
     if "per_shot_reference" in labels:
         parts.append("逐镜策略 reference（Step02a 验收/`--verify-policies`）")
     return "；".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# WP1 / WP3：三层身份分离（叙事镜头 / 视觉段 / 渲染 clip）与空间连续性合同
+# ---------------------------------------------------------------------------
+from shared.visual_segment_contract import (  # noqa: E402, F401
+    CONTINUITY_CLASSES,
+    CONTINUITY_CROSS_REGION,
+    CONTINUITY_HARD_CUT,
+    CONTINUITY_INSUFFICIENT,
+    CONTINUITY_SAME_REGION,
+    DERIVATION_VERSION,
+    STRATEGY_BLOCKED,
+    STRATEGY_CONTINUOUS_SPLIT,
+    STRATEGY_DIRECT,
+    STRATEGY_HARD_CUT_SEGMENT,
+    STRATEGY_OVERSAMPLE_TRIM,
+    STRATEGY_STATIC_HOLD,
+    VISUAL_SEGMENT_SCHEMA,
+    assert_narrative_shot_admissible,
+    build_script_clip_adaptation_plan,
+    derive_script_visual_segments,
+    derive_visual_segments,
+    intersect_parent_voice_windows,
+    plan_render_clips_for_segment,
+    quantize_segment_frames_cumulative,
+)

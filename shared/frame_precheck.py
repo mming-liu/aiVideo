@@ -156,7 +156,24 @@ def difference(ff_path, lf_path) -> dict:
     }
 
 
-def precheck_pair(ff_path, lf_path) -> dict:
+def precheck_deliverable_aspect(
+    path,
+    *,
+    artifact_kind: str = "shot_frame",
+    delivery_ratio: str = "9:16",
+    tolerance: float = 0.05,
+) -> dict:
+    """Validate an image artifact's actual pixel dimensions under the tiered aspect contract (#47)."""
+    from shared.aspect_contract import check_image_file_aspect
+    return check_image_file_aspect(
+        path,
+        artifact_kind=artifact_kind,
+        delivery_ratio=delivery_ratio,
+        tolerance=tolerance,
+    )
+
+
+def precheck_pair(ff_path, lf_path, *, expected_ratio: str | None = None) -> dict:
     """首尾帧预检：返回 `{verdict, code, problems, warnings, ff, lf, difference}`."""
     problems: list[dict] = []
     warnings: list[dict] = []
@@ -169,6 +186,23 @@ def precheck_pair(ff_path, lf_path) -> dict:
         elif item.get("error"):
             problems.append({"code": f"{label}_unreadable",
                              "message": f"{label}帧不可读: {item['error']}"})
+    if not problems and expected_ratio:
+        from shared.aspect_contract import check_artifact_aspect
+        for label, kind, item in (("ff", "first_frame", ff), ("lf", "last_frame", lf)):
+            aspect = check_artifact_aspect(
+                item.get("width"),
+                item.get("height"),
+                artifact_kind=kind,
+                delivery_ratio=expected_ratio,
+            )
+            if not aspect.get("ok"):
+                problems.append({
+                    "code": f"{label}_deliverable_aspect_mismatch",
+                    "action": aspect.get("action", "regenerate"),
+                    "allow_silent_crop_or_stretch": False,
+                    "message": aspect.get("message", "deliverable aspect mismatch"),
+                    "aspect": aspect,
+                })
     diff = {}
     correlation: dict = {}
     if not problems:
@@ -233,7 +267,7 @@ def precheck_pair(ff_path, lf_path) -> dict:
     }
 
 
-def precheck_shot(shot: dict, frame_paths) -> dict:
+def precheck_shot(shot: dict, frame_paths, *, expected_ratio: str | None = None) -> dict:
     """按镜头预检（从 `frame_paths` 里按文件名认 ff/lf；不猜位置）."""
     ff_path = lf_path = None
     for raw in frame_paths or ():
@@ -242,7 +276,7 @@ def precheck_shot(shot: dict, frame_paths) -> dict:
             ff_path = raw
         elif name == "last_frame.png" or name.endswith("_lf.png"):
             lf_path = raw
-    result = precheck_pair(ff_path, lf_path)
+    result = precheck_pair(ff_path, lf_path, expected_ratio=expected_ratio)
     result["shot_index"] = shot.get("index") if isinstance(shot, dict) else None
     result["script_revision"] = str((shot or {}).get("script_revision") or "")
     result["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")

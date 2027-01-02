@@ -1087,6 +1087,44 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                           "needed_change": "改台词/拆镜，或按推荐时长重排 step01（不截字）"})
             entries.append(entry)
             continue
+        # WP1/WP3：视觉分段与空间连续性预检——非连续多地点硬切或连续性证据不足的镜头，
+        # 不得作为单次连续运镜直接提交，必须在 plan 阶段显式路由到视觉分段 / 阻断。
+        from shared.visual_segment_contract import (
+            CONTINUITY_HARD_CUT as _CONT_HARD_CUT,
+            CONTINUITY_INSUFFICIENT as _CONT_INSUFF,
+            derive_visual_segments as _derive_vsegs,
+        )
+        _vseg_info = _derive_vsegs(
+            shot,
+            spatial_contract=script.get("spatial_contract") if isinstance(script, dict) else None,
+            parent_script_revision=str(script.get("script_revision") or ""),
+            media_policy=_shot_policy,
+        )
+        entry["visual_segments"] = _vseg_info
+        if _vseg_info["continuity_class"] == _CONT_INSUFF:
+            entry.update({
+                "verdict": "blocked",
+                "code": "spatial_continuity_insufficient",
+                "field_path": f"shots[{idx}].spatial_transitions",
+                "message": str(_vseg_info.get("block_reason") or "空间连续性或切点证据不足，阻断生成"),
+                "needed_change": "补充可信动作段切点或连续移动依据后再规划",
+            })
+            entries.append(entry)
+            continue
+        if _vseg_info["continuity_class"] == _CONT_HARD_CUT and len(_vseg_info["segments"]) > 1:
+            entry.update({
+                "verdict": "blocked",
+                "code": "requires_visual_segment_clips",
+                "field_path": f"shots[{idx}].visual_segments",
+                "message": (
+                    f"[Shot {idx}] 含 {len(_vseg_info['segments'])} 个非连续硬切视觉段，"
+                    "禁止合并为单次连续运镜请求；请按派生视觉段逐段规划与补齐边界帧"
+                ),
+                "missing_boundary_frames": list(_vseg_info.get("missing_boundary_frames") or ()),
+                "needed_change": "按 visual_segments 逐段生成边界帧并独立规划渲染 clip",
+            })
+            entries.append(entry)
+            continue
         if mode == "image":
             dd = shots_dir / str(idx)
             try:

@@ -58,6 +58,11 @@ from shared.config import DURATION_MIN_SEC as _DURATION_MIN_SEC
 MIN_TOTAL_SHOTS_DURATION = float(_DURATION_MIN_SEC)
 
 
+def narrative_shot_cap() -> float:
+    """Step01 叙事单镜上限（固定 15.0s，与下游渲染模型能力解耦声明，WP3 §1）."""
+    return float(MAX_SHOT_DURATION)
+
+
 def active_shot_cap() -> float:
     """**生效单镜上限** = `min(视频模型能力, 项目 MAX_SHOT_DURATION)`——全仓唯一源.
 

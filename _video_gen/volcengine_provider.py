@@ -39,8 +39,8 @@ from .service import VideoGenerationService
 from .config import config
 from shared.model_caps import (
     _model_prompt_cap,
-    clamp_duration,
     get_seedance_cap,
+    require_duration_within_cap,
     resolve_resolution,
 )
 from shared.config import (
@@ -642,7 +642,11 @@ class VolcengineVideoService(VideoGenerationService):
         parameters: dict = {
             "resolution": resolve_resolution(req.size, cap, VOLCENGINE_VIDEO_RESOLUTION),
             "ratio": _resolve_ratio(req, cap, is_first_last_frames),
-            "duration": clamp_duration(VOLCENGINE_VIDEO_DURATION or req.duration, cap),
+            "duration": require_duration_within_cap(
+                VOLCENGINE_VIDEO_DURATION or req.duration,
+                cap,
+                allow_oversample_min=bool(getattr(req, "allow_oversample_trim", False)),
+            ),
             "watermark": False,
         }
         if cap.supports_generate_audio:

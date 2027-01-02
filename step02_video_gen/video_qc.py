@@ -87,7 +87,87 @@ _CONTACT_SHEET_ISSUE_CODES = {
     "subject_presence": "video_subject_inconsistent",
     "prop_vehicle_morph": "video_prop_morph",
     "text_watermark": "video_watermark",
+    "subject_motion": "camera_motion_only_static_subject",
 }
+
+SUBJECT_MOTION_FAILURE_CAMERA_ONLY = "camera_motion_only_static_subject"
+SUBJECT_MOTION_FAILURE_MISSING = "subject_motion_missing"
+
+
+def evaluate_subject_motion_qc(
+    motion_observation: dict | None,
+    *,
+    scripted_motion_spec: dict | None = None,
+) -> dict:
+    """Evaluate subject motion separately from camera motion (Distilled Rule #48).
+
+    A clip passes motion QC only when the scripted subject itself moves or
+    changes state (displacement, action, or environmental response such as
+    wake/ripple/sway). Camera pan/zoom/tilt/drift alone over a static subject
+    fails with ``code="camera_motion_only_static_subject"``.
+    """
+    obs = motion_observation if isinstance(motion_observation, dict) else {}
+    spec = scripted_motion_spec if isinstance(scripted_motion_spec, dict) else {}
+    requires_subject_motion = bool(spec.get("requires_subject_motion", True))
+    subject_moved = obs.get("subject_motion_detected")
+    camera_moved = obs.get("camera_motion_detected")
+    env_response = obs.get("environmental_response_detected")
+    subject_effective = bool(subject_moved) or bool(env_response)
+
+    if not requires_subject_motion:
+        return {
+            "passed": True,
+            "code": "ok_static_hold",
+            "subject_motion_detected": bool(subject_moved),
+            "camera_motion_detected": bool(camera_moved),
+            "environmental_response_detected": bool(env_response),
+            "requires_subject_motion": False,
+            "message": "scripted static hold: subject motion not required",
+        }
+    if subject_moved is None and env_response is None:
+        return {
+            "passed": False,
+            "code": "subject_motion_unmeasured",
+            "subject_motion_detected": None,
+            "camera_motion_detected": camera_moved,
+            "environmental_response_detected": None,
+            "requires_subject_motion": True,
+            "message": "subject motion observation missing (cannot treat camera motion as pass)",
+        }
+    if subject_effective:
+        return {
+            "passed": True,
+            "code": "ok",
+            "subject_motion_detected": bool(subject_moved),
+            "camera_motion_detected": bool(camera_moved),
+            "environmental_response_detected": bool(env_response),
+            "requires_subject_motion": True,
+            "message": "scripted subject motion verified",
+        }
+    if camera_moved:
+        return {
+            "passed": False,
+            "code": SUBJECT_MOTION_FAILURE_CAMERA_ONLY,
+            "action": "regenerate",
+            "subject_motion_detected": False,
+            "camera_motion_detected": True,
+            "environmental_response_detected": False,
+            "requires_subject_motion": True,
+            "message": (
+                "camera motion detected over static subject: camera pan/zoom/drift "
+                "does not satisfy scripted subject motion"
+            ),
+        }
+    return {
+        "passed": False,
+        "code": SUBJECT_MOTION_FAILURE_MISSING,
+        "action": "regenerate",
+        "subject_motion_detected": False,
+        "camera_motion_detected": False,
+        "environmental_response_detected": False,
+        "requires_subject_motion": True,
+        "message": "no subject motion or environmental response detected",
+    }
 
 #: contact_sheet 单格尺寸/样式（纯本地 Pillow；长边总宽受最大列宽约束）。
 _CONTACT_SHEET_CELL_H = 240
@@ -280,7 +360,8 @@ def _frame_similarity_at(video_path: Path, ref_frame_path: Path, *,
 
 def probe_video_media(video_path: Path, *, expected_duration: float | None = None,
                       first_frame_path: Path | None = None,
-                      last_frame_path: Path | None = None) -> "MediaProbeResult":
+                      last_frame_path: Path | None = None,
+                      expected_ratio: str | None = None) -> "MediaProbeResult":
     """0 元硬探针：解码/时长/分辨率/黑场/静帧/首帧偏离/末帧到达（**不调用任何模型**）.
 
     ``first_frame_path`` 给定时核对视频首帧与输入 first_frame 的结构相关（既有行为）；
@@ -334,6 +415,27 @@ def probe_video_media(video_path: Path, *, expected_duration: float | None = Non
         "height": video_stream.get("height") if video_stream else None,
         "fps": video_stream.get("r_frame_rate") if video_stream else None,
     })
+    _delivery_ratio = expected_ratio or os.getenv("VIDEO_DELIVERABLE_ASPECT", "").strip()
+    if _delivery_ratio and video_stream is not None:
+        from shared.aspect_contract import check_artifact_aspect
+        aspect_res = check_artifact_aspect(
+            video_stream.get("width"),
+            video_stream.get("height"),
+            artifact_kind="video_clip",
+            delivery_ratio=_delivery_ratio,
+        )
+        metrics["deliverable_aspect"] = aspect_res
+        if not aspect_res.get("ok"):
+            issues.append({
+                "code": "media_deliverable_aspect_mismatch",
+                "kind": "contract",
+                "severity": "critical",
+                "action": "regenerate",
+                "allow_silent_crop_or_stretch": False,
+                "message": str(aspect_res.get("message") or "deliverable video aspect mismatch"),
+                "evidence": aspect_res,
+                "time_range": None,
+            })
     if expected_duration and duration:
         dev = abs(duration - float(expected_duration))
         metrics["duration_dev_sec"] = round(dev, 4)
@@ -969,7 +1071,8 @@ def build_contact_sheet_prompt(shot: dict | None = None,
                                characters: list | None = None, *,
                                has_first_ref: bool = False,
                                has_last_ref: bool = False,
-                               ratios=CONTACT_SHEET_RATIOS) -> str:
+                               ratios=CONTACT_SHEET_RATIOS,
+                               include_subject_motion: bool = False) -> str:
     """构造 contact_sheet 单次 VLM 检查的提示词（内容无关性：名单/文字来自输入）.
 
     与 legacy ``maybe_qc_sync`` 的逐帧 prompt 不同：这里要求模型**横向对比**
@@ -1022,6 +1125,21 @@ def build_contact_sheet_prompt(shot: dict | None = None,
             "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字"
             "（场景自然门匾/招牌/灯笼等环境自带文字不算；短小器物铭文不算）。",
         ]
+    _extra_lines = []
+    if include_subject_motion:
+        _extra_lines.append(
+            "5. subject_motion：严格区分主体运动与镜头运镜——检查脚本主体本身是否发生"
+            "位移/动作/姿态变化或环境响应（如水波、衣摆、推进位移）；若仅镜头推拉摇移而主体静止，"
+            "则判 pass=false。"
+        )
+    _json_template = (
+        '{"first_last_continuity": {"pass": true, "reason": ""}, '
+        '"subject_presence": {"pass": true, "reason": ""}, '
+        '"prop_vehicle_morph": {"pass": true, "reason": ""}, '
+        '"text_watermark": {"pass": true, "reason": ""}'
+        + (', "subject_motion": {"pass": true, "reason": ""}' if include_subject_motion else "")
+        + "}"
+    )
     return "\n".join([
         "你是视频质检员。这是一张由同一段视频抽帧拼成的 2×3 网格对比图，"
         "每格顶部有标签：%s；%s。" % (time_points, ref_line),
@@ -1030,17 +1148,15 @@ def build_contact_sheet_prompt(shot: dict | None = None,
         "文字策略：%s" % allowed_line,
         _check_scope_line,
         *_check_lines,
+        *_extra_lines,
         "只输出严格 JSON（不要解释、不要 markdown 代码块）：",
-        '{"first_last_continuity": {"pass": true, "reason": ""}, '
-        '"subject_presence": {"pass": true, "reason": ""}, '
-        '"prop_vehicle_morph": {"pass": true, "reason": ""}, '
-        '"text_watermark": {"pass": true, "reason": ""}}',
+        _json_template,
         "任一检查不通过时 pass=false，并在 reason 用一句中文说明看到的具体问题。",
     ])
 
 
-def parse_contact_sheet_verdict(text: str) -> dict:
-    """严格解析 contact_sheet 的 4 项 JSON 裁决.
+def parse_contact_sheet_verdict(text: str, *, require_subject_motion: bool = False) -> dict:
+    """严格解析 contact_sheet 的 4 项（或含 subject_motion 的 5 项）JSON 裁决.
 
     任何缺失检查项、``pass`` 非布尔、无 JSON/非法 JSON、空响应都抛
     :class:`ValueError`——调用方据此记 unverified（**绝不把解析失败当成通过**）。
@@ -1059,7 +1175,10 @@ def parse_contact_sheet_verdict(text: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("JSON 顶层不是对象")
     verdict: dict = {}
-    for item, _label in _CONTACT_SHEET_CHECK_ITEMS:
+    items = list(_CONTACT_SHEET_CHECK_ITEMS)
+    if require_subject_motion or "subject_motion" in data:
+        items.append(("subject_motion", "主体未发生脚本要求运动（仅镜头运镜）"))
+    for item, _label in items:
         entry = data.get(item)
         if not isinstance(entry, dict):
             raise ValueError("缺少检查项 %s" % item)
@@ -1177,7 +1296,10 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
                                  coverage=dict(coverage),
                                  reason="VLM 结果不可解析（未验证）: %s" % exc)
         issues = []
-        for item, label in _CONTACT_SHEET_CHECK_ITEMS:
+        check_items = list(_CONTACT_SHEET_CHECK_ITEMS)
+        if "subject_motion" in verdict:
+            check_items.append(("subject_motion", "主体未发生脚本要求运动（仅镜头运镜）"))
+        for item, label in check_items:
             entry = verdict[item]
             if entry["pass"]:
                 continue

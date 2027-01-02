@@ -399,12 +399,39 @@ def project_asset_physical_spec(
         canonical_name, category_raw=category_raw, subtype=subtype, appearance=appearance
     )
 
-    # 1. 优先结构化尺寸；缺失时保守从 appearance/subtype/structure 解析明确带单位数值
-    text_dims = _extract_dims_from_text(f"{subtype} {structure} {appearance}")
-    length_m = _parse_positive_float(obj.get("length_m")) or _parse_positive_float(prop.get("length_m")) or text_dims["length_m"]
-    width_m = _parse_positive_float(obj.get("width_m")) or _parse_positive_float(prop.get("width_m")) or text_dims["width_m"]
-    height_m = _parse_positive_float(obj.get("height_m")) or _parse_positive_float(prop.get("height_m")) or text_dims["height_m"]
-    diameter_m = _parse_positive_float(obj.get("diameter_m")) or _parse_positive_float(prop.get("diameter_m")) or text_dims["diameter_m"]
+    # 1. 优先结构化尺寸；缺失时保守从 appearance/subtype/structure 解析明确带单位数值。
+    #    WP2 §1 硬约束：当冻结 obj 与候选 prop 同时声明了尺寸且存在明显冲突（偏差>15% 且 >0.05m）
+    #    时，禁止把冲突候选的缺失维度（如 height_m）静默合并进冻结规格，保持 None 待裁决。
+    obj_dims = {
+        "length_m": _parse_positive_float(obj.get("length_m")),
+        "width_m": _parse_positive_float(obj.get("width_m")),
+        "height_m": _parse_positive_float(obj.get("height_m")),
+        "diameter_m": _parse_positive_float(obj.get("diameter_m")),
+    }
+    prop_text_dims = _extract_dims_from_text(appearance)
+    obj_text_dims = _extract_dims_from_text(f"{subtype} {structure}")
+    prop_dims = {
+        k: _parse_positive_float(prop.get(k)) or prop_text_dims[k]
+        for k in ("length_m", "width_m", "height_m", "diameter_m")
+    }
+    _dims_conflict = False
+    for k in ("length_m", "width_m", "height_m", "diameter_m"):
+        a, b = obj_dims[k], prop_dims[k]
+        if a is not None and b is not None:
+            diff = abs(a - b)
+            if diff > 0.05 and diff / max(a, b, 1e-6) > 0.15:
+                _dims_conflict = True
+                break
+    if _dims_conflict:
+        length_m = obj_dims["length_m"] or obj_text_dims["length_m"]
+        width_m = obj_dims["width_m"] or obj_text_dims["width_m"]
+        height_m = obj_dims["height_m"] or obj_text_dims["height_m"]
+        diameter_m = obj_dims["diameter_m"] or obj_text_dims["diameter_m"]
+    else:
+        length_m = obj_dims["length_m"] or prop_dims["length_m"] or obj_text_dims["length_m"]
+        width_m = obj_dims["width_m"] or prop_dims["width_m"] or obj_text_dims["width_m"]
+        height_m = obj_dims["height_m"] or prop_dims["height_m"] or obj_text_dims["height_m"]
+        diameter_m = obj_dims["diameter_m"] or prop_dims["diameter_m"] or obj_text_dims["diameter_m"]
 
     # 2. 固有形制与结构组成（仅提取结构化特征词，忽略无关文学修饰文案）
     intrinsic_text = f"{canonical_name} {subtype} {structure} {appearance}"
@@ -460,3 +487,145 @@ def format_scale_reference_hint(spec: AssetPhysicalSpec) -> str:
     anchors = "、".join(spec.scale_reference.primary_anchors)
     checks = "与".join(spec.scale_reference.check_aspects)
     return f"按{anchors}比例校准{checks}"
+
+
+def detect_scale_conflict(
+    declared: AssetPhysicalSpec,
+    candidate: AssetPhysicalSpec,
+    *,
+    rel_tol: float = 0.15,
+    abs_tol: float = 0.05,
+) -> dict[str, Any]:
+    """Compare frozen declared scale vs candidate asset scale without auto-picking.
+
+    Detects:
+    - per-dimension divergence (> abs_tol and > rel_tol),
+    - length/width aspect-ratio divergence or swap (e.g. L/W vs W/L),
+    - unit-scale errors (e.g. ~10x or ~100x magnitude mismatch),
+    - missing dimensions in declared spec (explicitly NOT back-filled from candidate).
+    """
+    mismatches: list[dict[str, Any]] = []
+    missing_in_declared: list[str] = []
+    anomalies: list[str] = []
+    for dim in ("length_m", "width_m", "height_m", "diameter_m"):
+        a = getattr(declared.intrinsic, dim)
+        b = getattr(candidate.intrinsic, dim)
+        if a is None and b is not None:
+            missing_in_declared.append(dim)
+            continue
+        if a is None or b is None:
+            continue
+        diff = abs(a - b)
+        ratio = max(a, b) / max(min(a, b), 1e-6)
+        if ratio >= 8.0:
+            anomalies.append(f"unit_scale_mismatch:{dim}")
+        if diff > abs_tol and diff / max(a, b, 1e-6) > rel_tol:
+            mismatches.append({
+                "dimension": dim,
+                "declared_m": a,
+                "candidate_m": b,
+                "diff_m": round(diff, 4),
+                "rel_diff": round(diff / max(a, b, 1e-6), 4),
+            })
+
+    # Length/width swap & aspect-ratio divergence check
+    dl, dw = declared.intrinsic.length_m, declared.intrinsic.width_m
+    cl, cw = candidate.intrinsic.length_m, candidate.intrinsic.width_m
+    if dl and dw and cl and cw:
+        if abs(dl - cw) <= max(abs_tol, dl * 0.08) and abs(dw - cl) <= max(abs_tol, dw * 0.08) and abs(dl - dw) > abs_tol:
+            anomalies.append("length_width_swapped")
+        r_decl = dl / dw
+        r_cand = cl / cw
+        aspect_diff = abs(r_decl - r_cand) / max(r_decl, r_cand, 1e-6)
+        if aspect_diff > 0.20:
+            anomalies.append(f"aspect_ratio_divergence:{r_decl:.2f}_vs_{r_cand:.2f}")
+
+    return {
+        "has_conflict": bool(mismatches or anomalies),
+        "mismatches": mismatches,
+        "anomalies": anomalies,
+        "missing_in_declared": missing_in_declared,
+        "auto_selected": False,
+        "missing_dims_preserved_none": True,
+    }
+
+
+def adjudicate_scale_conflict(
+    declared: AssetPhysicalSpec,
+    candidate: AssetPhysicalSpec,
+    *,
+    decision: str = "unadjudicated",
+    capacity_min: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Adjudicate a scale conflict across the 3 WP2 §1 branches (never auto-picks).
+
+    Branches:
+    - ``confirm_frozen_authoritative``: keep frozen declared spec as authoritative
+      (missing dims remain None), mark candidate incompatible_scale, preserve raw candidate.
+    - ``revise_to_candidate``: require an independent scale revision & full re-verification
+      (capacity, frame_layouts, references, affected_shots); never silently mutate frozen geometry.
+    - ``unadjudicated`` (default): isolate & block ONLY affected asset/shots/frames,
+      allowing unrelated verified frames to proceed offline.
+    """
+    conflict = detect_scale_conflict(declared, candidate)
+    capacity_issues: list[str] = []
+    if isinstance(capacity_min, dict):
+        for dim_key, min_val in capacity_min.items():
+            val = getattr(declared.intrinsic, dim_key, None)
+            if val is not None and val < float(min_val) - 1e-6:
+                capacity_issues.append(f"declared_{dim_key}_{val:g}_below_capacity_min_{float(min_val):g}")
+
+    if not conflict["has_conflict"]:
+        return {
+            "status": "compatible",
+            "decision": "compatible",
+            "authoritative_spec_digest": declared.spec_digest,
+            "candidate_compatible": True,
+            "raw_candidate_preserved": True,
+            "requires_independent_scale_revision": False,
+            "block_affected_only": False,
+            "conflict": conflict,
+            "capacity_issues": capacity_issues,
+        }
+
+    norm = str(decision or "unadjudicated").strip().lower()
+    if norm == "confirm_frozen_authoritative":
+        return {
+            "status": "candidate_incompatible_frozen_authoritative",
+            "decision": norm,
+            "authoritative_spec_digest": declared.spec_digest,
+            "candidate_compatible": False,
+            "candidate_compatibility_status": "incompatible_scale",
+            "raw_candidate_preserved": True,
+            "requires_independent_scale_revision": False,
+            "block_affected_only": True,
+            "conflict": conflict,
+            "capacity_issues": capacity_issues,
+        }
+    if norm == "revise_to_candidate":
+        return {
+            "status": "requires_independent_scale_revision",
+            "decision": norm,
+            "authoritative_spec_digest": declared.spec_digest,
+            "proposed_candidate_spec_digest": candidate.spec_digest,
+            "candidate_compatible": False,
+            "candidate_compatibility_status": "pending_scale_revision",
+            "raw_candidate_preserved": True,
+            "requires_independent_scale_revision": True,
+            "reverify_required": ["capacity", "frame_layouts", "references", "affected_shots"],
+            "block_affected_only": True,
+            "conflict": conflict,
+            "capacity_issues": capacity_issues,
+        }
+    return {
+        "status": "unadjudicated_conflict",
+        "decision": "unadjudicated",
+        "authoritative_spec_digest": declared.spec_digest,
+        "candidate_compatible": False,
+        "candidate_compatibility_status": "incompatible_scale",
+        "raw_candidate_preserved": True,
+        "requires_independent_scale_revision": False,
+        "block_affected_only": True,
+        "conflict": conflict,
+        "capacity_issues": capacity_issues,
+    }

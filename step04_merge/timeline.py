@@ -1222,11 +1222,155 @@ def resolve_merge_candidates(video_manifest, audio_manifest=None, *, script_revi
                            narration_identity=narration_identity, resolved=resolved)
 
 
+def reconstruct_parent_timeline_from_clips(
+    parent_shots: list[dict],
+    render_clips: list[dict],
+    *,
+    fps: int = MERGE_FPS,
+    parent_audio_tracks: list[dict] | None = None,
+) -> dict:
+    """WP3 §4: Reconstruct exact parent narrative timeline from derived render clips.
+
+    Enforces:
+    - Every parent narrative shot is covered continuously from ``0`` to ``duration_ms``
+      with ZERO overlaps and ZERO gaps;
+    - Frame quantization uses cumulative boundaries across segments so FPS rounding
+      never accumulates drift;
+    - Parent continuous audio tracks (e.g., narration spanning multi-segment clips)
+      bind ONCE per ``(parent_shot_index, voice_ref)`` on the parent window; duplicate
+      per-segment synthesis of the same ``voice_ref`` raises ``TimelineError``;
+    - Restored total duration matches sum of frozen parent shots.
+    """
+    from shared.visual_segment_contract import quantize_segment_frames_cumulative
+
+    if fps <= 0:
+        raise TimelineError("invalid_fps", f"fps must be positive, got {fps!r}")
+    clips_by_shot: dict[int, list[dict]] = {}
+    seen_clip_ids: set[str] = set()
+    for clip in render_clips or ():
+        if not isinstance(clip, dict):
+            continue
+        cid = str(clip.get("render_clip_id") or "")
+        if cid:
+            if cid in seen_clip_ids:
+                raise TimelineError("duplicate_render_clip_id", f"重复 render_clip_id: {cid}")
+            seen_clip_ids.add(cid)
+        p_idx = clip.get("parent_shot_index")
+        if p_idx is None:
+            raise TimelineError("clip_missing_parent_shot", "派生 clip 缺少 parent_shot_index")
+        clips_by_shot.setdefault(int(p_idx), []).append(clip)
+
+    reconstructed_shots: list[dict] = []
+    timeline_cursor_ms = 0
+    total_frames = 0
+    parent_windows_by_shot: dict[int, tuple[int, int]] = {}
+
+    for pos, shot in enumerate(parent_shots or ()):
+        if not isinstance(shot, dict):
+            continue
+        s_idx = int(shot.get("index", pos + 1))
+        dur_ms = int(round(float(shot.get("duration_sec") or shot.get("duration") or 0.0) * 1000.0))
+        if dur_ms <= 0:
+            raise TimelineError("invalid_parent_duration", f"父镜 {s_idx} 时长非法: {dur_ms}ms")
+        s_clips = sorted(
+            clips_by_shot.get(s_idx, ()),
+            key=lambda c: (int(c.get("rel_start_ms", 0)), int(c.get("rel_end_ms", 0))),
+        )
+        if not s_clips:
+            raise TimelineError("parent_shot_missing_clips", f"父镜 {s_idx} 缺少任何渲染 clip")
+
+        cursor = 0
+        for c in s_clips:
+            cs = int(c.get("rel_start_ms", -1))
+            ce = int(c.get("rel_end_ms", -1))
+            if ce <= cs:
+                raise TimelineError("invalid_clip_span", f"父镜 {s_idx} 存在非法 clip 区间 {cs}..{ce}")
+            if cs < cursor - 1:
+                raise TimelineError("clip_overlap", f"父镜 {s_idx} 存在 clip 重叠: {cs} < {cursor}")
+            if cs > cursor + 1:
+                raise TimelineError("clip_gap", f"父镜 {s_idx} 存在 clip 缺口: {cursor}..{cs}")
+            cursor = ce
+        if abs(cursor - dur_ms) > 5:
+            raise TimelineError(
+                "parent_shot_coverage_mismatch",
+                f"父镜 {s_idx} clip 覆盖终值 {cursor}ms ≠ 父镜时长 {dur_ms}ms",
+            )
+
+        q_list = quantize_segment_frames_cumulative([int(c["rel_end_ms"]) - int(c["rel_start_ms"]) for c in s_clips], fps=fps)
+        shot_frames = sum(q["frames"] for q in q_list)
+        expected_shot_frames = int(round((dur_ms * fps) / 1000.0))
+        if abs(shot_frames - expected_shot_frames) > 1:
+            raise TimelineError(
+                "fps_cumulative_drift",
+                f"父镜 {s_idx} 累计量化帧数 {shot_frames} 与目标 {expected_shot_frames} 漂移超过 1 帧",
+            )
+        parent_start = timeline_cursor_ms
+        parent_end = timeline_cursor_ms + dur_ms
+        parent_windows_by_shot[s_idx] = (parent_start, parent_end)
+        reconstructed_shots.append({
+            "shot_index": s_idx,
+            "start_ms": parent_start,
+            "end_ms": parent_end,
+            "duration_ms": dur_ms,
+            "clip_count": len(s_clips),
+            "frames": shot_frames,
+            "clip_ids": [c.get("render_clip_id") for c in s_clips],
+        })
+        timeline_cursor_ms = parent_end
+        total_frames += shot_frames
+
+    # Validate continuous parent audio tracks (no duplicate per-segment synthesis)
+    placed_audio: list[dict] = []
+    seen_voice_keys: set[tuple[int, str]] = set()
+    for tr in parent_audio_tracks or ():
+        if not isinstance(tr, dict):
+            continue
+        p_idx = int(tr.get("parent_shot_index", -1))
+        vref = str(tr.get("voice_ref") or "").strip()
+        if p_idx not in parent_windows_by_shot:
+            raise TimelineError("audio_unknown_parent_shot", f"音轨指向未知父镜 {p_idx}")
+        if vref:
+            key = (p_idx, vref)
+            if key in seen_voice_keys:
+                raise TimelineError(
+                    "duplicate_segment_audio_track",
+                    f"父镜 {p_idx} 的声音 {vref!r} 被重复合成/挂轨，禁止按视觉段重复配音",
+                )
+            seen_voice_keys.add(key)
+        p_start, p_end = parent_windows_by_shot[p_idx]
+        rel_s = int(tr.get("start_ms", 0))
+        rel_e = int(tr.get("end_ms", p_end - p_start))
+        if rel_s < 0 or rel_e <= rel_s or rel_e > (p_end - p_start) + 5:
+            raise TimelineError(
+                "audio_window_out_of_parent_shot",
+                f"父镜 {p_idx} 音轨 {vref!r} 窗口 {rel_s}..{rel_e}ms 超出父镜范围 0..{p_end - p_start}ms",
+            )
+        placed_audio.append({
+            "parent_shot_index": p_idx,
+            "voice_ref": vref,
+            "abs_start_ms": p_start + rel_s,
+            "abs_end_ms": p_start + rel_e,
+            "trailing_silence_ms": (p_end - p_start) - rel_e,
+            "continuous_across_clips": True,
+        })
+
+    return {
+        "schema": "reconstructed_parent_timeline.v1",
+        "fps": fps,
+        "shot_count": len(reconstructed_shots),
+        "total_duration_ms": timeline_cursor_ms,
+        "total_duration_sec": round(timeline_cursor_ms / 1000.0, 3),
+        "total_frames": total_frames,
+        "shots": reconstructed_shots,
+        "audio_tracks": placed_audio,
+    }
+
+
 __all__ = [
     "BoundaryTransition", "ClipEntry", "ClipWindow", "EndpointEffect", "MergeTimeline",
     "MOTION_OVERLAY_PLAN_SCHEMA", "OverlayEntry", "SCHEMA_MERGE_TIMELINE", "TimelineAudioTrack",
     "TimelineError", "compute_total_duration", "identity_reason",
-    "compute_windows", "normalize_duration",
+    "compute_windows", "normalize_duration", "reconstruct_parent_timeline_from_clips",
     "CandidateInputs", "overlays_from_motion_plan", "quantize_transitions",
     "resolve_merge_candidates", "stable_shot_id",
     "transitions_from_legacy", "validate_overlays", "validate_timeline", "windows_from_legacy",

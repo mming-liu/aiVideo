@@ -57,7 +57,11 @@ from shared.config import (
     AGENT_PLAN_MAX_CONCURRENCY,
     AGENT_PLAN_VIDEO_RPM,
 )
-from shared.model_caps import clamp_duration, get_seedance_cap, resolve_resolution
+from shared.model_caps import (
+    get_seedance_cap,
+    require_duration_within_cap,
+    resolve_resolution,
+)
 from shared.log_utils import verbose_write
 
 _verbose_write = partial(verbose_write, log_file="step02b.log")
@@ -486,7 +490,11 @@ class AgentPlanVideoService(VideoGenerationService):
         parameters: dict = {
             "resolution": resolve_resolution(req.size, cap, AGENT_PLAN_VIDEO_RESOLUTION),
             "ratio": _resolve_ratio(req, cap, is_first_last_frames),
-            "duration": clamp_duration(AGENT_PLAN_VIDEO_DURATION or req.duration, cap),
+            "duration": require_duration_within_cap(
+                AGENT_PLAN_VIDEO_DURATION or req.duration,
+                cap,
+                allow_oversample_min=bool(getattr(req, "allow_oversample_trim", False)),
+            ),
             "watermark": False,
         }
         if cap.supports_generate_audio:

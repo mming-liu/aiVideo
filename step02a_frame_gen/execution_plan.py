@@ -686,10 +686,14 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         render_scope_only=True,
     )
     for _hard_item in (_scale_preflight.get("hard_issues") or []):
+        _affected_ids = set(int(i) for i in (_hard_item.get("affected_shot_ids") or ()) if i is not None)
+        if _hard_item.get("shot_id") is not None:
+            _affected_ids.add(int(_hard_item["shot_id"]))
         _pref_issue = {
             "code": str(_hard_item.get("code") or "asset_scale_conflict"),
             "severity": "reject",
             "shot_index": _hard_item.get("shot_id"),
+            "affected_shot_ids": sorted(_affected_ids),
             "asset_name": _hard_item.get("asset_name", ""),
             "path": str(_hard_item.get("field") or "asset_scale_preflight"),
             "message": str(_hard_item.get("message") or ""),
@@ -697,7 +701,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         }
         preflight.append(_pref_issue)
         for _se in shot_entries:
-            if _hard_item.get("shot_id") is not None and _se["shot_index"] == _hard_item.get("shot_id"):
+            if _se["shot_index"] in _affected_ids:
                 _se["issues"].append(_pref_issue)
                 _se["status"] = "blocked"
                 for _fr in _se.get("frames") or []:
@@ -723,6 +727,54 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
             "message": str(_adv_item.get("message") or ""),
             "evidence": str(_adv_item.get("evidence") or ""),
         })
+    # WP1/WP2：派生视觉分段计划与逐帧 ready/blocked/missing/reusable 清单（只读、零调用）
+    from shared.visual_segment_contract import derive_script_visual_segments
+    _visual_segments = derive_script_visual_segments(
+        planned,
+        only_indices=only_indices,
+        parent_script_revision=str(planned.get("script_revision") or digest),
+    )
+    _ready_frames: list[str] = []
+    _blocked_frames: list[dict] = []
+    _missing_items: list[dict] = []
+    _reusable_refs: list[str] = []
+    for _fr in all_frames:
+        _fid = str(_fr.get("frame_id") or "")
+        for _r in _fr.get("references") or ():
+            if _r.get("prepared") is True and _r.get("path"):
+                if _r["path"] not in _reusable_refs:
+                    _reusable_refs.append(_r["path"])
+            elif _r.get("prepared") is False and _r.get("path"):
+                _missing_items.append({
+                    "kind": "reference",
+                    "frame_id": _fid,
+                    "path": _r["path"],
+                    "reason": "reference_unprepared",
+                })
+        if _fr.get("status") == "blocked":
+            _blocked_frames.append({
+                "frame_id": _fid,
+                "shot_index": _fr.get("shot_index"),
+                "reasons": [u.get("code") for u in (_fr.get("unresolved") or ())] or ["shot_blocked"],
+            })
+        else:
+            _ready_frames.append(_fid)
+    for _mb in _visual_segments.get("missing_boundary_frames") or ():
+        _missing_items.append({"kind": "boundary_frame", **_mb})
+    _readiness_summary = {
+        "ready": _ready_frames,
+        "ready_count": len(_ready_frames),
+        "blocked": _blocked_frames,
+        "blocked_count": len(_blocked_frames),
+        "missing": _missing_items,
+        "missing_count": len(_missing_items),
+        "reusable": _reusable_refs,
+        "reusable_count": len(_reusable_refs),
+        "hard_cut_shots": list(_visual_segments.get("hard_cut_shots") or ()),
+        "continuity_blocked_shots": list(_visual_segments.get("blocked_shots") or ()),
+        "scale_adjudications": list(_scale_preflight.get("scale_adjudications") or ()),
+    }
+
     plan = {
         "schema": VISUAL_PLAN_SCHEMA,
         "stage": stage,
@@ -733,6 +785,8 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         "model": model,
         "frames": all_frames,
         "shots": shot_entries,
+        "visual_segments": _visual_segments,
+        "readiness_summary": _readiness_summary,
         # S04：提示组装所用的空间上下文快照（尺寸与空间登记 + digest），发送前据此复算
         "spatial_context": {
             "digest": spatial_context["digest"] if spatial_context else None,

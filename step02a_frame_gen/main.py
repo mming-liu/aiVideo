@@ -415,69 +415,417 @@ def _register_entity_anchors_for_anchor(
     return registered
 
 
-def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
-    """目标镜头实际引用的场景/道具/角色资产 id（支持 frame_layouts 别名与道具术语）."""
-    import json
+KNOWN_ASSET_TYPES = frozenset({
+    "character",
+    "scene",
+    "prop",
+    "vehicle",
+    "scene_object",
+    "wearable",
+    "style_anchor",
+    "animal",
+})
+
+
+def resolve_complete_asset_scope(
+    script: dict,
+    units: list[dict],
+    *,
+    props_bank_data: dict | None = None,
+    scenes_bank_data: dict | None = None,
+    characters_bank_data: dict | None = None,
+    visual_segments: dict | None = None,
+) -> dict:
+    """WP2 §2/§3 单一权威资产作用域解析（覆盖 FF/KF/LF 与派生视觉段、保留活跃闪回时间线）.
+
+    - 收集角色（仅实际出镜，不凭纯文字提及）、场景/地点/区域、道具/持有物/穿戴物、
+      载具/场景物件（含物理规格摘要）及其它已登记类型；
+    - 遇不可识别资产类型显式记入 ``unknown_asset_types``；
+    - 检查资产库 canonical ID 唯一性，重复项记入 ``duplicate_canonical_ids``；
+    - 按 ``units`` 实际包含的 ``timeline`` 保留活跃闪回资产（如现代闪回场景/服装/道具），
+      不把已结束且与本次运行无关的闪回资产混入活动集合；
+    - 输出结构化 ``export_manifest``，供导出清单、plan-only 计数、执行范围与参考引用共用。
+    """
+    from shared.asset_physical_spec import compute_spec_digest, project_asset_physical_spec
     from shared.assets_bank import PropAssetsBank, SceneAssetsBank
     from shared.frame_spec import get_frame_spec, is_on_screen
     from shared.prompt_facts import _character_lookup, _resolve_character
+    from shared.visual_segment_contract import derive_script_visual_segments
 
-    scene_ids: set = set()
-    sbank = SceneAssetsBank()
-    sbank.load(read_only=True)
-    for sid in sbank.get_all_identifiers():
-        for unit in units:
-            loc = str(unit.get("location") or unit.get("scene") or "")
+    script = script if isinstance(script, dict) else {}
+    units = [u for u in (units or ()) if isinstance(u, dict)]
+
+    # 加载只读资产库（测试/离线回放可直接注入 bank_data 避免触盘）
+    if scenes_bank_data is None:
+        sbank = SceneAssetsBank()
+        loaded_s = sbank.load(read_only=True)
+        scenes_map = (loaded_s.get("scenes") if isinstance(loaded_s, dict) and "scenes" in loaded_s
+                      else loaded_s) if isinstance(loaded_s, dict) else {}
+    else:
+        scenes_map = (scenes_bank_data.get("scenes")
+                      if isinstance(scenes_bank_data, dict) and "scenes" in scenes_bank_data
+                      else scenes_bank_data) or {}
+
+    if props_bank_data is None:
+        pbank = PropAssetsBank()
+        loaded_p = pbank.load(read_only=True)
+        props_map = (loaded_p.get("props") if isinstance(loaded_p, dict) and "props" in loaded_p
+                     else loaded_p) if isinstance(loaded_p, dict) else {}
+    else:
+        props_map = (props_bank_data.get("props")
+                     if isinstance(props_bank_data, dict) and "props" in props_bank_data
+                     else props_bank_data) or {}
+
+    chars_bank_map = (
+        (characters_bank_data.get("characters")
+         if isinstance(characters_bank_data, dict) and "characters" in characters_bank_data
+         else characters_bank_data) or {}
+        if characters_bank_data is not None else {}
+    )
+
+    # 1. 活跃时间线（含闪回）：仅纳入当前运行 units 实际涉及的时间线；保留现代/历史闪回不删除
+    active_timelines: set[str] = set()
+    for u in units:
+        tl = str(u.get("timeline") or "present").strip() or "present"
+        active_timelines.add(tl)
+    if not active_timelines:
+        active_timelines.add("present")
+
+    all_script_timelines: set[str] = {"present"}
+    for sh in script.get("shots") or ():
+        if isinstance(sh, dict):
+            all_script_timelines.add(str(sh.get("timeline") or "present").strip() or "present")
+    for fb in script.get("flashbacks") or ():
+        if isinstance(fb, dict) and fb.get("id"):
+            all_script_timelines.add(str(fb["id"]).strip())
+    inactive_timelines = sorted(all_script_timelines - active_timelines)
+
+    def _entry_allowed_for_active_timelines(entry: dict) -> bool:
+        """若资产显式声明了 timeline_scope / story_scope，仅当与当前活跃时间线有交集才纳入."""
+        raw_scope = entry.get("timeline_scope") or entry.get("story_scope") or entry.get("timeline")
+        if not raw_scope:
+            return True
+        if isinstance(raw_scope, str):
+            scopes = {raw_scope.strip()}
+        elif isinstance(raw_scope, (list, tuple, set)):
+            scopes = {str(x).strip() for x in raw_scope if str(x).strip()}
+        else:
+            return True
+        if not scopes or "global" in scopes or "all" in scopes:
+            return True
+        return bool(scopes & active_timelines)
+
+    # 2. Canonical ID 唯一性检查 (#51)
+    duplicate_canonical_ids: list[dict] = []
+    seen_cids: dict[tuple[str, str], str] = {}
+    for bucket_name, mapping in (("prop", props_map), ("scene", scenes_map), ("character", chars_bank_map)):
+        if not isinstance(mapping, dict):
+            continue
+        for ident, entry in mapping.items():
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("asset_id") or entry.get("canonical_id") or "").strip()
+            if not cid:
+                continue
+            key = (bucket_name, cid)
+            if key in seen_cids and seen_cids[key] != str(ident):
+                duplicate_canonical_ids.append({
+                    "bucket": bucket_name,
+                    "canonical_id": cid,
+                    "entries": [seen_cids[key], str(ident)],
+                })
+            else:
+                seen_cids[key] = str(ident)
+
+    # 3. 派生视觉段（把硬切后的每段空间/实体/道具也纳入收集范围）
+    unit_indices = {int(u.get("index", 0)) for u in units if u.get("index") is not None}
+    if visual_segments is None:
+        vseg_plan = derive_script_visual_segments(script, only_indices=unit_indices or None)
+    else:
+        vseg_plan = visual_segments
+
+    scene_ids: set[str] = set()
+    prop_ids: set[str] = set()
+    char_ids: set[str] = set()
+    vehicle_ids: set[str] = set()
+    scene_object_ids: set[str] = set()
+    other_registered: dict[str, set[str]] = {}
+    unknown_asset_types: list[dict] = []
+
+    sources_by_asset: dict[tuple[str, str], list[str]] = {}
+    timelines_by_asset: dict[tuple[str, str], set[str]] = {}
+
+    def _record_use(asset_type: str, ident: str, source_ref: str, tl: str) -> None:
+        if not ident:
+            return
+        k = (asset_type, ident)
+        lst = sources_by_asset.setdefault(k, [])
+        if source_ref not in lst:
+            lst.append(source_ref)
+        timelines_by_asset.setdefault(k, set()).add(tl)
+
+    # 3a. 场景/地点/区域收集（跨 unit location/scene、spatial_contract、visual_segments）
+    spatial_spaces = {
+        str(sp.get("id") or "").strip(): sp
+        for sp in ((script.get("spatial_contract") or {}).get("spaces") or ())
+        if isinstance(sp, dict) and sp.get("id")
+    }
+    for unit in units:
+        u_idx = unit.get("index", 0)
+        tl = str(unit.get("timeline") or "present").strip() or "present"
+        loc = str(unit.get("location") or unit.get("scene") or "").strip()
+        for sid, sdata in (scenes_map.items() if isinstance(scenes_map, dict) else ()):
+            if isinstance(sdata, dict) and not _entry_allowed_for_active_timelines(sdata):
+                continue
             if loc and (sid in loc or loc in sid):
-                scene_ids.add(sid)
-                break
+                scene_ids.add(str(sid))
+                _record_use("scene", str(sid), f"shot-{u_idx}:location", tl)
+        # 检查视觉段的独立地点标签（如 #13 四段店铺/作坊/田地/马场）
+        seg_bundle = (vseg_plan.get("shots") or {}).get(int(u_idx)) if isinstance(vseg_plan, dict) else None
+        for seg in (seg_bundle.get("segments") or () if isinstance(seg_bundle, dict) else ()):
+            seg_i = seg.get("segment_index", 0)
+            seg_loc = str(seg.get("location_label") or "").strip()
+            seg_sp = str(seg.get("space_id") or "").strip()
+            seg_reg = str(seg.get("region_id") or "").strip()
+            for sid, sdata in (scenes_map.items() if isinstance(scenes_map, dict) else ()):
+                if isinstance(sdata, dict) and not _entry_allowed_for_active_timelines(sdata):
+                    continue
+                if seg_loc and (sid in seg_loc or seg_loc in sid):
+                    scene_ids.add(str(sid))
+                    _record_use("scene", str(sid), f"shot-{u_idx}:seg{seg_i}", tl)
+            if seg_sp and seg_sp in spatial_spaces:
+                so = str(spatial_spaces[seg_sp].get("scene_object") or "").strip()
+                if so:
+                    scene_object_ids.add(so)
+                    _record_use("scene_object", so, f"shot-{u_idx}:seg{seg_i}", tl)
+            if seg_loc and not any(seg_loc in s or s in seg_loc for s in scene_ids):
+                # 记录脚本声明的区域/地点即使尚未在 scenes_bank 建库
+                _record_use("scene", f"{seg_sp}:{seg_reg}" if seg_sp and seg_reg else seg_loc,
+                            f"shot-{u_idx}:seg{seg_i}", tl)
 
-    prop_ids: set = set()
-    pbank = PropAssetsBank()
-    pbank.load(read_only=True)
-    text = json.dumps(units, ensure_ascii=False)
-    prop_assets = script.get("prop_assets") if isinstance(script, dict) else {}
-    for pid in pbank.get_all_identifiers():
+    # 3b. 角色（仅出镜角色，严禁凭纯文字提及要求生成角色图）、道具、穿戴、载具/场景物件
+    chars_list = list(script.get("characters") or [])
+    chars_map, alias_index = _character_lookup(chars_list)
+    scene_objects = script.get("scene_objects") if isinstance(script.get("scene_objects"), dict) else {}
+    prop_assets = script.get("prop_assets") if isinstance(script.get("prop_assets"), dict) else {}
+
+    # 建立道具别名索引（过滤掉不属活跃时间线的闲置闪回道具）
+    prop_terms_map: dict[str, list[str]] = {}
+    for pid, pdata in (props_map.items() if isinstance(props_map, dict) else ()):
         if not pid:
             continue
-        terms = [pid]
-        if isinstance(prop_assets, dict) and isinstance(prop_assets.get(pid), dict):
-            terms.extend(
-                str(t).strip() for t in (prop_assets[pid].get("consistent_terms") or [])
-                if str(t or "").strip()
-            )
-        if any(t in text for t in terms):
-            prop_ids.add(pid)
+        if isinstance(pdata, dict) and not _entry_allowed_for_active_timelines(pdata):
             continue
-        for unit in units:
-            for fk, kf_cnt in (("first_frame", [None]), ("last_frame", [None]),
-                               ("keyframe", list(range(len(unit.get("keyframes") or []))))):
-                for kf_i in kf_cnt:
-                    for spec_item in get_frame_spec(unit, fk, kf_i):
-                        if is_on_screen(spec_item) and any(
-                            p in terms for p in (spec_item.get("props") or [])
-                        ):
-                            prop_ids.add(pid)
-                            break
+        terms = [str(pid)]
+        if isinstance(pdata, dict):
+            terms.extend(str(t).strip() for t in (pdata.get("consistent_terms") or ()) if str(t or "").strip())
+        if isinstance(prop_assets.get(pid), dict):
+            terms.extend(str(t).strip() for t in (prop_assets[pid].get("consistent_terms") or ()) if str(t or "").strip())
+        prop_terms_map[str(pid)] = list(dict.fromkeys(terms))
 
-    char_ids: set = set()
-    chars_list = list((script or {}).get("characters") or [])
-    chars_map, alias_index = _character_lookup(chars_list)
     for unit in units:
-        for fk, kf_cnt in (("first_frame", [None]), ("last_frame", [None]),
-                           ("keyframe", list(range(len(unit.get("keyframes") or []))))):
-            for kf_i in kf_cnt:
-                for spec_item in get_frame_spec(unit, fk, kf_i):
-                    if not is_on_screen(spec_item):
-                        continue
-                    raw_name = str(spec_item.get("name") or "").strip()
-                    if not raw_name:
-                        continue
+        u_idx = unit.get("index", 0)
+        tl = str(unit.get("timeline") or "present").strip() or "present"
+        unit_text = json.dumps(unit, ensure_ascii=False)
+        for pid, terms in prop_terms_map.items():
+            if any(t in unit_text for t in terms):
+                prop_ids.add(pid)
+                _record_use("prop", pid, f"shot-{u_idx}:unit", tl)
+
+        kf_indices = list(range(len(unit.get("keyframes") or [])))
+        frame_iter = [("first_frame", "ff", None), ("last_frame", "lf", None)] + [
+            ("keyframe", f"kf{ki}", ki) for ki in kf_indices
+        ]
+        for fk, flabel, kf_i in frame_iter:
+            frame_ref = f"shot-{u_idx}:{flabel}"
+            for spec_item in get_frame_spec(unit, fk, kf_i):
+                if not is_on_screen(spec_item):
+                    continue
+                raw_name = str(spec_item.get("name") or "").strip()
+                if raw_name:
                     cid, c_obj, _mk, _issue = _resolve_character(raw_name, chars_map, alias_index)
                     if c_obj and cid:
                         char_ids.add(cid)
+                        _record_use("character", cid, frame_ref, tl)
+                # 持有物 / 穿戴物
+                for prop_token in list(spec_item.get("props") or ()) + list(spec_item.get("wearables") or ()):
+                    pt = str(prop_token or "").strip()
+                    if not pt:
+                        continue
+                    matched = [pid for pid, terms in prop_terms_map.items() if pt in terms]
+                    if matched:
+                        for pid in matched:
+                            prop_ids.add(pid)
+                            _record_use("prop", pid, frame_ref, tl)
+                    else:
+                        prop_ids.add(pt)
+                        _record_use("prop", pt, frame_ref, tl)
+                # 载体 / 场景物件 / 载具
+                sup = spec_item.get("support")
+                if isinstance(sup, dict):
+                    sup_id = str(sup.get("id") or "").strip()
+                    if sup_id in spatial_spaces:
+                        so_name = str(spatial_spaces[sup_id].get("scene_object") or "").strip()
+                        if so_name:
+                            scene_object_ids.add(so_name)
+                            _record_use("scene_object", so_name, frame_ref, tl)
+                            if str(spatial_spaces[sup_id].get("kind") or "").lower() == "vehicle":
+                                vehicle_ids.add(so_name)
+                                _record_use("vehicle", so_name, frame_ref, tl)
+                    elif sup_id in scene_objects:
+                        scene_object_ids.add(sup_id)
+                        _record_use("scene_object", sup_id, frame_ref, tl)
 
-    return {"scenes": scene_ids, "props": prop_ids, "characters": char_ids}
+            # 显式 frame_assets 收集
+            fa = unit.get("frame_assets")
+            if isinstance(fa, dict):
+                bucket = fa.get(flabel) if flabel in ("ff", "lf") else (
+                    (fa.get("kfs") or [])[kf_i] if kf_i is not None and kf_i < len(fa.get("kfs") or []) else []
+                )
+                for a_item in (bucket if isinstance(bucket, list) else ()):
+                    if isinstance(a_item, str) and a_item.strip():
+                        scene_object_ids.add(a_item.strip())
+                        _record_use("scene_object", a_item.strip(), frame_ref, tl)
+                    elif isinstance(a_item, dict):
+                        aid = str(a_item.get("id") or a_item.get("name") or "").strip()
+                        atype = str(a_item.get("type") or a_item.get("asset_type") or "scene_object").strip().lower()
+                        if not aid:
+                            continue
+                        if atype not in KNOWN_ASSET_TYPES:
+                            unknown_asset_types.append({
+                                "asset_id": aid,
+                                "asset_type": atype,
+                                "source_frame": frame_ref,
+                                "message": f"unrecognized asset_type={atype!r} for {aid!r}",
+                            })
+                        elif atype == "vehicle":
+                            vehicle_ids.add(aid)
+                            _record_use("vehicle", aid, frame_ref, tl)
+                        elif atype == "scene_object":
+                            scene_object_ids.add(aid)
+                            _record_use("scene_object", aid, frame_ref, tl)
+                        elif atype == "prop":
+                            prop_ids.add(aid)
+                            _record_use("prop", aid, frame_ref, tl)
+                        else:
+                            other_registered.setdefault(atype, set()).add(aid)
+                            _record_use(atype, aid, frame_ref, tl)
+
+        # scene_objects 词条直接被 unit 文本或 support 命中
+        for so_name, so_obj in scene_objects.items():
+            if not isinstance(so_obj, dict):
+                continue
+            if not _entry_allowed_for_active_timelines(so_obj):
+                continue
+            so_cat = str(so_obj.get("category") or "").strip().lower()
+            so_terms = [str(so_name)] + [str(t).strip() for t in (so_obj.get("consistent_terms") or ()) if str(t or "").strip()]
+            if any(t in unit_text for t in so_terms):
+                scene_object_ids.add(str(so_name))
+                _record_use("scene_object", str(so_name), f"shot-{u_idx}:unit", tl)
+                if "vehicle" in so_cat or any(k in so_cat for k in ("车", "船", "舟", "轿", "交通")):
+                    vehicle_ids.add(str(so_name))
+                    _record_use("vehicle", str(so_name), f"shot-{u_idx}:unit", tl)
+                elif so_cat and so_cat not in KNOWN_ASSET_TYPES and not any(
+                    k in so_cat for k in ("物", "景", "道", "动物", "建")
+                ):
+                    unknown_asset_types.append({
+                        "asset_id": str(so_name),
+                        "asset_type": so_cat,
+                        "source_frame": f"shot-{u_idx}:unit",
+                        "message": f"unrecognized scene_object category={so_cat!r} for {so_name!r}",
+                    })
+
+    # 4. 构造结构化导出清单（export_manifest）
+    from shared.asset_scale_preflight import check_script_asset_scale_consistency
+    scale_report = check_script_asset_scale_consistency(
+        {"shots": units, "scene_objects": scene_objects, "spatial_contract": script.get("spatial_contract") or {}},
+        props_bank={"props": props_map} if isinstance(props_map, dict) else {},
+        scenes_bank={"scenes": scenes_map} if isinstance(scenes_map, dict) else {},
+        render_scope_only=False,
+    )
+    conflicting_assets = {
+        str(adj.get("asset_name") or "") for adj in (scale_report.get("scale_adjudications") or ())
+    } | {
+        str(adj.get("candidate_asset_name") or "") for adj in (scale_report.get("scale_adjudications") or ())
+    }
+
+    export_manifest: list[dict] = []
+    for (atype, ident), src_frames in sorted(sources_by_asset.items()):
+        cand_path: str | None = None
+        missing_reason = ""
+        spec_digest = ""
+        compat_status = "compatible"
+        if atype == "prop":
+            pdata = props_map.get(ident) if isinstance(props_map, dict) else None
+            if isinstance(pdata, dict):
+                cand_path = str(pdata.get("image") or "") or None
+                spec = project_asset_physical_spec(ident, prop=pdata)
+                spec_digest = spec.spec_digest
+            else:
+                missing_reason = "prop_not_in_bank"
+                compat_status = "missing"
+            if ident in conflicting_assets:
+                compat_status = "incompatible_scale"
+            elif not cand_path and not missing_reason:
+                missing_reason = "prop_image_missing"
+                compat_status = "missing"
+        elif atype in ("scene_object", "vehicle"):
+            so_data = scene_objects.get(ident) if isinstance(scene_objects, dict) else None
+            if isinstance(so_data, dict):
+                spec = project_asset_physical_spec(ident, obj=so_data)
+                spec_digest = compute_spec_digest(spec.intrinsic)
+            if ident in conflicting_assets:
+                compat_status = "incompatible_scale"
+                missing_reason = "scale_conflict_unadjudicated"
+        elif atype == "scene":
+            sdata = scenes_map.get(ident) if isinstance(scenes_map, dict) else None
+            if isinstance(sdata, dict):
+                cand_path = str(sdata.get("wide") or sdata.get("near") or "") or None
+                if not cand_path:
+                    missing_reason = "scene_image_missing"
+                    compat_status = "missing"
+            else:
+                missing_reason = "scene_not_in_bank"
+                compat_status = "missing"
+        elif atype == "character":
+            cdata = chars_bank_map.get(ident) if isinstance(chars_bank_map, dict) else None
+            if isinstance(cdata, dict):
+                cand_path = str(cdata.get("portrait") or cdata.get("front") or "") or None
+            if not cand_path:
+                missing_reason = "portrait_check_required"
+                compat_status = "pending_verify"
+
+        needs_generation = compat_status in ("missing", "incompatible_scale")
+        export_manifest.append({
+            "canonical_id": ident,
+            "asset_type": atype,
+            "source_frames": list(src_frames),
+            "spec_digest": spec_digest,
+            "candidate_path": cand_path,
+            "missing_reason": missing_reason,
+            "compatibility_status": compat_status,
+            "needs_generation": needs_generation,
+            "timeline_scopes": sorted(timelines_by_asset.get((atype, ident), set())),
+        })
+
+    return {
+        "scenes": scene_ids,
+        "props": prop_ids,
+        "characters": char_ids,
+        "vehicles": vehicle_ids,
+        "scene_objects": scene_object_ids,
+        "other_registered": {k: sorted(v) for k, v in other_registered.items()},
+        "unknown_asset_types": unknown_asset_types,
+        "duplicate_canonical_ids": duplicate_canonical_ids,
+        "active_timelines": sorted(active_timelines),
+        "excluded_inactive_timelines": inactive_timelines,
+        "export_manifest": export_manifest,
+    }
+
+
+def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
+    """目标镜头实际引用的全资产范围（单源解析，供导出/plan-only/执行/引用共用）."""
+    return resolve_complete_asset_scope(script, units)
 
 
 def _asset_scope_for_run(script_path: Path, only_indices) -> dict:
