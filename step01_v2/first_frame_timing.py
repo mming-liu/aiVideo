@@ -51,6 +51,10 @@ def frame_result_supported(claim, frame, shot, actors):
     row = rows[0]
     if "state" in claim and row.get("state") != claim["state"]:
         return False
+    for field in ("space_id", "region_id"):
+        explicit = claim.get(field)
+        if explicit not in (None, "") and row.get(field) != explicit:
+            return False
     if "holder_id" in claim:
         expected = actors.get(claim["holder_id"]) if claim["holder_id"] is not None else None
         if claim["holder_id"] is not None and not expected:

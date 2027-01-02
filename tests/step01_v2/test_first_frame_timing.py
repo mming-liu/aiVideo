@@ -33,6 +33,56 @@ def test_valid_unchanged_opening_and_sample_holder_claims_need_no_new_motion():
     assert not frame_result_supported({"prop_id": "prop", "state": "held", "holder_id": "a"}, "samples[0]", shot, {"a": "甲"})
 
 
+def test_prop_claim_explicit_location_must_match_the_exact_frame_row():
+    actors = {"a": "甲"}
+    shot = {"frame_prop_states": {
+        "ff": [{"id": "prop", "state": "placed", "space_id": "hall", "region_id": "table"},
+               {"id": "worn_prop", "state": "worn", "worn_by": "甲",
+                "space_id": "hall", "region_id": "door"}]}}
+    assert frame_result_supported(
+        {"prop_id": "prop", "state": "placed", "space_id": "hall", "region_id": "table"},
+        "first", shot, actors)
+    assert not frame_result_supported(
+        {"prop_id": "prop", "state": "placed", "space_id": "other", "region_id": "table"},
+        "first", shot, actors)
+    assert not frame_result_supported(
+        {"prop_id": "prop", "state": "placed", "space_id": "hall", "region_id": "other"},
+        "first", shot, actors)
+    assert frame_result_supported(
+        {"prop_id": "worn_prop", "state": "worn", "holder_id": "a",
+         "space_id": "hall", "region_id": "door"}, "first", shot, actors)
+    assert not frame_result_supported(
+        {"prop_id": "worn_prop", "state": "worn", "holder_id": "a",
+         "space_id": "hall", "region_id": "elsewhere"}, "first", shot, actors)
+    assert frame_result_supported({"prop_id": "prop", "state": "placed"}, "first", shot, actors)
+    assert frame_result_supported(
+        {"prop_id": "prop", "state": "placed", "space_id": None, "region_id": ""},
+        "first", shot, actors)
+    unlocated = {"director_prop_availability": [
+        {"id": "prop", "state": "not_present", "frame": "ff"}]}
+    assert frame_result_supported({"prop_id": "prop", "state": "not_present"}, "first", unlocated, actors)
+    assert not frame_result_supported(
+        {"prop_id": "prop", "state": "not_present", "space_id": "hall"}, "first", unlocated, actors)
+
+
+def test_preaudit_rejects_prop_result_claim_with_mismatched_location():
+    shot = {"frame_prop_states": {"ff": [
+        {"id": "p", "state": "placed", "space_id": "s2", "region_id": "r2"}]}}
+    ir = {"actors": [], "shots": [{"frames": {"first": {
+        "intent": {"result_states": [
+            {"prop_id": "p", "state": "placed", "space_id": "s1", "region_id": "r2"}]},
+        "events": []}}}]}
+
+    def _result_action_findings():
+        return [r for r in check_compiled_preaudit_readiness({"shots": [shot]}, ir)
+                if r["code"] == "result_action_support"]
+
+    assert len(_result_action_findings()) == 1
+    ir["shots"][0]["frames"]["first"]["intent"]["result_states"] = [
+        {"prop_id": "p", "state": "placed", "space_id": "s2", "region_id": "r2"}]
+    assert _result_action_findings() == []
+
+
 def _audit_case():
     issue = {"code": "model_audit_FF_RESULT_LEAK", "severity": "advisory", "shot_id": "1", "frame_id": "ff",
              "field_path": "ff_desc", "repairable": True, "entity_id": "甲", "evidence": "甲抬手指门",

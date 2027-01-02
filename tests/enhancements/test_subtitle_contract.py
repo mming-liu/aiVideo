@@ -390,7 +390,42 @@ def test_leading_comma_is_cleaned_after_validation_in_both_paths(prefix):
     assert sc.render_srt(aligned.cues).splitlines()[2] == body[1:]
 
 
-@pytest.mark.parametrize("body", ["‘开口’", "“开口”", "…停顿", "——停顿", "，", ",123", "，，接续", "，‘开口’"])
+@pytest.mark.parametrize("prefix", ["，", ","])
+@pytest.mark.parametrize("body", [
+    "“你好”", "「你好」", "『你好』", "（你好）", "(hello)", "123", "7号", "自由",
+])
+def test_leading_comma_cleanup_accepts_quote_bracket_number_and_letter_starts(prefix, body):
+    later = sc.SubtitleCue("s1:2", prefix + body, 1, 2, part_index=2)
+    assert sc._clean_cue_leading_separator(later) == later
+    cue = sc.SubtitleCue("s1:1", prefix + body, 0, 1, char_start=0, char_end=len(body) + 1)
+    cleaned = sc._clean_cue_leading_separator(cue)
+    assert cleaned.text == body
+    assert (cleaned.cue_id, cleaned.start_sec, cleaned.end_sec,
+            cleaned.char_start, cleaned.char_end) == (
+        cue.cue_id, cue.start_sec, cue.end_sec, cue.char_start, cue.char_end)
+
+
+@pytest.mark.parametrize("prefix", ["，", ","])
+@pytest.mark.parametrize("body", ["“你好”", "123：走。"])
+def test_build_plan_cleans_quoted_and_numeric_leading_comma_in_both_paths(prefix, body):
+    text = prefix + body
+    shots = [{"index": 1, "subtitle": text, "narration_segment": text}]
+    legacy = sc.build_subtitle_plan(shots, [3.0])
+    assert legacy.cues[0].text == body
+    assert legacy.cues[0].start_sec == 0.0 and legacy.cues[0].end_sec == 3.0
+    timings = {"schema_version": sc.ALIGNMENT_SCHEMA, "script_revision": "rev1",
+               "shots": [_aligned_entry(1, text, [(0, len(text), 0.5, 1.5)])]}
+    aligned = sc.build_subtitle_plan(shots, [3.0], validated_timings=timings, script_revision="rev1")
+    cue = aligned.cues[0]
+    assert (cue.text, cue.char_start, cue.char_end, cue.start_sec, cue.end_sec) == (
+        body, 0, len(text), 0.5, 1.5)
+    assert shots == [{"index": 1, "subtitle": text, "narration_segment": text}]
+
+
+@pytest.mark.parametrize("body", [
+    "‘开口’", "“开口”", "…停顿", "——停顿", "，", ",", "， ", "，。",
+    "，，接续", "，‘开口’",
+])
 def test_leading_separator_cleanup_preserves_ambiguous_or_semantic_punctuation(body):
     cue = sc.SubtitleCue("s1:1", body, 0, 1)
     assert sc._clean_cue_leading_separator(cue) == cue

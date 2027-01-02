@@ -459,13 +459,14 @@ def _clean_cue_leading_separator(cue: SubtitleCue) -> SubtitleCue:
     """Remove a proven display-only leading comma from the first cue of a shot.
 
     Do this after source-text/coordinate validation and cue timing allocation.
-    A leading comma followed directly by textual content is a split residue;
-    quote marks, dashes, repeated punctuation, numbers and later cues are not
+    A leading comma followed directly by alphanumeric content or an opening
+    quote/bracket is a split residue; single punctuation, dashes, ellipses,
+    repeated punctuation, ambiguous single-quote forms and later cues are not
     automatically rewritten. Source char ranges remain the validated ranges.
     """
     text = cue.text
     if (cue.part_index == 1 and len(text) > 1 and text[0] in "，,"
-            and text[1].isalpha()):
+            and (text[1].isalnum() or text[1] in "“「『（(")):
         return replace(cue, text=text[1:])
     return cue
 

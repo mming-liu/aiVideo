@@ -2249,6 +2249,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             if (director_repair is not None and call_budget is not None
                     and hasattr(call_budget, "has_remaining") and call_budget.has_remaining(2)
                     and not _mps._paired_repair_budget()["short"]
+                    and str(os.getenv("STEP01_AUDIT_ONLY", "0")).strip() != "1"
                     and _attempt < repair_limit and not _tracked_unclosed and not _tracked_director_closed):
                 from step01_v2.first_frame_timing import (
                     ff_audit_improves, ff_repair_records, verify_note_only_revision,

@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
@@ -308,3 +310,105 @@ def test_r4_equiv_publish_readback_failure_rolls_back(tmp_path, monkeypatch):
     manifest = json.loads((ch_dir / "step01_commit_publish_failed.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "PUBLISH_FAILED"
     assert manifest["blocking"] == []
+
+
+class _FFCleanupSession:
+    """Minimal DirectorRepair stand-in for the optional FF note cleanup path."""
+
+    audit_limit = 1
+    last_rejection = ""
+    initial_note = "甲站在桌旁，抬手示意。"
+    repaired_note = "甲手垂在身侧。"
+
+    def __init__(self):
+        self.repair_calls = []
+
+    def verify_commit_plan(self, candidate, plan):
+        return None
+
+    def verify_candidate(self, candidate):
+        return None
+
+    def source_for(self, candidate):
+        shot = (candidate.get("shots") or [{}])[0]
+        note = (self.repaired_note if shot.get("ff_desc") == self.repaired_note
+                else self.initial_note)
+        return {"shots": [{
+            "duration_ms": 4000,
+            "frames": {"first": {"visual_note": note},
+                       "last": {"visual_note": "甲站在桌旁。"}},
+            "segments": [{"end_ms": 4000, "motion": "甲站在桌旁。"}],
+        }]}
+
+    def repair_audit_candidate(self, candidate, records, *, round_no,
+                               require_source_revision=False):
+        self.repair_calls.append({
+            "records": copy.deepcopy(records), "round_no": round_no,
+            "require_source_revision": require_source_revision,
+        })
+        out = copy.deepcopy(candidate)
+        out["shots"][0]["ff_desc"] = self.repaired_note
+        return out
+
+
+@pytest.mark.parametrize("audit_only, expect_repairs, expect_audits", [
+    ("0", 1, 2),
+    ("1", 0, 1),
+])
+def test_ff_timing_cleanup_respects_audit_only_gate(
+        tmp_path, monkeypatch, audit_only, expect_repairs, expect_audits):
+    """STEP01_AUDIT_ONLY=1 must skip the optional cleanup and its second audit."""
+    from shared.quality_gate import ensure_script_revision
+    from step01_v2.first_frame_timing import ff_repair_records
+
+    m, mcm, _ch_dir = _setup_commit_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("STEP01_AUDIT_ONLY", audit_only)
+    monkeypatch.setattr(mcm._mps, "_paired_repair_budget", lambda: {"short": False})
+    issue = {
+        "code": "model_audit_FF_RESULT_LEAK", "severity": "advisory", "shot_id": "1",
+        "frame_id": "ff", "field_path": "ff_desc", "entity_id": "甲", "repairable": True,
+        "evidence": "甲站在桌旁",
+        "repair_targets": [{"shot_id": "1", "field_path": "ff_desc"}],
+    }
+    script = _base_script()
+    # Precondition: without the gate this exact advisory is an eligible target.
+    assert ff_repair_records({"status": "ok", "issues": [copy.deepcopy(issue)]}, script)
+
+    session = _FFCleanupSession()
+    audited = []
+
+    class _Budget:
+        def has_remaining(self, needed=1):
+            return True
+
+    def _audit(script_arg, *args, **kwargs):
+        audited.append(script_arg)
+        payload = {
+            "status": "ok", "audit_status": "ok", "issues": [],
+            "duration_band": m._mrt.duration_band(),
+            "input_revision": ensure_script_revision(script_arg),
+            "rule_source_fingerprint": m._msc._quality_rule_sources(script_arg),
+            "audit_scope": "final_after_deterministic_fixes",
+        }
+        if len(audited) == 1:
+            payload["issues"] = [copy.deepcopy(issue)]
+        return payload
+
+    monkeypatch.setattr(m._mfa, "_run_final_semantic_audit", _audit)
+    out, summary = mcm._commit_step01_outputs(
+        _base_script(), "测试原文", plan=None,
+        director_repair=session, call_budget=_Budget())
+
+    assert summary["status"] == "COMMITTED", summary.get("detail")
+    assert len(session.repair_calls) == expect_repairs, session.repair_calls
+    assert len(audited) == expect_audits, len(audited)
+    if expect_repairs:
+        assert session.repair_calls[0]["round_no"] == 1
+        assert session.repair_calls[0]["require_source_revision"] is True
+        assert session.repair_calls[0]["records"][0]["evidence"] == "甲站在桌旁"
+        assert out["shots"][0]["ff_desc"] == session.repaired_note
+        assert summary["ff_timing_cleanup"] == {
+            "target_count": 1, "status": "independently_audited_improvement"}
+    else:
+        assert out["shots"][0]["ff_desc"] == script["shots"][0]["ff_desc"]
+        assert "ff_timing_cleanup" not in summary
