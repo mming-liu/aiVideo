@@ -13,6 +13,7 @@ from .compiler import SpatialIrError
 
 SCHEMA = "step01.actor_identity_proof.v1"
 LINEAGE_SCHEMA = "step01.actor_identity_proof.v2"
+SCOPED_SCHEMA = "step01.actor_identity_proof.episode_scope.v1"
 
 
 def _fail(message):
@@ -26,6 +27,8 @@ def _label(value):
 def verify_identity_proof(proof, plan, novel_text=None):
     if proof is None:
         return None
+    if isinstance(proof, dict) and proof.get("schema") == SCOPED_SCHEMA:
+        return _verify_scoped_identity_proof(proof, plan, novel_text)
     fields = {"schema", "source_sha256", "voice_lock_sha256", "review_call_id", "groups", "proof_sha256"}
     if (not isinstance(proof, dict) or proof.get("schema") not in {SCHEMA, LINEAGE_SCHEMA}
             or proof.keys() != (fields | {"lineage"} if proof.get("schema") == LINEAGE_SCHEMA else fields)
@@ -108,6 +111,67 @@ def _validate_lineage_shape(lineage):
         labels.update({row["registry_name"], row["canonical"]})
 
 
+def base_identity_proof(proof):
+    return proof["base_proof"] if isinstance(proof, dict) and proof.get("schema") == SCOPED_SCHEMA else proof
+
+
+def _verify_scoped_identity_proof(proof, plan, novel_text=None):
+    from .chapter_capacity import _reveal_packet
+    fields = {"schema", "base_proof", "groups", "source_sha256", "voice_lock_sha256", "review_call_id",
+              "scope_plan_sha256", "episode_index", "bindings", "proof_sha256"}
+    if proof.keys() != fields or proof["proof_sha256"] != plan_digest({k: v for k, v in proof.items() if k != "proof_sha256"}):
+        _fail("Scoped identity proof shape/digest mismatch")
+    base = verify_identity_proof(proof["base_proof"], plan, novel_text)
+    if not base or base["schema"] != SCHEMA or any(proof[k] != base[k] for k in ("groups", "source_sha256", "voice_lock_sha256", "review_call_id")):
+        _fail("Scoped identity proof may not modify the existing v1 chapter evidence")
+    index = (plan.get("episode_context") or {}).get("episode_index")
+    if type(index) is not int or index != proof["episode_index"] or proof["scope_plan_sha256"] != plan_digest(plan):
+        _fail("Scoped identity proof belongs to a different episode plan")
+    seen = set()
+    if not isinstance(proof["bindings"], list) or not proof["bindings"]:
+        _fail("Scoped identity proof has no reviewed bindings")
+    for row in proof["bindings"]:
+        if not isinstance(row, dict) or row.keys() != {"arrival", "decision", "voice_units"}:
+            _fail("Malformed scoped identity binding")
+        arrival, decision = row["arrival"], row["decision"]
+        packet = _reveal_packet(plan, base, arrival, index)
+        if (not packet or not isinstance(decision, dict) or decision.keys() != {"canonical", "registry_alias", "review_call_id", "packet_sha256"}
+                or decision["packet_sha256"] != plan_digest(packet) or not _label(decision["review_call_id"])):
+            _fail("Scoped identity proof not bound to exact reveal packet")
+        canonical, alias = decision["canonical"], decision["registry_alias"]
+        if (canonical not in {g["canonical"] for g in packet["candidate_groups"]} or not _label(alias)
+                or alias in seen or arrival["actor_label"] not in alias or len(alias) <= len(arrival["actor_label"])
+                or alias not in arrival["beat_evidence"] or alias in {n for g in base["groups"] for n in [g["canonical"], *g["aliases"]]}):
+            _fail("Scoped identity alias is not explicit and unique")
+        seen.add(alias)
+        voices = [v for v in plan.get("voice_units", []) if v.get("speaker") == alias]
+        if row["voice_units"] != voices:
+            _fail("Scoped identity proof does not match frozen voice attribution")
+    return deepcopy(proof)
+
+
+def bind_scoped_identity_proof(base, plan, requirements, episode_index):
+    """Derive an episode-only proof from trusted independently archived reveal bindings."""
+    if not base or base["schema"] != SCHEMA:
+        return base  # Explicitly fail closed for other proof shapes.
+    rows = []
+    for vehicle in requirements or []:
+        for region in vehicle.get("required_regions", []):
+            for arrival in region.get("arrivals", []):
+                decision = arrival.get("scoped_identity_binding")
+                if not decision or arrival["episode_index"] != episode_index:
+                    continue
+                alias = decision["registry_alias"]
+                rows.append({"arrival": {k: v for k, v in arrival.items() if k != "scoped_identity_binding"},
+                             "decision": deepcopy(decision), "voice_units": [v for v in plan.get("voice_units", []) if v.get("speaker") == alias]})
+    if not rows:
+        return base
+    body = {"schema": SCOPED_SCHEMA, "base_proof": deepcopy(base), "groups": deepcopy(base["groups"]),
+            "source_sha256": base["source_sha256"], "voice_lock_sha256": base["voice_lock_sha256"], "review_call_id": base["review_call_id"],
+            "scope_plan_sha256": plan_digest(plan), "episode_index": episode_index, "bindings": rows}
+    return verify_identity_proof({**body, "proof_sha256": plan_digest(body)}, plan)
+
+
 def identity_groups(proof):
     """Effective exact groups: current independent review plus carried registry identities.
 
@@ -115,6 +179,13 @@ def identity_groups(proof):
     Other old nicknames may be used by different people in a later chapter and
     require a new independent review. Never fuzzy-match or rewrite a raw ID.
     """
+    if proof.get("schema") == SCOPED_SCHEMA:
+        groups = identity_groups(proof["base_proof"])
+        for row in proof["bindings"]:
+            decision = row["decision"]
+            group = next(g for g in groups if g["canonical"] == decision["canonical"])
+            group["aliases"].append(decision["registry_alias"])
+        return groups
     groups = deepcopy(proof["groups"])
     owners = {}
     for row in (proof.get("lineage") or {}).get("bindings", []):
@@ -166,14 +237,74 @@ def _prior_lineage(prior_ctx):
     return lineage
 
 
-def prior_identity_review_candidates(prior_ctx):
-    """Expose source-proven prior aliases as review candidates, not new authorization."""
+def prior_identity_review_candidates(prior_ctx, plan, novel_text):
+    """Suggest only chapter-local label pairs, never historical source coordinates.
+
+    Lineage remains independently enforced even if no previous label is mentioned
+    in the current chapter. Literal witness pairs are candidates, not approval.
+    """
     if not prior_ctx or prior_ctx.get("mode") != "v2":
         return []
-    _prior_lineage(prior_ctx)  # verify source / plan / registry even if no carried row
+    _prior_lineage(prior_ctx)
     prior = verify_identity_proof(prior_ctx["prior_source"].get("actor_identity_contract"), prior_ctx["prior_plan"])
-    return ([{"prior_proof_sha256": prior["proof_sha256"], **g} for g in prior["groups"]]
-            if prior else [])
+    if not prior:
+        return []
+    roster = set(plan["voice_contract"]["stage1"].get("characters") or [])
+    rows = list(identity_evidence_catalog(plan, novel_text).values())
+    candidates = []
+    inherited = prior_ctx["handoff"]["actors"]
+    for group in identity_groups(prior):
+        names = [group["canonical"], *group["aliases"]]
+        current = [name for name in names if name in roster]
+        if group["canonical"] in current:
+            canonical = group["canonical"]
+        elif len(current) == 1:
+            canonical = current[0]
+        else:
+            continue
+        canonical_rows = [row for row in rows if canonical in row["excerpt"]]
+        aliases = [alias for alias in names if alias != canonical and any(
+            _identity_nonoverlap(left, right) for left in canonical_rows for right in rows
+            if alias in right["excerpt"])]
+        if aliases:
+            candidates.append({"prior_proof_sha256": prior["proof_sha256"],
+                               "canonical": canonical, "aliases": aliases})
+        elif len(current) == 1 and canonical != group["canonical"]:
+            # An already-proven alias can be the only current literary name
+            # while the physical predecessor is registered under its old name.
+            # Do not recycle old source coordinates or automatically merge.
+            owners = [(aid, row["name"]) for aid, row in inherited.items()
+                      if row["name"] in names and row["name"] != canonical]
+            if (len(owners) != 1 or owners[0][1] != group["canonical"] or not any(
+                    _identity_nonoverlap(a, b) for a in canonical_rows for b in canonical_rows)):
+                continue
+            aid, registry = owners[0]
+            candidates.append({"kind": "inherited_alias_only",
+                               "prior_proof_sha256": prior["proof_sha256"],
+                               "prior_actor_id": aid, "prior_registry_name": registry,
+                               "canonical": canonical, "aliases": [registry]})
+    return candidates
+
+
+def require_prior_alias_review(proof, candidates):
+    """An unresolved verified-predecessor alias must not create a second actor.
+
+    This is not automatic identity approval. Ambiguity stops for independent
+    review rather than licensing a duplicate physical actor.
+    """
+    groups = identity_groups(proof) if proof else []
+    for row in candidates or []:
+        if row.get("kind") != "inherited_alias_only":
+            continue
+        names = {row["canonical"], *row["aliases"]}
+        matching = [g for g in groups if names <= {g["canonical"], *g["aliases"]}]
+        if len(matching) != 1:
+            _fail("Unresolved inherited alias-only candidate; independent current-chapter evidence required: "
+                  + repr(row))
+        witnesses = [e for e in matching[0]["evidence"] if row["canonical"] in e["excerpt"]]
+        if not any(_identity_nonoverlap(a, b) for a in witnesses for b in witnesses):
+            _fail("Inherited alias-only approval lacks two distinct current source mentions")
+
 
 
 def bind_identity_lineage(proof, plan, prior_ctx):
@@ -386,6 +517,13 @@ def bind_identity_review_refs(response, *, call_id, plan, novel_text):
         rows = [catalog[ref] for ref in dict.fromkeys(refs)]
         if not any(_identity_nonoverlap(a, b) for a in rows for b in rows):
             _fail("Identity source_refs must substantiate two distinct nonoverlapping source occurrences")
+        if group["aliases"] == []:
+            # A standalone roster member asserts no equivalence. Only omit
+            # an otherwise well-formed, source-bound no-op, never an alias.
+            if (not _label(group["canonical"])
+                    or group["canonical"] not in plan["voice_contract"]["stage1"]["characters"]):
+                _fail("Standalone identity row must name a frozen roster member")
+            continue
         groups.append({"canonical": group["canonical"], "aliases": group["aliases"], "evidence": rows})
     voice = plan["voice_contract"]
     body = {"schema": SCHEMA, "source_sha256": voice["lock"]["source_revision"],
@@ -425,21 +563,59 @@ def review_actor_identities(plan, novel_text, *, budget, model=None, prior_actor
         "修订反馈中的structural_only_unapproved_pairs仅证明坐标不重叠，必须独立核验语义，不得自动采纳。"
         "每个alias都必须有明确证据，禁止臆造惯用称谓、简称。别名组不得重叠，不确定就不合并。"
         "不要抄写原文，只选实际目录编号；不得改写角色/声音/剧情。\n"
+        + ("kind=inherited_alias_only表示上一章实际继承的物理actor已有独立身份凭据，本章只出现其已验证别名。"
+           "逐一判断是否为当前连续人物；成立时返回当前canonical及实际继承登记名，并选择两处不重叠的当前章节别名出现证据。"
+           "不成立或不确定不能合并，也不可遗漏后继续生成。不要引用旧章source_refs。"
+           if any(row.get("kind") == "inherited_alias_only" for row in review_candidates or []) else "")
         + json.dumps(packet, ensure_ascii=False) + "\n完整原文供上下文核验：\n" + novel_text
         + '\n输出严格JSON，groups每项恰好三个键：canonical、aliases、source_refs。'
           'source_refs为locked_source_catalog中已经存在的证据编号数组，至少两个不同且不重叠的原文位置。'
           '示意格式（编号不代表实际证据）：{"groups":[{"canonical":"甲","aliases":["戴帽人"],'
           '"source_refs":["F1.e2","F3.e1"]}]}；无可靠同一身份写{"groups":[]}。')
-    service = create_service()
+    import os
+    replay_id = os.getenv("STEP01_IDENTITY_REPLAY_REQUIRED_ID", "").strip()
+    replay_ids = tuple(v.strip() for v in os.getenv("STEP01_IDENTITY_REPLAY_REQUIRED_IDS", "").split(",") if v.strip())
+    if (replay_id and replay_ids) or len(replay_ids) > 2 or len(set(replay_ids)) != len(replay_ids):
+        _fail("Required identity replay must be one exact ordered archive sequence")
+    replay_ids = replay_ids or ((replay_id,) if replay_id else ())
+    service = None
     feedback = ""
     for attempt in range(2):
         budget.record_logical("actor_identity_review")
-        budget.consume("actor_identity_review")
-        with call_phase("step01_v2_actor_identity_review"):
-            result = service.generate(TextGenerationRequest(
+        req = TextGenerationRequest(
                 system_prompt="你是独立的原文证据语义复核者，不编写剧本，只返回指定JSON实例。",
                 user_prompt=prompt + feedback, model=model, json_schema=review_schema, max_tokens=8000,
-                timeout_sec=180, temperature=0.1, reasoning_effort="none"))
+                timeout_sec=180, temperature=0.1, reasoning_effort="none")
+        if replay_ids:
+            if attempt >= len(replay_ids):
+                _fail("Required identity archive sequence exhausted; refusing new send")
+            replay_id = replay_ids[attempt]
+            # Explicit resume only: the independent answer is revalidated on
+            # the exact frozen request, not restored as a previous verdict.
+            from shared import config
+            from shared.call_ledger import ledger_path, strict_call_rows, verified_response_bytes
+            from _text_gen import TextGenerationResult
+            ledger = ledger_path()
+            digest = hashlib.sha256(("system:" + req.system_prompt + "\nuser:" + req.user_prompt).encode("utf8")).hexdigest()
+            expected = {"call_id": replay_id, "schema": "director_actor_identity_review",
+                        "phase": "step01_v2_actor_identity_review", "provider": "agent_plan",
+                        "model": model or config.AGENT_PLAN_TEXT_MODEL, "prompt_sha256": digest,
+                        "temperature": req.temperature, "max_tokens": req.max_tokens,
+                        "purpose": str(getattr(req, "purpose", "") or "")}
+            if (config.TEXT_PROVIDER != "agent_plan" or ledger is None or not ledger.is_file()):
+                _fail("Required identity archive cannot match current request; refusing new send")
+            matches = [r for r in strict_call_rows(ledger) if all(r.get(k) == v for k, v in expected.items())]
+            if len(matches) != 1:
+                _fail("Required identity archive does not match current request; refusing new send")
+            raw = verified_response_bytes(matches[0], ledger, require_success=True).decode("utf8")
+            result = TextGenerationResult(success=True, text=raw, call_id=replay_id, finish_reason="stop")
+            print(f"[STEP01-V2] Replaying exact archived director_actor_identity_review: {replay_id}, no provider send", flush=True)
+        else:
+            budget.consume("actor_identity_review")
+            if service is None:
+                service = create_service()
+            with call_phase("step01_v2_actor_identity_review"):
+                result = service.generate(req)
         try:
             if not result.success or result.truncated or not result.call_id:
                 _fail("Independent actor identity review failed or lacks a complete call record")
@@ -448,9 +624,14 @@ def review_actor_identities(plan, novel_text, *, budget, model=None, prior_actor
             except (TypeError, ValueError) as exc:
                 raise SpatialIrError("ACTOR_IDENTITY_PROOF_INVALID", "actor_identity_contract",
                                      "Independent actor identity review returned malformed JSON") from exc
-            return bind_identity_review_refs(answer, call_id=result.call_id, plan=plan, novel_text=novel_text)
+            proof = bind_identity_review_refs(answer, call_id=result.call_id, plan=plan, novel_text=novel_text)
+            require_prior_alias_review(proof, review_candidates)
+            if replay_ids and attempt + 1 != len(replay_ids):
+                _fail("Required identity archive sequence has unconsumed responses")
+            return proof
         except SpatialIrError as exc:
-            if attempt or not budget.has_remaining():
+            if (attempt or (replay_ids and attempt + 1 >= len(replay_ids))
+                    or (not replay_ids and not budget.has_remaining())):
                 raise
             # Correct the specific protocol/evidence failure, never salvage an
             # unapproved alias group or count a failed response as approval.

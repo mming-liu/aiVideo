@@ -346,14 +346,22 @@ def _verified_revision(directory, digest, capacity_requirements=None):
     if ctx["mode"] != "v2" or plan_digest(ctx["prior_plan"]) != digest:
         raise ValueError(f"Episode commit does not match its bound plan and handoff: {directory}")
     if capacity_requirements:
-        from .chapter_capacity import capacity_issues, region_arrival_issues
+        from .chapter_capacity import capacity_issues, capacity_with_scoped_reveals, region_arrival_issues
         from .visual_actor_obligations import load_visual_actor_obligations
         index = episode_index_of(directory)
         plan, source = ctx["prior_plan"], ctx["prior_source"]
         script = _read(directory / "script_result.json")
+        ledger = paths.chapter_runtime_dir_at(directory) / "step01_calls.jsonl"
+        capacity_requirements = capacity_with_scoped_reveals(capacity_requirements, plan, source.get("actor_identity_contract"), index, ledger)
+        from .actor_identity import base_identity_proof, bind_scoped_identity_proof
+        source_proof = source.get("actor_identity_contract")
+        rebuilt = bind_scoped_identity_proof(base_identity_proof(source_proof), plan, capacity_requirements, index)
+        if rebuilt != source_proof:
+            raise ValueError(f"Scoped speaker identity proof does not match independently archived review: {directory}")
         issues = capacity_issues(source, capacity_requirements, index)
         issues.extend(region_arrival_issues(source, script, plan, capacity_requirements, index,
-                                            visual_actor_obligations=load_visual_actor_obligations(directory, plan)))
+                                            visual_actor_obligations=load_visual_actor_obligations(directory, plan),
+                                            review_ledger=paths.chapter_runtime_dir_at(directory) / "step01_calls.jsonl"))
         if issues:
             raise ValueError(f"Committed episode does not satisfy current chapter region/capacity proof: {directory}: {issues}")
     return ctx["prior_handoff_revision"]
@@ -387,15 +395,17 @@ def ensure_identity_review(directory, schedule, novel, budget, *, prior_actors=N
     if (plan.get("lightweight_plan") or {}).get("route") != "two_stage_v2":
         return None
     from .actor_identity import (bind_identity_lineage, load_identity_proof, prior_identity_review_candidates,
-                                 proof_path, review_actor_identities, verify_identity_lineage)
+                                 proof_path, require_prior_alias_review, review_actor_identities, verify_identity_lineage)
     from shared.json_io import atomic_dump_json
 
+    candidates = prior_identity_review_candidates(prior_identity_context, plan, novel)
     proof = load_identity_proof(directory, plan, novel)
     if proof is None:
         proof = review_actor_identities(plan, novel, budget=budget, prior_actors=prior_actors,
-                                        review_candidates=prior_identity_review_candidates(prior_identity_context))
+                                        review_candidates=candidates)
         proof = bind_identity_lineage(proof, plan, prior_identity_context)
         atomic_dump_json(proof_path(directory, plan), proof, ensure_ascii=False, indent=2)
+    require_prior_alias_review(proof, candidates)
     return verify_identity_lineage(proof, plan, prior_identity_context)
 
 

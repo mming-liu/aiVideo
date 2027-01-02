@@ -2853,6 +2853,122 @@ def _fc_repair_targets(shot: dict, kinds: set, *, with_ref: bool) -> list:
     return targets
 
 
+def _fc_native_carried_exit(script, carrier, shots, units, speech_windows) -> bool:
+    """A narrow visual witness: visible speaker exits carrying the same prop.
+
+    The transition basis only binds the source clause; it cannot substitute for
+    projected movement, the owner's visible exit, physical state or speech timing.
+    Other kinds of paraphrase retain the original lexical gate.
+    """
+    from step01_script_gen.director_projection import is_director_projection
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+    from step01_script_gen.plan_feasibility import shares_terms
+    from shared.speech_execution import resolve_speech_execution
+
+    if (not is_director_projection(script)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(script.get("step01_v2_source_sha256", "")))
+            or carrier.get("kind") != _FC_VISUAL or len(units) != 1):
+        return False
+    fact = units[0]
+    if not 6 <= len(fact) <= 24 or not re.search(r"说罢|说完|话毕|言毕|话音刚落", fact):
+        return False
+    carry = r"提|拎|抱|捧|携|拿|扛|背|握|带"
+    exit_motion = r"离去|离开|出门|跨出|走出|退场|离场"
+    negative = r"没|未|不|放下|留下|丢下|扔下"
+    action_fact = re.fullmatch(
+        rf"(?:说罢|说完|话毕|言毕|话音刚落)(?:便|就|随即)?(?:{carry})(?:起|着|了)?"
+        r"(.+?)(?:便|就|随即)?(?:走|离去|离开|出门|走出|离场)(?:了)?", fact)
+    if not action_fact or re.search(negative, fact):
+        return False
+    fact_prop = action_fact.group(1)
+    windows = speech_windows
+    if windows is None:
+        windows = resolve_speech_execution(script, plan=script.get("chapter_outline"))["shots"]
+    want = carrier_terms(fact)
+    for shot in shots:
+        changes = (shot.get("director_state_delta") or {}).get("changes")
+        transitions = shot.get("spatial_transitions")
+        segments = shot.get("motion_segments")
+        layouts = shot.get("frame_layouts") or {}
+        states = shot.get("frame_prop_states") or {}
+        availability = shot.get("director_prop_availability")
+        if (not isinstance(changes, list) or not isinstance(transitions, list)
+                or not isinstance(segments, list) or not segments
+                or not isinstance(availability, list) or not isinstance(layouts.get("ff"), list)
+                or not isinstance(layouts.get("lf"), list) or not isinstance(states.get("ff"), list)
+                or not isinstance(states.get("lf"), list)):
+            continue
+        action = segments[-1]
+        if not isinstance(action, dict):
+            continue
+        text = str(action.get("text") or "").split("；", 1)[0]
+        match_carry = re.search(carry, text)
+        match_exit = re.search(exit_motion, text)
+        start, end = action.get("start"), action.get("end")
+        if (not match_carry or not match_exit or match_carry.start() >= match_exit.start()
+                or re.search(negative, text) or not re.search(r"说罢|说完|话毕|言毕|话音刚落", text)
+                or not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                or not isinstance(shot.get("duration_sec"), (int, float))
+                or abs(end - shot["duration_sec"]) > 0.05 or end <= start):
+            continue
+        for tr in transitions:
+            if not isinstance(tr, dict) or tr.get("start") != "ff" or tr.get("end") != "lf" or tr.get("to") != "absent":
+                continue
+            name = tr.get("name")
+            basis = str(tr.get("event") or "")
+            if (not isinstance(name, str) or not name or name not in basis
+                    or re.search(negative, basis)
+                    or len(want & carrier_terms(basis)) < max(2, len(want) - 1)):
+                continue
+            # A pronoun may only refer to the same just-finished visible speaker.
+            spoken = [w for w in windows.get(shot.get("index"), {}).get("windows", [])
+                      if w.get("voice_delivery") == "spoken"]
+            if (not spoken or len({w.get("speaker") for w in spoken}) != 1
+                    or spoken[-1].get("speaker") != name
+                    or spoken[-1].get("speaker_visibility") != "on_screen"
+                    or not isinstance(spoken[-1].get("end_sec"), (int, float))
+                    or abs(spoken[-1]["end_sec"] - start) > 0.05):
+                continue
+            lead = text[:match_carry.start()]
+            other_names = {r.get("name") for r in layouts["ff"] if isinstance(r, dict)
+                           and r.get("name") and r.get("name") != name}
+            if (name not in lead and not re.search(r"他|她", lead)) or any(n in text for n in other_names):
+                continue
+            first = [r for r in layouts["ff"] if isinstance(r, dict) and r.get("name") == name]
+            last = [r for r in layouts["lf"] if isinstance(r, dict) and r.get("name") == name]
+            if (len(first) != 1 or len(last) != 1 or first[0].get("on_screen") is not True
+                    or last[0].get("on_screen") is not False or last[0].get("presence") != "absent"):
+                continue
+            for actor in changes:
+                if (not isinstance(actor, dict) or actor.get("kind") != "actor_location"
+                        or actor.get("frame") != "lf" or actor.get("label") != name
+                        or actor.get("after") != {"state": "absent"}):
+                    continue
+                site = actor.get("before") or {}
+                if tr.get("from") != f"{site.get('space_id')}:{site.get('region_id')}":
+                    continue
+                for prop in changes:
+                    if (not isinstance(prop, dict) or prop.get("kind") != "prop_state"
+                            or prop.get("frame") != "lf" or prop.get("after") != {"state": "not_present"}
+                            or prop.get("before") != {"state": "held", "actor_id": actor.get("id")}
+                            or not actor.get("id") or not prop.get("id")):
+                        continue
+                    pid = prop["id"]
+                    held = [r for r in states["ff"] if isinstance(r, dict) and r.get("id") == pid]
+                    absent = [r for r in availability if isinstance(r, dict) and r.get("id") == pid and r.get("frame") == "lf"]
+                    if (len(held) != 1 or held[0].get("state") != "held" or held[0].get("holder") != name
+                            or held[0].get("space_id") != site.get("space_id")
+                            or held[0].get("region_id") != site.get("region_id")
+                            or len(absent) != 1 or absent[0].get("state") != "not_present"
+                            or any(isinstance(r, dict) and r.get("id") == pid for r in states["lf"])):
+                        continue
+                    appearance = str(held[0].get("appearance") or "")
+                    if (fact_prop in appearance and fact_prop in basis
+                            and shares_terms(appearance, text[match_carry.start():match_exit.start()], 2)):
+                        return True
+    return False
+
+
 def _required_fact_delivery_issues(script: dict) -> list[Issue]:
     """WP3-G3：大纲必达信息交付校验（`plan.required_facts` → 承载镜头 → 载体文本）.
 
@@ -2942,7 +3058,9 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
         fact_units = _fc_fact_units(fact)
         if not any(text.strip() for text in carrier_texts) or (
                 fact_units and not any(shares_terms(unit, text, 2)
-                                       for text in carrier_texts for unit in fact_units)):
+                                       for text in carrier_texts for unit in fact_units)
+                and not any(_fc_native_carried_exit(script, c, hits, fact_units, speech_windows)
+                            for c, hits in per_carrier if hits)):
             kinds = {str(c.get("kind") or "") for c in carriers}
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])

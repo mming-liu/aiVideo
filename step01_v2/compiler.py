@@ -129,6 +129,34 @@ class Prop:
         return state
 
 
+MAX_HELD_PROPS_PER_ACTOR = 2
+
+
+def held_prop_overloads(props):
+    """One capacity predicate for authored raw states and replayed typed states."""
+    if not isinstance(props, dict):
+        return []
+    held = {}
+    for prop_id, entry in props.items():
+        state = entry.to_ir() if isinstance(entry, Prop) else entry
+        if not isinstance(state, dict) or state.get("state") != "held":
+            continue
+        actor_id = state.get("actor_id")
+        if isinstance(actor_id, str) and actor_id:
+            held.setdefault(actor_id, []).append(str(prop_id))
+    return [(actor, sorted(ids)) for actor, ids in sorted(held.items())
+            if len(ids) > MAX_HELD_PROPS_PER_ACTOR]
+
+
+def require_held_capacity(props, path, *, code="HELD_PROPS_OVER_LIMIT", frame_id=None):
+    for actor, ids in held_prop_overloads(props):
+        raise SpatialIrError(code, path,
+                             f"Actor {actor!r} holds {len(ids)} props {ids}; maximum {MAX_HELD_PROPS_PER_ACTOR}",
+                             entity_id=actor, evidence={"actor_id": actor, "prop_ids": ids,
+                                                        "max_held": MAX_HELD_PROPS_PER_ACTOR,
+                                                        "frame_id": frame_id})
+
+
 @dataclass(frozen=True)
 class Framing:
     space_id: str
@@ -373,9 +401,25 @@ EVENT_ID_FIELDS = {
 }
 
 
+def _prop_owner_site(actor_id, actors, vehicles, spaces):
+    """Known surrounding space, not proof of hand-to-hand reach inside it."""
+    place = actors.get(actor_id)
+    if not isinstance(place, Location):
+        return None
+    if spaces[place.space_id]["kind"] == "vehicle":
+        anchor = vehicles.get(place.space_id)
+        return anchor.space_id if isinstance(anchor, Location) else None
+    return place.space_id
+
+
 def _apply_events(events, actors, props, vehicles, origins, names, spaces, regions, transitions, frame_id, prev_id,
                   *, placement_preview=False):
     seen = set()
+    # Ownership and actor/vehicle events at the same timestamp are simultaneous.
+    # Assess transfers after all events, not against JSON ordering.
+    previous_actors, previous_vehicles = dict(actors), dict(vehicles)
+    owner_transfers = []
+    corpse_transports = []
     for where, raw, frame_owned in events:
         if not isinstance(raw, dict) or "op" not in raw:
             raise SpatialIrError(
@@ -397,11 +441,26 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         if kind == "actor" and (op == "move" or frame_owned):
             data = _object(raw, where, required=(*fields, id_field) + (() if op == "exit" else ("to",)),
                            optional=("placement",) if typed_placement else
-                           (("state",) if frame_owned and op == "move" and frame_id == "ff" else ()))
+                           (("state",) if frame_owned and op == "move" and frame_id == "ff" else
+                            ("state", "transport") if frame_owned and op == "move" and "transport" in raw else ()))
+            if "transport" in data and data.get("state") != "corpse":
+                raise SpatialIrError("INVALID_IR", where, "Transport requires a passive corpse move")
             if "state" in data and data["state"] != "corpse":
                 raise SpatialIrError("INVALID_IR", where + ".state", "Only passive corpse transport is supported")
             entity = _ref(data[id_field], actors, f"{where}.{id_field}")
             target = None if op == "exit" else _location(data["to"], regions, where + ".to")
+            if "transport" in data:
+                transport = _object(data["transport"], where + ".transport",
+                                    required=("carrier_actor_ids", "segment_index", "source_refs"))
+                carriers = [_ref(a, actors, where + ".transport.carrier_actor_ids")
+                            for a in _list(transport["carrier_actor_ids"], where + ".transport.carrier_actor_ids")]
+                refs = _list(transport["source_refs"], where + ".transport.source_refs")
+                if (not carriers or len(set(carriers)) != len(carriers) or entity in carriers
+                        or type(transport["segment_index"]) is not int or transport["segment_index"] < 0
+                        or not refs or any(type(ref) is not int or ref < 1 for ref in refs)
+                        or len(set(refs)) != len(refs)):
+                    raise SpatialIrError("INVALID_CORPSE_TRANSPORT", where, "Exact distinct carriers, segment and source refs required")
+                corpse_transports.append((where, entity, carriers, target))
         elif kind == "prop":
             data = _object(raw, where, required=(*fields, "to", id_field))
             entity = _ref(data[id_field], props, f"{where}.{id_field}")
@@ -472,6 +531,9 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
                 former = None
             if target.actor_id is not None and actors[target.actor_id] is UNESTABLISHED:
                 raise SpatialIrError("SOURCE_PLACEMENT_INVALID", where, "Unestablished actor cannot be used as a known prop holder")
+            if (frame_owned and prior.state in ("held", "worn") and target.state in ("held", "worn")
+                    and prior.actor_id != target.actor_id):
+                owner_transfers.append((where, entity, prior.actor_id, target.actor_id))
             props[entity] = replace(target, former_actor_id=former)
         else:
             origin = (_vehicle_location(data["from"], spaces, regions, where + ".from")
@@ -484,8 +546,33 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
                 origins[entity] = origin
             vehicles[entity] = target
 
+    for where, entity, carriers, target in corpse_transports:
+        origin = previous_actors[entity]
+        if (not isinstance(origin, Location) or origin == target
+                or any(previous_actors[a] != origin or actors[a] != target for a in carriers)):
+            raise SpatialIrError("INVALID_CORPSE_TRANSPORT", where,
+                                 "Carriers must share the body's proven origin and arrive at its target in the same frame",
+                                 entity_id=entity)
+    for where, entity, giver, receiver in owner_transfers:
+        before = [_prop_owner_site(a, previous_actors, previous_vehicles, spaces) for a in (giver, receiver)]
+        after = [_prop_owner_site(a, actors, vehicles, spaces) for a in (giver, receiver)]
+        # Only a proven stable disjunction is a hard contradiction here. An
+        # unknown site or a real move is not a proof of handoff; the existing
+        # frozen handoff protocol still owns required ready/joint/release.
+        if before == after and all(after) and after[0] != after[1]:
+            raise SpatialIrError(
+                "PROP_OWNER_DISJOINT", where,
+                f"Prop '{entity}' cannot directly change owners between stable, distinct known spaces; "
+                "preserve the prior instance and distinguish independently sourced objects, or supply a real "
+                "staged transfer supported by the story. Do not invent travel or discard the prior instance.",
+                entity_id=entity,
+                evidence={"prop_id": entity, "giver_actor_id": giver, "receiver_actor_id": receiver,
+                          "previous_sites": before, "current_sites": after, "frame_id": frame_id},
+            )
 
-def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated=False, placement_preview=False):
+
+def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated=False, placement_preview=False,
+                   enforce_held_limit=False):
     initial = _object(raw, path, required=("actors", "props"),
                       optional=("vehicle_locations",) if allow_unlocated else ())
     places = _object(initial["actors"], f"{path}.actors", required=names)
@@ -495,6 +582,8 @@ def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated
               else _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
     props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated, entity_id=n)
              for n, v in items.items()}
+    if enforce_held_limit:
+        require_held_capacity(props, path + ".props", code="INITIAL_HELD_PROPS_OVER_LIMIT")
     if any(prop.actor_id is not None and actors[prop.actor_id] is UNESTABLISHED for prop in props.values()):
         raise SpatialIrError("SOURCE_PLACEMENT_INVALID", path + ".props", "Unestablished actor cannot be used as a known prop holder")
     vehicles_path = path + ".vehicle_locations"
@@ -1212,14 +1301,14 @@ def _replay(
         validate_identity_handoff_projection(root["identity_handoff_projection"], list(names.values()))
     labels = _registry(root["props"], "props", required=("label",))
     states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
-                                      allow_unlocated=frame_owned, placement_preview=_placement_preview)}
+                                      allow_unlocated=frame_owned, placement_preview=_placement_preview, enforce_held_limit=frame_owned)}
     flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
     for i, (lane, data) in enumerate(flashbacks.items()):
         path = f"flashbacks[{i}]"
         if lane == PRESENT:
             raise SpatialIrError("DUPLICATE_ID", path + ".id", "present is reserved")
         states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
-                                      allow_unlocated=frame_owned)
+                                      allow_unlocated=frame_owned, enforce_held_limit=frame_owned)
     illustrations = _illustration_states(root, states, names, labels, spaces, regions,
                                          enabled=frame_owned and _placement_preview)
     used_flashbacks = set()
@@ -1313,6 +1402,8 @@ def _replay(
             _apply_events(by_frame[fid], actors, props, vehicles, origins, names, spaces, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev",
                           placement_preview=_placement_preview and index > 0 and (not switch or returning) and lane == PRESENT)
+            if frame_owned:
+                require_held_capacity(props, where + ".events", frame_id=fid)
             snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
             for aid, basis in framing.cropped_actors:
                 loc = snapshot.actors[aid]
@@ -1467,14 +1558,14 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
         names = _registry(root["actors"], "actors", required=("name",), display="name")
         labels = _registry(root["props"], "props", required=("label",))
         states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
-                                          allow_unlocated=frame_owned, placement_preview=_placement_preview)}
+                                          allow_unlocated=frame_owned, placement_preview=_placement_preview, enforce_held_limit=frame_owned)}
         flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
         for i, (lane, data) in enumerate(flashbacks.items()):
             path = f"flashbacks[{i}]"
             if lane == PRESENT:
                 return None
             states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
-                                          allow_unlocated=frame_owned)
+                                          allow_unlocated=frame_owned, enforce_held_limit=frame_owned)
         illustrations = _illustration_states(root, states, names, labels, spaces, regions,
                                              enabled=frame_owned and _placement_preview)
         used_flashbacks = set()
@@ -1530,6 +1621,8 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
                 _apply_events(by_frame[fid], actors, props, vehicles, {}, names, spaces, regions, transitions,
                               fid, frame_ids[i - 1] if i else "prev",
                               placement_preview=_placement_preview and index > 0 and (not switch or returning) and lane == PRESENT)
+                if frame_owned:
+                    require_held_capacity(props, where + ".events", frame_id=fid)
             if _event_log is not None and frame_owned:
                 # Only complete, successfully replayed shots can protect a retry.
                 for fid in frame_ids:
@@ -1542,6 +1635,7 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
                             "timeline": lane, "beat_refs": deepcopy(shot["beat_refs"]),
                             "entity": name, "op": event["op"], "to": deepcopy(event.get("to")),
                             **({"state": event["state"]} if "state" in event else {}),
+                            **({"transport": deepcopy(event["transport"])} if "transport" in event else {}),
                         })
         target_shot = root["shots"][shot_idx]
         target_lane = _ref(target_shot.get("timeline", PRESENT), states, f"shots[{shot_idx}].timeline") if isinstance(target_shot, dict) else PRESENT

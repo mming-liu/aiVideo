@@ -1276,6 +1276,11 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             if exc.code == "SOURCE_PLACEMENT_INVALID":
                 _emit_progress(compiled=False, resumable=False, stalled_reason="independent_placement_review_required")
                 raise
+            if exc.code == "PROP_OWNER_DISJOINT":
+                # A local same-shot patch cannot authorize a new physical instance
+                # or invent a transfer across the frozen earlier ledger.
+                _emit_progress(compiled=False, resumable=False, stalled_reason="prop_instance_reauthor_required")
+                raise
             issue_id = _issue_identity(current, exc)
             cur_sha = plan_digest(current)
             # Verify whether the previous patch made genuine forward progress upon recompilation.

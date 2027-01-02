@@ -495,11 +495,98 @@ def collect_visibility_issues(source, plan):
     return issues
 
 
+def _verify_corpse_transports(source, plan, ledger):
+    """Verify typed transport against frozen original evidence and actual frame replay."""
+    import re
+    from step01_script_gen.chapter_handoff import _ACTIVE_LIVING_ACTION_RE
+
+    names = {aid: a["name"] for aid, a in ledger.actors.items()}
+    beats = plan.get("shot_beats") or []
+    body_suffix = r"(?:的)?(?:尸体|尸身|尸首|遗体|遗骸)"
+    verb = r"抬|搬|运送|挪|拖"
+    direction = r"(?:抬|搬|运送|挪|拖)(?:了)?(?:出|进|入|到|至|走|来)|从[^。！？；]{1,32}(?:出|进|入|到|至)"
+
+    def witness(text, body, carriers, *, cross_space=False):
+        for clause in re.split(r"[。！？；\n]", str(text)):
+            match = re.search(re.escape(body) + body_suffix, clause)
+            if not match or not all(n in clause[:match.start()] for n in carriers):
+                continue
+            verb_before = re.search(r"(?:" + verb + r")[着起了出进到至来走]*\s*$", clause[:match.start()])
+            verb_after = re.match(r"(?:正|被|已|又|给|由)?(?:" + verb + r")", clause[match.end():])
+            if not (verb_before or verb_after) or re.search(r"并非|不是|没有|未曾|未能|不要|假装|打算|准备", clause):
+                continue
+            if cross_space and not re.search(direction, clause):
+                continue
+            return True
+        return False
+
+    def passive(text, body):
+        from step01_script_gen.chapter_handoff import _name_occurrences
+        found = False
+        for clause in re.split(r"[。！？；\n]", str(text)):
+            for start, end, _ in _name_occurrences(clause, {body}):
+                tail = clause[end:]
+                other = [tail.find(n) for n in names.values() if n != body and n in tail]
+                if other:
+                    tail = tail[:min(other)]
+                if _ACTIVE_LIVING_ACTION_RE.search(tail):
+                    return False
+                if re.match(body_suffix, tail):
+                    found = True
+        return found
+
+    for si, (raw, shot) in enumerate(zip(source["shots"], ledger.shots, strict=True)):
+        frame_raw = raw.get("frames")
+        if not isinstance(frame_raw, dict):
+            continue
+        entries = [frame_raw["first"], *frame_raw.get("samples", []), frame_raw["last"]]
+        for fi, fr in enumerate(entries):
+            for ei, event in enumerate(fr["events"]):
+                if "transport" not in event:
+                    continue
+                path = f"shots[{si}].frames.transport[{fi}].events[{ei}]"
+                def reject(reason):
+                    raise SpatialIrError("INVALID_CORPSE_TRANSPORT", path, reason, entity_id=event["actor_id"])
+                t = event["transport"]
+                if not fi or shot.timeline != "present":
+                    reject("Transport is a visible in-shot present-timeline event")
+                segment_index = len(raw["segments"]) - 1 if fi == len(entries) - 1 else fr["segment_index"]
+                if t["segment_index"] != segment_index or not set(t["source_refs"]) <= set(raw["beat_refs"]):
+                    reject("Transport must refer to its actual segment and local frozen beats")
+                body_id = event["actor_id"]
+                body = names[body_id]
+                carriers = [names[aid] for aid in t["carrier_actor_ids"]]
+                group = [body_id, *t["carrier_actor_ids"]]
+                before, after = shot.frames[fi-1], shot.frames[fi]
+                cross = before.actors[body_id].space_id != after.actors[body_id].space_id
+                if any(after.view_of_actor(a) != "on_screen" for a in group):
+                    reject("Body and all carriers must be actually visible at the transport frame")
+                if not all(before.view_of_actor(a) == "on_screen" for a in group):
+                    reject("A prior in-shot frame must visibly establish the body and its carriers at pickup")
+                if not witness(raw["segments"][segment_index]["motion"], body, carriers, cross_space=cross):
+                    reject("Action segment lacks an explicit passive carrying relation and route")
+                if not witness(fr["visual_note"], body, carriers, cross_space=cross):
+                    reject("Actual frame lacks explicit visible carrying relation and route")
+                originals = []
+                for ref in t["source_refs"]:
+                    beat = beats[ref-1] if ref <= len(beats) else ""
+                    if isinstance(beat, str) and "原文依据：" in beat:
+                        originals.append(beat.split("原文依据：", 1)[1].split("｜", 1)[0])
+                if not any(witness(text, body, carriers, cross_space=cross) for text in originals):
+                    reject("Exact local original evidence does not establish the carrying relation and route")
+                for frame in shot.frames:
+                    if frame.view_of_actor(body_id) == "on_screen" and not passive(frame.visual_note, body):
+                        reject("Every visible body frame needs an explicit passive body depiction")
+                    if any(prop.state == "held" and prop.actor_id == body_id for prop in frame.props.values()):
+                        reject("A corpse cannot actively hold a prop")
+
+
 def _compile(source, plan, *, _placement_review=None):
     if _placement_review is not None and (_placement_review.get("schema") != "step01.source_placement_projection.v1"
             or _placement_review.get("ir_sha256") != plan_digest(source)):
         raise SpatialIrError("SOURCE_PLACEMENT_INVALID", "source_placement", "Review context does not bind this IR")
     ledger = _replay(source, chapter=True, _placement_preview=_placement_review is not None)
+    _verify_corpse_transports(source, plan, ledger)
     voices = _locked_voices(source, plan)
     identity = _object(source["identity"], "identity", required=("book_name", "book_index", "chapter_index"))
     book = _text(identity["book_name"], "identity.book_name")

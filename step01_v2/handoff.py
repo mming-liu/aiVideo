@@ -20,7 +20,7 @@ from step01_script_gen.chapter_handoff import (
 from step01_script_gen.constraints.world_state import replay_world_state
 
 from .chapter import _compile
-from .compiler import PRESENT, UNLOCATED, SpatialIrError, _location_state, _object, _replay
+from .compiler import PRESENT, UNLOCATED, SpatialIrError, _location_state, _object, _replay, require_held_capacity
 
 HANDOFF_SCHEMA = "step01.director-handoff/1"
 
@@ -38,6 +38,7 @@ def _terminal_state(ledger):
     tail = shot.frames[-1]
     actors = {key: _location_state(location) for key, location in sorted(tail.actors.items())}
     props = {key: prop.to_ir() for key, prop in sorted(tail.props.items())}
+    require_held_capacity(props, "handoff.props", code="HANDOFF_HELD_PROPS_OVER_LIMIT")
     return actors, props, {key: asdict(place) for key, place in sorted(tail.vehicles.items())}
 
 
@@ -382,6 +383,7 @@ def native_opening_contract(handoff, prior_source):
         "props": {key: {k: v for k, v in row.items() if k != "label"} for key, row in props.items()},
         "vehicle_locations": vehicles,
     }
+    require_held_capacity(initial["props"], "initial.props", code="HANDOFF_HELD_PROPS_OVER_LIMIT")
     locations = [*initial["actors"].values(), *vehicles.values(),
                  *(item["location"] for item in initial["props"].values() if "location" in item)]
     needed = set(vehicles) | {loc["space_id"] for loc in locations if "space_id" in loc}
@@ -1104,15 +1106,78 @@ def build_chapter_context_snapshot(
     return deepcopy(snapshot)
 
 
-def _passive_body_arrival(shot: dict, name: str, cast: set[str]) -> bool:
+def _typed_passive_transport_actions(raw_shot, body_id, actor_names, deceased, canon):
+    """Return only exact carrier-owned gait clauses from typed local transport.
+
+    This is not a general natural-language subject parser. Unmatched, ambiguous,
+    negated or mixed action clauses continue to fail closed.
+    """
+    import re
+    from step01_script_gen.chapter_handoff import _ACTIVE_LIVING_ACTION_RE, _clauses
+
+    frames = raw_shot.get("frames") or {}
+    segments = raw_shot.get("segments") or []
+    body = actor_names.get(body_id, "")
+    allowed = set()
+    if not body:
+        return allowed
+    for frame in [*(frames.get("samples") or []), frames.get("last")]:
+        for event in (frame or {}).get("events") or []:
+            transport = event.get("transport")
+            if (event.get("actor_id") != body_id or event.get("op") != "move"
+                    or event.get("state") != "corpse" or not isinstance(transport, dict)):
+                continue
+            ids = transport.get("carrier_actor_ids") or []
+            carriers = [actor_names.get(a, "") for a in ids]
+            index = transport.get("segment_index")
+            if (not carriers or not all(carriers) or len(set(carriers)) != len(carriers)
+                    or body in carriers or any(canon(n) in deceased for n in carriers)
+                    or type(index) is not int or not 0 <= index < len(segments)):
+                continue
+            # Each known carrier must occur exactly once in the explicit subject.
+            # The body is a named object of a carry verb, not the gait subject.
+            noun = re.escape(body) + r"(?:的)?(?:尸体|尸身|尸首|遗体|遗骸)"
+            relation = re.compile(
+                r"(?P<subject>.+?)(?:分抬|合抬|抬着|搬着|抬起|搬起|抬|搬)"
+                + noun + r"从(?P<origin>[^，。；！？、：]{1,24})(?:迈步|行走|走路)"
+            )
+            for clause in _clauses(str(segments[index].get("motion") or "")):
+                hit = relation.fullmatch(clause)
+                if not hit:
+                    continue
+                subject = re.split(r"和|与|及|、", hit["subject"])
+                origin = hit["origin"]
+                if (sorted(subject) == sorted(carriers)
+                        and not _ACTIVE_LIVING_ACTION_RE.search(origin)
+                        and not any(n in origin for n in actor_names.values() if n)
+                        and not any(word in origin for word in ("假死", "装死", "没有", "未", "准备", "打算", "不", "又", "突然"))):
+                    allowed.add(clause)
+    return allowed
+
+
+def _passive_body_arrival(shot: dict, name: str, cast: set[str], *, typed_actions=()) -> bool:
     """Require visible first-frame evidence attributed to this body, not a bystander."""
+    import re
     from step01_script_gen.chapter_handoff import (
         _attribute, _clauses, _death_hits, _named_living_action_in_text, _shot_text,
     )
 
     visible = any(row.get("name") == name and row.get("on_screen") is True
                   for row in (shot.get("frame_layouts") or {}).get("ff") or [])
-    if not visible or _named_living_action_in_text(_shot_text(shot), name):
+    if not visible:
+        return False
+    if typed_actions:
+        # Preserve actual field boundaries. Concatenating a preceding action
+        # with a following FF description falsely attributes the action to its body.
+        parts = [shot.get(k) for k in ("motion_desc", "ff_desc", "lf_desc", "prompt")]
+        parts += [k.get("desc") for k in shot.get("keyframes") or [] if isinstance(k, dict)]
+        for part in parts:
+            for clause in _clauses(str(part or "")):
+                if _named_living_action_in_text(clause, name):
+                    exact = re.sub(r"^\d+(?:\.\d+)?-\d+(?:\.\d+)?秒：", "", clause)
+                    if exact not in typed_actions:
+                        return False
+    elif _named_living_action_in_text(_shot_text(shot), name):
         return False
     return any(
         kind == "result" and _attribute(clause, start, end, kind, cast) == name
@@ -1165,9 +1230,28 @@ def validate_context_lifecycle_consistency(
                         continue
                     name = actor_names.get(event["actor_id"], "")
                     if event.get("state") == "corpse":
+                        transport = event.get("transport")
+                        if (isinstance(transport, dict) and event["op"] == "move"
+                                and frame is not frames.get("first") and timeline == PRESENT
+                                and _canon(name) in deceased and s_idx <= len(projected) and all(spoken)
+                                and compiled_script and transport.get("carrier_actor_ids")
+                                and all(_canon(actor_names.get(a, "")) not in deceased
+                                                            and a in actor_names
+                                                            for a in transport.get("carrier_actor_ids", []))
+                                and not any(v and _canon(v.get("speaker_name", "")) == _canon(name) for v in spoken)):
+                            # The exact source, frame, physical transport and actor linkage are
+                            # independently verified by compile_chapter. Projection integrity
+                            # is checked by the production gate, never infer death from a move.
+                            continue
                         if (event["op"] == "move" and frame is frames.get("first") and timeline == PRESENT
                                 and _canon(name) in deceased and s_idx <= len(projected) and all(spoken)
-                                and _passive_body_arrival(projected[s_idx - 1], name, set(actor_names.values()))):
+                                and _passive_body_arrival(
+                                    projected[s_idx - 1], name, set(actor_names.values()),
+                                    typed_actions=_typed_passive_transport_actions(
+                                        shot, event["actor_id"], actor_names, deceased, _canon,
+                                    ) if compiled_script and compiled_script.get("step01_v2_source_sha256")
+                                    == plan_digest(compiled_ir_or_actors) else (),
+                                )):
                             continue
                         issues.append({
                             "code": "LIFECYCLE_INVALID_CORPSE_MOVE", "shot_index": s_idx,

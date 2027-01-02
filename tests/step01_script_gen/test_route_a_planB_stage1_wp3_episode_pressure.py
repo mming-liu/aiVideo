@@ -244,3 +244,21 @@ def test_retained_cost_floor_excludes_greedy_pair_estimates(episode_env):
     assert diag["owner"] == "stage1"
     assert diag["retained_beat_floor_sec"] == 437.5
     assert diag["required_reduction_sec"] == 17.5
+
+def test_repack_balances_tiny_tail_without_touching_earlier_windows():
+    unit = es._make_pack_unit(0, "event", [
+        dict(beat={"uid": f"b{i}"}) for i in range(1, 8)], {},
+        visual_beat_sec=3.5, boundary_overhead_sec=2)
+    opts = dict(hard_max_sec=13, max_count=3, require_dialogue=False, protected_keys={},
+                visual_beat_sec=3.5)
+    def sizes(bins):
+        return [sum(len(u["beats"]) for u in group) for group in bins]
+    assert sizes(es._repack_beat_windows([unit], {}, **opts)) == [3, 3, 1]
+    balanced = es._repack_beat_windows([unit], {}, min_tail_sec=7, **opts)
+    assert sizes(balanced) == [3, 2, 2]
+    assert es._valid_episode_bins(balanced, hard_max_sec=13, max_count=3,
+                                  require_dialogue=False, protected_keys={})
+    # The only healthy cut would divide an existing handoff; keep the
+    # original legal partition rather than weakening its continuity.
+    assert sizes(es._repack_beat_windows([unit], {}, min_tail_sec=7,
+                  handoffs=[{"b5", "b6"}], **opts)) == [3, 3, 1]

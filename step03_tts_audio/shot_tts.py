@@ -627,7 +627,7 @@ def gen_narration_tts(script: dict, output_dir: Path, provider=None, *,
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     roles = [narration_role(e, script.get("characters") or []) for e in entries]
     _by_index = {str(s.get("index")): s for s in shots}
-    _units = {u["index"]: u for u in voice_units(plan, shots)
+    _units = {u["index"]: u for u in voice_units(plan, shots, full_shots=full_shots)
               if u["kind"] == "narration"}
     # 子集：只生成**完全落在本次镜头内**的旁白（他镜跳过、跨镜跳过、编号不变）。
     _subset_shots = full_shots if full_shots is not None else shots
@@ -664,7 +664,7 @@ def gen_narration_tts(script: dict, output_dir: Path, provider=None, *,
                     "文本（让对白与旁白各自能按序定位）后重跑：%s"
                     % (_i, _sid, _t[:24]))
     # ② **排版**：同镜多条声音按序、不重叠、核可用时长（与 step04 同一规则）
-    _tracks, _layout_problems = layout_voice_entries(voice_units(plan, shots), _win)
+    _tracks, _layout_problems = layout_voice_entries(voice_units(plan, shots, full_shots=full_shots), _win)
     import re as _re
     _layout_problems = [p for p in _layout_problems if p.startswith("N")
                         and int(_re.match(r"N(\d+)", p).group(1)) in _kept]

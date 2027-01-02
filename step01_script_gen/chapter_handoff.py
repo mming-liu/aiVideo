@@ -202,7 +202,8 @@ _CORPSE_NOUNS = ("尸体", "尸身", "尸首", "遗骸")
 _CORPSE_NOUN_PAT = r"(?:尸体|尸身|尸首|遗骸)"
 #: 旁观/处置类动词（自身姿态的「躺/卧/坐/站/立」单列：它们接「尸体」时
 #: 多半是在说**本人**是尸体，只有带方位后缀才按他人尸体剥离）。
-_CORPSE_OBSERVE_VERB_PAT = r"(?:跪|站|坐|立|蹲|伏|趴|靠|倚|守|扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|见到|看到|看见|望见|瞥见|目睹)"
+_CORPSE_APPROACH_VERB_PAT = r"(?:靠近|接近|走近|挪近|凑近|贴近|走向|绕过)"
+_CORPSE_OBSERVE_VERB_PAT = r"(?:跪|站|坐|立|蹲|伏|趴|靠|倚|守|扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|见到|看到|看见|望见|瞥见|目睹|" + _CORPSE_APPROACH_VERB_PAT + ")"
 _CORPSE_LOC_PAT = r"(?:旁|旁边|旁侧|一侧|边上|附近|左右)"
 #: 「<某人>的尸体 + 方位」（`杨旭的尸体旁`）——带方位后缀的才必然是**他人**的；
 #: 不带方位的「<X>的尸体」可能是本条自己的尸身叙写，不剥。
@@ -218,11 +219,16 @@ _CORPSE_OBSERVE_LOC_RE = re.compile(
     + _CORPSE_NOUN_PAT + _CORPSE_LOC_PAT)
 #: 交互动词直接带尸体（`扶着尸体` / `抬着尸体`）——自身姿态动词不在此列。
 _CORPSE_HANDLE_RE = re.compile(
-    r"(?:(?:扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|守)(?:着|起)?|见到|看到|看见|望见|瞥见|目睹)"
-    + _CORPSE_NOUN_PAT)
+    r"(?:(?:扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|守)(?:着|起)?|见到|看到|看见|望见|瞥见|目睹|"
+    + _CORPSE_APPROACH_VERB_PAT + ")" + _CORPSE_NOUN_PAT)
 #: 句内旁观/方位动词（`_attribute` 判名词类标记是否在指他人）。
 _CORPSE_OBSERVER_CONTEXT_RE = re.compile(
-    r"(?:" + _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)|见到|看到|看见|望见|瞥见|目睹)")
+    r"(?:" + _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)|见到|看到|看见|望见|瞥见|目睹|"
+    + _CORPSE_APPROACH_VERB_PAT + ")")
+# Corpse nouns denote an entity, unlike a death predicate. Only an explicit
+# owner or a self-state construction may bind a name to that entity.
+_CORPSE_SELF_STATE_RE = re.compile(
+    r"(?:(?:已|已经|早已|竟|却|只)?(?:是|成为|变成|成了|化为|化作)(?:一具|具|一副)?)")
 
 
 def _strip_observed_corpse(text: str) -> str:
@@ -242,7 +248,8 @@ def _corpse_points_at_other(clause: str, marker_start: int) -> bool:
     """名词类死亡标记前是否紧邻旁观/方位动词（= 该「尸体」是别人的）."""
     head = clause[max(0, marker_start - 14):marker_start]
     head = re.split(r"[，。；！？,;]", head)[-1]
-    return bool(_CORPSE_OBSERVER_CONTEXT_RE.search(head))
+    return bool(_CORPSE_OBSERVER_CONTEXT_RE.search(head)
+                or _CORPSE_HANDLE_RE.search(head + clause[marker_start:]))
 
 
 RESURRECTION_MARKERS = ("复活", "重生", "死而复生", "起死回生", "假死")
@@ -415,16 +422,21 @@ def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
         # 名词类标记（尸体/尸身/尸首）在同句旁观/方位动词之后时，指的是**别人**
         # 的遗体（"听香跪在冰冷的尸体旁"），不归给句内最近人名——返回空串交
         # `pending_death_review`，不误杀活人（2026-12-06 复核 P1）。
-        if clause[start:end] in _CORPSE_NOUNS and _corpse_points_at_other(clause, start):
-            # A directly named possessive corpse remains death evidence for
-            # its owner, not for the perceiver. Repeated/self names are
-            # ambiguous; retain them for independent review.
+        if clause[start:end] in _CORPSE_NOUNS:
+            observed = _corpse_points_at_other(clause, start)
+            # A directly named possessive corpse is evidence for its owner,
+            # not for a nearby observer. An earlier same-name observer is
+            # ambiguous (e.g. seeing one's own body) and requires review.
             owners = {(i, n) for i, e, n in occ if clause[e:start] == "的"}
             if len(owners) == 1:
                 owner_at, owner = next(iter(owners))
-                if not any(n == owner and i < owner_at for i, _e, n in occ):
+                if not observed or not any(n == owner and i < owner_at for i, _e, n in occ):
                     return owner
-            return ""
+            if observed or owners:
+                return ""
+            explicit = {(i, n) for i, e, n in occ if e <= start and
+                        (not clause[e:start] or _CORPSE_SELF_STATE_RE.fullmatch(clause[e:start]))}
+            return next(iter(explicit))[1] if len(explicit) == 1 else ""
         inside = [(i, n) for i, e, n in occ if i >= 0 and e > start and i < end]
         if inside:
             return max(inside)[1]
@@ -491,8 +503,16 @@ def _is_dead(entry: dict, cast=()) -> bool:
                 if re.search(r"确认|发现|得知|察觉|看见|听闻|目睹|判定", before):
                     continue
                 who = _attribute(clause, start, end, cls, names)
-                if not who or who == owner:
+                if who == owner:
                     return True
+                if not who:
+                    if clause[start:end] not in _CORPSE_NOUNS:
+                        return True
+                    # A bare noun in a *layout's own state* is valid only at
+                    # the start or in an explicit self-state construction.
+                    # Unbound object nouns after an action cannot kill owner.
+                    if not before.strip() or _CORPSE_SELF_STATE_RE.fullmatch(before.strip()):
+                        return True
     return False
 
 

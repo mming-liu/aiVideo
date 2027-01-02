@@ -585,16 +585,68 @@ _PLAN_AUDIT_EXCLUDED_KEYS = ("plan_verification", "plan_revision",
                              "verification_rejected", "verification_context")
 
 
-def _compact_plan_for_audit(plan: dict | None) -> dict:
-    """送审用的 plan 视图：浅拷贝后剔除 `_PLAN_AUDIT_EXCLUDED_KEYS`.
+def _compact_plan_for_audit(plan: dict | None, novel_text: str = "") -> dict:
+    """Render the actual delivery scope, never rewrite the frozen input.
 
-    只做**顶层键**剔除，不改任何计划内容——`shot_beats` / `voice_units` /
-    `required_facts` 等送审依据原样保留。非 dict 输入按空计划处理（与旧行为
-    `plan or {}` 一致）。
+    A native Route A episode still needs the complete novel as context. Its
+    full parent voice contract and uncut event summaries, however, are not
+    additional local delivery obligations. Verify the exact child projection
+    before removing those parent-only fields from the model's view.
     """
     if not isinstance(plan, dict):
         return {}
-    return {k: v for k, v in plan.items() if k not in _PLAN_AUDIT_EXCLUDED_KEYS}
+    compact = {k: v for k, v in plan.items() if k not in _PLAN_AUDIT_EXCLUDED_KEYS}
+    scope = plan.get("episode_context")
+    if not isinstance(scope, dict) or (plan.get("lightweight_plan") or {}).get("route") != "two_stage_v2":
+        return compact
+
+    from shared.presentation_contract import view_from_plan
+    from step01_script_gen.lightweight_plan_two_stage import _source_menu
+    from step01_script_gen.plan_voice_route import verify
+
+    contract = plan["voice_contract"]
+    view, errors = view_from_plan(plan)
+    if errors or not novel_text:
+        raise ValueError("Invalid native episode audit scope")
+    _, menu = _source_menu(novel_text, float(contract["cap"]))
+    verify(plan, view, novel_text, menu)
+    all_rows = {f"b{i:02d}": row for i, row in enumerate(contract["stage2"]["shot_beats"], 1)}
+    selected = scope["parent_beats"]
+    if not selected or len(selected) != len(set(selected)):
+        raise ValueError("Invalid parent beat audit scope")
+    summaries = {e["id"]: e["summary"] for e in contract["stage1"]["events"]}
+    order = list(dict.fromkeys(all_rows[key]["event_id"] for key in selected))
+    event_scope = []
+    local_events = []
+    start, end = list(all_rows).index(selected[0]), list(all_rows).index(selected[-1])
+    for eid in order:
+        current = [key for key in selected if all_rows[key]["event_id"] == eid]
+        entire = [key for key, row in all_rows.items() if row["event_id"] == eid]
+        prior = [key for key in entire if list(all_rows).index(key) < start]
+        deferred = [key for key in entire if list(all_rows).index(key) > end]
+        if set(current + prior + deferred) != set(entire):
+            raise ValueError("Native audit episode does not cover contiguous event scope")
+        # A complete event retains the original event summary. A cut event
+        # uses only the exact locked local beat descriptions.
+        text = summaries[eid] if not prior and not deferred else "；".join(all_rows[k]["text"] for k in current)
+        local_events.append(text)
+        event_scope.append({"event_id": eid, "current_parent_beats": current,
+                            "earlier_parent_beats": prior, "later_parent_beats": deferred})
+
+    compact.pop("voice_contract", None)
+    compact.update(main_events=local_events, key_scenes=local_events,
+                   causal_chain=["→".join(local_events)], climax=all_rows[selected[-1]]["text"],
+                   episode_context={**scope, "events": local_events})
+    if scope.get("episode_index") != scope.get("episode_count"):
+        compact["end_hook"] = all_rows[selected[-1]]["text"]
+    compact["episode_audit_scope"] = {
+        "episode_index": scope["episode_index"], "episode_count": scope["episode_count"],
+        "parent_to_local_beats": {key: i for i, key in enumerate(selected, 1)},
+        "current_fact_uids": list(plan["fact_uids"]), "events": event_scope,
+        "delivery_rule": "原文全文仅供来源、因果、身份、生死时序核验；本集仅须完整交付当前冻结节拍、事实与声音。"
+                         "不得要求提前播出后续集义务，也不得以其替代本集缺失；跨集事件只核本集承载片段。",
+    }
+    return compact
 
 
 def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
@@ -632,7 +684,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
 # 故事规划
-{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
+{json.dumps(_compact_plan_for_audit(plan, novel_text), ensure_ascii=False)}
 
 # 本轮复查范围（delta）：镜 {scope_txt}——只输出属于这些镜头的 issues
 # （范围外镜头仅作上下文参考，不要为它们输出问题）
@@ -670,7 +722,7 @@ def _audit_context_block(novel_text: str, plan: dict | None, script: dict) -> st
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
 # 故事规划
-{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
+{json.dumps(_compact_plan_for_audit(plan, novel_text), ensure_ascii=False)}
 
 # 当前分镜（本节编号即问题清单里 `issue_index` 所依据的版本）
 {json.dumps(_compact_script(script), ensure_ascii=False)}""")
@@ -824,7 +876,7 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
 # 故事规划
-{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
+{json.dumps(_compact_plan_for_audit(plan, novel_text), ensure_ascii=False)}
 
 # 本轮待核销阻塞清单（pending_issues，共 {len(pending_compact)} 条）
 {json.dumps(pending_compact, ensure_ascii=False)}
@@ -889,8 +941,16 @@ def director_fact_delivery(plan, script, scope=None):
                 [w.get("voice_ref"), w.get("speaker"), w.get("text")] for w in windows
             ]})
         if rows or not scope:
-            output.append({"fact": f"F{number}", "claim": str(fact).split("｜", 1)[0],
-                           "declared": carrier, "shots": rows})
+            entry = {"fact": f"F{number}", "claim": str(fact).split("｜", 1)[0],
+                     "declared": carrier, "shots": rows}
+            scope_ctx = plan.get("episode_context") or {}
+            parent = scope_ctx.get("parent_beats") or []
+            uids = plan.get("fact_uids") or []
+            if parent and len(uids) == len(plan["required_facts"]):
+                entry["fact_uid"] = uids[number - 1]
+                entry["parent_beats"] = [parent[int(b) - 1] for b in sorted(beats, key=int)
+                                         if b.isdigit() and 1 <= int(b) <= len(parent)]
+            output.append(entry)
     return output
 
 
@@ -1013,7 +1073,7 @@ def audit_prompt_cost_breakdown(
         pending_issues=pending_issues,
     )
     novel_part = (novel_text or "")[:AUDIT_NOVEL_MAX_CHARS]
-    plan_part = _dump_compact_json(_compact_plan_for_audit(plan))
+    plan_part = _dump_compact_json(_compact_plan_for_audit(plan, novel_text))
     script_part = _dump_compact_json(_compact_script(script))
     metadata_part = _dump_compact_json(content_metadata(metadata))
     rules_part = (

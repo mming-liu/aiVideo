@@ -81,10 +81,79 @@ def _prop_keyword_present(text: str, keyword: str) -> bool:
     # exact occurrences; a separate mention of the picture still counts.
     if keyword == "画":
         text = text.replace("画面", "\0\0")
+    if keyword == "酒":
+        # A hotel names a location, not a drink. Other occurrences still count.
+        text = text.replace("酒店", "\0\0")
     return keyword in text
 
 
-def _check_prop_consistency(shots: list[dict]) -> dict:
+def _director_prop_boundary(script: dict, left: dict, right: dict) -> bool:
+    """Complete native LF/FF ledger equality disproves lexical disappearance.
+
+    Changed/unknown states fall back to the original check. Native compiler
+    event replay remains authoritative for all physical transitions.
+    """
+    from step01_script_gen.director_projection import is_director_projection
+
+    if not is_director_projection(script) or not re.fullmatch(
+            r"[0-9a-f]{64}", str(script.get("step01_v2_source_sha256", ""))):
+        return False
+    props = script.get("props")
+    if not isinstance(props, list) or not props:
+        return False
+    ids = [p.get("id") for p in props if isinstance(p, dict)]
+    if (len(ids) != len(props) or any(not isinstance(i, str) or not i for i in ids)
+            or len(ids) != len(set(ids))):
+        return False
+
+    def frame(shot, key):
+        states = shot.get("frame_prop_states")
+        availability = shot.get("director_prop_availability")
+        views = shot.get("director_frame_views")
+        delta = shot.get("director_state_delta")
+        if (not isinstance(states, dict) or not isinstance(availability, list)
+                or not isinstance(views, dict) or not isinstance(delta, dict)
+                or not isinstance(delta.get("changes"), list)):
+            return None
+        rows = states.get(key)
+        view = views.get(key)
+        if not isinstance(rows, list) or not isinstance(view, dict):
+            return None
+        scopes = view.get("scopes")
+        if (not isinstance(scopes, list) or not scopes or any(
+                not isinstance(s, dict) or not s.get("space_id")
+                or s.get("coverage") not in ("full", "partial")
+                or not isinstance(s.get("included_regions"), list)
+                or not isinstance(s.get("excluded_regions"), list)
+                for s in scopes)):
+            return None
+        out = {}
+        for row in rows:
+            if not isinstance(row, dict) or row.get("state") not in ("placed", "held", "worn"):
+                return None
+            pid = row.get("id")
+            if (not isinstance(pid, str) or pid not in ids or pid in out
+                    or not row.get("space_id") or not row.get("region_id")
+                    or (row["state"] in ("held", "worn") and not row.get("holder"))):
+                return None
+            out[pid] = row
+        for row in availability:
+            if not isinstance(row, dict):
+                return None
+            if row.get("frame") != key:
+                continue
+            pid = row.get("id")
+            if (not isinstance(pid, str) or pid not in ids or pid in out
+                    or row.get("state") not in ("not_present", "unlocated")):
+                return None
+            out[pid] = {k: v for k, v in row.items() if k != "frame"}
+        return out if set(out) == set(ids) else None
+
+    previous, following = frame(left, "lf"), frame(right, "ff")
+    return previous is not None and following is not None and previous == following
+
+
+def _check_prop_consistency(shots: list[dict], *, script: dict | None = None) -> dict:
     """检查道具连贯性（检查项2）：上一镜道具的状态、位置与下一镜是否一致."""
     issues = []
     warnings = []
@@ -118,6 +187,8 @@ def _check_prop_consistency(shots: list[dict]) -> dict:
                     # 排除明显场景切换的情况（如从室内到室外）
                     # 这里简化处理，仅作警告
                     if any(kw in next_prompt for kw in ["继续", "仍然", "依然", "仍是"]):
+                        if script is not None and _director_prop_boundary(script, shot, next_shot):
+                            continue
                         issues.append(
                             f"镜头{idx}→{next_idx}: 道具\"{prop}\"在镜头{idx}出现，"
                             f"但镜头{next_idx}未提及，可能道具连贯性问题"

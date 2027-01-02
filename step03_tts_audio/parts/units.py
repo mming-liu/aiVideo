@@ -186,7 +186,7 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
 
     if entries:
         _win, _ = _pc("_compute_voice_windows", script, shots)
-        tracks, _problems = layout_voice_entries(voice_units(plan, shots), _win)
+        tracks, _problems = layout_voice_entries(voice_units(plan, shots, full_shots=full_shots), _win)
         _track_by_id = {t["id"]: t for t in tracks if t.get("kind") == "narration"}
         for i, entry in enumerate(entries, 1):
             if i not in _kept_narr:
@@ -200,7 +200,7 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
             if not text:
                 continue
             run = [str(s) for s in
-                   next((u["shot_indexes"] for u in voice_units(plan, shots)
+                   next((u["shot_indexes"] for u in voice_units(plan, shots, full_shots=full_shots)
                          if u["kind"] == "narration" and u["index"] == i), [])]
             tr = _track_by_id.get("N%d" % i) or {}
             end = _win.get(run[-1], (0.0, 0.0))[1] if run else 0.0

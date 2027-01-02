@@ -274,7 +274,51 @@ def _voice_span_override(plan, entry, shots, declared_shots):
     if str(entry.get("text") or "") not in str(first.get("narration_segment") or ""):
         raise ValueError("voice_span_invalid: %s 首镜未完整登记原句" % entry.get("id"))
     return ids
-def voice_units(plan, shots) -> list:
+def _director_narration_span(execution, shots, ref, declared_shots):
+    """Prove an actual contiguous narration from compiler-owned speech windows.
+
+    Resolved coordinates are the authorized playback projection, including
+    explicitly mapped compliance text. Never infer location from frozen text
+    alone, and never fall back to the legacy sentence matcher on failure.
+    """
+    from shared.speech_execution import STATUS_RESOLVED, render_director_speech_text
+    from .voice_represent import _shot_indexes_consecutive
+    if execution.get("status") != STATUS_RESOLVED:
+        return []
+    voice = execution.get("voices", {}).get(ref)
+    if not voice or voice.get("kind") != "narration":
+        return []
+    text = voice.get("text") or ""
+    cursor = 0
+    result = []
+    positions = []
+    for pos, shot in enumerate(shots):
+        sid = shot.get("index")
+        rows = execution.get("shots", {}).get(sid, {}).get("windows", [])
+        own = [w for w in rows if w["voice_ref"] == ref]
+        if not own:
+            continue
+        if str(sid) not in declared_shots:
+            return []
+        projected, _ = render_director_speech_text(
+            [(w["text"], execution["voices"][w["voice_ref"]]["kind"], w.get("speaker", "")) for w in rows])
+        if shot.get("narration_segment") != projected:
+            return []
+        for w in own:
+            start, end = w["text_span"]
+            if start != cursor or end <= start or end > len(text) or w["text"] != text[start:end]:
+                return []
+            cursor = end
+        result.append(str(sid))
+        positions.append(pos)
+    if (not result or cursor != len(text)
+            or positions != list(range(positions[0], positions[0] + len(positions)))
+            or not _shot_indexes_consecutive(result)):
+        return []
+    return result
+
+
+def voice_units(plan, shots, *, full_shots=None) -> list:
     """声音条目 → **镜头或连续片段**（成片里的实际落点）——生成验收与音轨消费共用.
 
     每条返回 `{kind, index, id, text, source, fact_refs, start_shot, end_shot,
@@ -307,8 +351,25 @@ def voice_units(plan, shots) -> list:
         return []
     _shots = [s for s in (shots or []) if isinstance(s, dict)]
     from shared.speech_execution import plan_declares_contract, resolve_speech_execution
-    playback = (resolve_speech_execution({"shots": _shots}, plan=plan)["voices"]
-                if plan_declares_contract(plan) else {})
+    declared_contract = plan_declares_contract(plan)
+    full = [row for row in (full_shots or []) if isinstance(row, dict)]
+    # A selected subset must derive complete unit locations from the full
+    # authoritative projection. Never turn missing out-of-subset windows into
+    # a legacy text match, or truncate an audio unit.
+    native = declared_contract and any("director_state_delta" in sh for sh in [*_shots, *full])
+    if native and full_shots is not None:
+        by_index = {str(sh.get("index")): sh for sh in full}
+        chosen = {str(sh.get("index")) for sh in _shots}
+        same = len(by_index) == len(full) and len(chosen) == len(_shots) and all(
+            str(sh.get("index")) in by_index and sh == by_index[str(sh.get("index"))] for sh in _shots)
+        units = voice_units(plan, full)
+        for unit in units:
+            span = unit["shot_indexes"]
+            if not same or not set(span) <= chosen:
+                unit.update(start_shot=None, end_shot=None, shot_indexes=[], n_shots=0)
+        return units
+    execution = resolve_speech_execution({"shots": _shots}, plan=plan) if declared_contract else {}
+    playback = execution.get("voices", {})
     # **两套坐标并存，不许混用**（复核第 8 轮 P1）：
     #   镜头坐标 `_shot_pos`：镜头序号 → 在完整镜头列表里的位置（判「连续片段」用）；
     #   单元坐标 `_unit_pos`：镜头序号 → 在**文本单元序列**里的下标（喂匹配器用）。
@@ -351,41 +412,44 @@ def voice_units(plan, shots) -> list:
         _sids = _decl.get((e["kind"], e["index"])) or []
         _first = _sids[0] if _sids else None
         _span: list = []
-        _authorized = plan_voice_cross_shot_spans(
-            plan, voice_id=e.get("id"), text=e["text"],
-        )
-        # 起点：声明承载它的**任一**镜头（坐标在这里从镜头坐标换成单元坐标）。
-        # 2026-11-07（run13/run15 实测）：一个节拍可由多镜共同承载，旁白完全可能
-        # 落在**后**一镜（前一镜在说别的）。旧实现只取「第一个有文本的声明镜头」当
-        # 起点，后一镜的合法落点被漏判 → 假阴性 plan_refs_narration_missing。
-        # 现在遍历全部声明镜头作候选起点，任一起点能完整匹配（或按句末跨镜拼回）
-        # 即算合法落点。
-        _starts = [_unit_pos[_s] for _s in _sids if _s in _unit_pos]
-        _hit = False
-        _units: list = []
-        for _cand_start in _starts:
-            _hit, _join, _units = _line_span_in_units(
-                e["text"], units_raw, _cand_start,
-                authorized_spans=_authorized,
-                unit_shots=_unit_shot,
+        if native and e["kind"] == "narration":
+            _span = _director_narration_span(execution, _shots, e["id"], _sids)
+        else:
+            _authorized = plan_voice_cross_shot_spans(
+                plan, voice_id=e.get("id"), text=e["text"],
             )
+            # 起点：声明承载它的**任一**镜头（坐标在这里从镜头坐标换成单元坐标）。
+            # 2026-11-07（run13/run15 实测）：一个节拍可由多镜共同承载，旁白完全可能
+            # 落在**后**一镜（前一镜在说别的）。旧实现只取「第一个有文本的声明镜头」当
+            # 起点，后一镜的合法落点被漏判 → 假阴性 plan_refs_narration_missing。
+            # 现在遍历全部声明镜头作候选起点，任一起点能完整匹配（或按句末跨镜拼回）
+            # 即算合法落点。
+            _starts = [_unit_pos[_s] for _s in _sids if _s in _unit_pos]
+            _hit = False
+            _units: list = []
+            for _cand_start in _starts:
+                _hit, _join, _units = _line_span_in_units(
+                    e["text"], units_raw, _cand_start,
+                    authorized_spans=_authorized,
+                    unit_shots=_unit_shot,
+                )
+                if _hit:
+                    break
             if _hit:
-                break
-        if _hit:
-            _cand = [_unit_shot[_u] for _u in _units
-                     if 0 <= _u < len(_unit_shot)]
-            # **连续片段按镜头坐标连续**：中间夹一个没有文本的镜头 = 声音被切断
-            # （空镜中断承载）。只在单元序列里连续是不够的——那正是反例 2 的假绿。
-            # 同时按 `shot.index` 数值严格相邻校验（与 check_script_dialogue_integrity
-            # 同源）：镜头列表里没有空镜对象但镜号 [1,3] 跳号也不得算合法跨镜承载。
-            if (_cand
-                    and all(_shot_pos[_cand[_i + 1]] == _shot_pos[_cand[_i]] + 1
-                            for _i in range(len(_cand) - 1))
-                    and _shot_indexes_consecutive(_cand)):
-                _span = _cand
-        _override = _voice_span_override(plan, e, _shots, _sids)
-        if _override is not None:
-            _span = _override
+                _cand = [_unit_shot[_u] for _u in _units
+                         if 0 <= _u < len(_unit_shot)]
+                # **连续片段按镜头坐标连续**：中间夹一个没有文本的镜头 = 声音被切断
+                # （空镜中断承载）。只在单元序列里连续是不够的——那正是反例 2 的假绿。
+                # 同时按 `shot.index` 数值严格相邻校验（与 check_script_dialogue_integrity
+                # 同源）：镜头列表里没有空镜对象但镜号 [1,3] 跳号也不得算合法跨镜承载。
+                if (_cand
+                        and all(_shot_pos[_cand[_i + 1]] == _shot_pos[_cand[_i]] + 1
+                                for _i in range(len(_cand) - 1))
+                        and _shot_indexes_consecutive(_cand)):
+                    _span = _cand
+            _override = _voice_span_override(plan, e, _shots, _sids)
+            if _override is not None:
+                _span = _override
         text = (playback.get(e["id"]) or {}).get("text", e["text"])
         out.append({"kind": e["kind"], "index": e["index"], "id": e["id"],
                     "text": text, "source": e["source"],

@@ -545,6 +545,120 @@ def capacity_requirements_with_aliases(directory, schedule, proof):
             for r in proof["vehicles"]]
 
 
+REVEAL_SCHEMA = "director_scoped_region_identity_reveal"
+REVEAL_PHASE = "step01_v2_region_identity_reveal"
+REVEAL_SYSTEM = "独立核验原文同一物理人物。只输出JSON；证据不足时两个字段均为空。"
+
+
+def _reveal_packet(plan, proof, arrival, episode_index):
+    if not proof or arrival["episode_index"] != episode_index:
+        return None
+    from .actor_identity import base_identity_proof, verify_identity_proof
+    proof = verify_identity_proof(base_identity_proof(proof), plan)
+    label = arrival["actor_label"]
+    if any(label in [g["canonical"], *g["aliases"]] for g in proof["groups"]):
+        return None
+    fact = arrival["source_ref"].rsplit(".e", 1)[0]
+    groups = [g for g in proof["groups"] if any(e["fact_id"] == fact for e in g["evidence"])]
+    beats = plan.get("shot_beats") or []
+    index = arrival["beat_ref"] - 1
+    if not groups or not 0 <= index < len(beats):
+        return None
+    bare = {k: v for k, v in arrival.items() if k != "scoped_identity_binding"}
+    return {"version": 1, "plan_sha256": plan_digest(plan), "identity_proof_sha256": proof["proof_sha256"],
+            "episode_index": episode_index, "arrival": bare,
+            "neighbor_beats": [{"beat_ref": i + 1, "beat": beats[i]}
+                               for i in range(max(0, index - 1), min(len(beats), index + 2))],
+            "candidate_groups": groups}
+
+
+def _reveal_prompt(packet):
+    return ("判断该原文位置的匿名到达者是否被相邻精确原文明确揭示为已批准身份组的一员。"
+            "若可确认，返回该组canonical及本次原文中指向该人的具体称谓registry_alias（必须逐字位于arrival.beat_evidence，"
+            "比actor_label更具体，且不是既有组名）。二者仅在这一episode和beat的到达及其连续物理人物有效；"
+            "不能用含糊代词、猜测、导演文案或候选唯一性批准。证据不足则均为空。\n"
+            + json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+def _reveal_archive_rows(packet, ledger):
+    if ledger is None:
+        return []
+    try:
+        ledger = Path(ledger).absolute()
+        if ledger.resolve(strict=True) != ledger:
+            return []
+        digest = hashlib.sha256(("system:" + REVEAL_SYSTEM + "\nuser:" + _reveal_prompt(packet)).encode("utf8")).hexdigest()
+        return [r for line in ledger.read_text(encoding="utf-8-sig").splitlines() if line.strip()
+                for r in [json.loads(line)] if r.get("schema") == REVEAL_SCHEMA and r.get("phase") == REVEAL_PHASE
+                and r.get("prompt_sha256") == digest]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def _reveal_decision(packet, ledger):
+    rows = _reveal_archive_rows(packet, ledger)
+    if len(rows) != 1:
+        return None
+    r = rows[0]
+    try:
+        cid = r["call_id"]
+        if (not isinstance(cid, str) or not cid.isascii() or not cid.isalnum() or r.get("ok") is not True
+                or r.get("archived") is not True or r.get("truncated") is not False or r.get("finish_reason") != "stop" or r.get("error")):
+            return None
+        directory = Path(ledger).absolute().parent / "step01_call_bodies"
+        path = directory / (cid + ".txt")
+        if directory.resolve(strict=True) != directory or path.resolve(strict=True) != path or Path(r["response_path"]).resolve(strict=True) != path:
+            return None
+        data = path.read_bytes()
+        if len(data) != r.get("response_bytes") or hashlib.sha1(data).hexdigest() != r.get("response_sha1"):
+            return None
+        answer = json.loads(data)
+        if not isinstance(answer, dict) or answer.keys() != {"canonical", "registry_alias"}:
+            return None
+        canonical, alias = answer["canonical"], answer["registry_alias"]
+        label = packet["arrival"]["actor_label"]
+        known = {n for g in packet["candidate_groups"] for n in [g["canonical"], *g["aliases"]]}
+        if (canonical not in {g["canonical"] for g in packet["candidate_groups"]} or not isinstance(alias, str)
+                or not label in alias or len(label) >= len(alias) or alias != alias.strip() or alias in known
+                or alias not in packet["arrival"]["beat_evidence"]):
+            return None
+        return {"canonical": canonical, "registry_alias": alias, "review_call_id": cid,
+                "packet_sha256": plan_digest(packet)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def capacity_with_scoped_reveals(requirements, plan, proof, episode_index, ledger, *, budget=None):
+    """An additive, episode-bound archive receipt, not a chapter/global alias."""
+    from copy import deepcopy
+    result = deepcopy(requirements or [])
+    for vehicle in result:
+        for role in vehicle.get("required_regions", []):
+            for arrival in role.get("arrivals", []):
+                arrival.pop("scoped_identity_binding", None)
+                packet = _reveal_packet(plan, proof, arrival, episode_index)
+                if not packet:
+                    continue
+                if budget is not None and not _reveal_archive_rows(packet, ledger) and budget.has_remaining(3):
+                    from _text_gen import TextGenerationRequest, create_service
+                    from shared.call_ledger import call_phase, ledger_path
+                    if ledger is not None and ledger_path() is not None and Path(ledger).absolute() == Path(ledger_path()).absolute():
+                        props = {"canonical": {"type": "string", "enum": ["", *[g["canonical"] for g in packet["candidate_groups"]]]},
+                                 "registry_alias": {"type": "string"}}
+                        schema = {"name": REVEAL_SCHEMA, "strict": True, "schema": {"type": "object", "properties": props,
+                                  "required": list(props), "additionalProperties": False}}
+                        budget.record_logical("capacity_review")
+                        budget.consume("capacity_review")
+                        with call_phase(REVEAL_PHASE):
+                            create_service().generate(TextGenerationRequest(system_prompt=REVEAL_SYSTEM,
+                                user_prompt=_reveal_prompt(packet), json_schema=schema, max_tokens=1500,
+                                timeout_sec=180, temperature=0.1, reasoning_effort="medium"))
+                decision = _reveal_decision(packet, ledger)
+                if decision:
+                    arrival["scoped_identity_binding"] = decision
+    return result
+
+
 def capacity_issues(skeleton, requirements, episode_index):
     issues = []
     spaces = skeleton.get("spaces") or []
@@ -563,6 +677,14 @@ def capacity_issues(skeleton, requirements, episode_index):
             continue  # The original compiler shape/dimension checks own malformed assets.
         matched_spaces = [s for s in spaces if s.get("scene_object") == asset.get("id") and s.get("kind") == "vehicle"]
         required_roles = {reg["role"] for reg in row.get("required_regions", [])}
+        for region_spec in row.get("required_regions", []):
+            for arrival in region_spec["arrivals"]:
+                binding = arrival.get("scoped_identity_binding")
+                if arrival["episode_index"] != episode_index or not binding:
+                    continue
+                if any(a.get("name") == binding["registry_alias"] for a in skeleton.get("actors", [])):
+                    issues.append({"code": "CHAPTER_REGION_ACTOR_DUPLICATE", "path": "actors",
+                                   "message": f"Independently reviewed {arrival['beat_uid']} identifies {binding['registry_alias']!r} as {binding['canonical']!r}. Use the existing single physical actor from the start; do not register the narrative alias."})
         if required_roles:
             resolved = [resolve_vehicle_region(row, reg, asset, matched_spaces[0])
                         for reg in row.get("required_regions", [])] if len(matched_spaces) == 1 else []
@@ -578,12 +700,89 @@ def capacity_issues(skeleton, requirements, episode_index):
     return issues
 
 
-def region_arrival_issues(source, projected, plan, requirements, episode_index, *, visual_actor_obligations=()):
+ARRIVAL_REVIEW_SCHEMA = "director_scoped_region_arrival_review"
+ARRIVAL_REVIEW_PHASE = "step01_v2_region_arrival_review"
+ARRIVAL_REVIEW_SYSTEM = "独立原文物理主体复核。只返回JSON；不得补写故事、别名或动作。"
+
+
+def _arrival_review_prompt(packet):
+    return ("只判断精确原文中本次匿名主体是否确指候选中实际到达指定区域的同一个物理人物。"
+            "结合冻结镜头的事件、目的和原文，不得仅凭唯一可选者推定身份。若不同、歧义或证据不足，返回空 actor_id。"
+            "只选择给定候选 actor_id；仅对此源位置、此镜、此目的地有效，不是全局别名。\n"
+            + json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+def _arrival_archive_rows(packet, ledger):
+    if ledger is None:
+        return []
+    try:
+        ledger = Path(ledger).absolute()
+        if ledger.resolve(strict=True) != ledger:
+            return []
+        digest = hashlib.sha256(("system:" + ARRIVAL_REVIEW_SYSTEM + "\nuser:" + _arrival_review_prompt(packet)).encode("utf8")).hexdigest()
+        return [r for line in ledger.read_text(encoding="utf-8-sig").splitlines() if line.strip()
+                for r in [json.loads(line)] if r.get("schema") == ARRIVAL_REVIEW_SCHEMA
+                and r.get("phase") == ARRIVAL_REVIEW_PHASE and r.get("prompt_sha256") == digest]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def _reviewed_arrival_actor(packet, ledger):
+    rows = _arrival_archive_rows(packet, ledger)
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    try:
+        call_id = row["call_id"]
+        if (not isinstance(call_id, str) or not call_id.isascii() or not call_id.isalnum()
+                or row.get("ok") is not True or row.get("archived") is not True
+                or row.get("truncated") is not False or row.get("finish_reason") != "stop" or row.get("error")):
+            return None
+        directory = Path(ledger).absolute().parent / "step01_call_bodies"
+        body = directory / (call_id + ".txt")
+        if directory.resolve(strict=True) != directory or body.resolve(strict=True) != body or Path(row["response_path"]).resolve(strict=True) != body:
+            return None
+        data = body.read_bytes()
+        if len(data) != row.get("response_bytes") or hashlib.sha1(data).hexdigest() != row.get("response_sha1"):
+            return None
+        answer = json.loads(data)
+        if not isinstance(answer, dict) or answer.keys() != {"actor_id"}:
+            return None
+        actor_id = answer["actor_id"]
+        return actor_id if actor_id in {r["actor_id"] for r in packet["candidates"]} else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def review_scoped_arrivals(packets, budget, ledger):
+    """Only request review for mechanically verified exact local transitions."""
+    from _text_gen import TextGenerationRequest, create_service
+    from shared.call_ledger import call_phase, ledger_path
+
+    if ledger is None or ledger_path() is None or Path(ledger).absolute() != Path(ledger_path()).absolute():
+        return
+    for packet in packets:
+        if _arrival_archive_rows(packet, ledger) or not budget.has_remaining(2):
+            continue
+        schema = {"name": ARRIVAL_REVIEW_SCHEMA, "strict": True, "schema": {"type": "object",
+            "properties": {"actor_id": {"type": "string", "enum": ["", *sorted({r["actor_id"] for r in packet["candidates"]})]}},
+            "required": ["actor_id"], "additionalProperties": False}}
+        budget.record_logical("capacity_review")
+        budget.consume("capacity_review")
+        with call_phase(ARRIVAL_REVIEW_PHASE):
+            create_service().generate(TextGenerationRequest(system_prompt=ARRIVAL_REVIEW_SYSTEM,
+                user_prompt=_arrival_review_prompt(packet), json_schema=schema, max_tokens=1500,
+                timeout_sec=180, temperature=0.1, reasoning_effort="medium"))
+
+
+def region_arrival_issues(source, projected, plan, requirements, episode_index, *, visual_actor_obligations=(),
+                          review_ledger=None, review_packets=None):
     """A frozen region arrival needs an exact on-screen actor transition, not prose alone."""
     from .actor_identity import actor_identity_lookup
     speaker_ids, _ = actor_identity_lookup(source.get("actors", []), plan, source.get("actor_identity_contract"))
     actor_names = {row["id"]: row["name"] for row in source.get("actors", [])}
     issues = []
+    requirements = capacity_with_scoped_reveals(requirements, plan, source.get("actor_identity_contract"), episode_index, review_ledger)
     for vehicle in requirements or []:
         if episode_index not in vehicle["episode_indices"]:
             continue
@@ -603,6 +802,9 @@ def region_arrival_issues(source, projected, plan, requirements, episode_index, 
                 if arrival["episode_index"] != episode_index:
                     continue
                 actor_id = speaker_ids.get(arrival["actor_label"])
+                binding = arrival.get("scoped_identity_binding")
+                if actor_id is None and binding:
+                    actor_id = speaker_ids.get(binding["canonical"])
                 if actor_id is None:
                     # Anonymous reference is context-dependent, never a global alias.
                     # The independently verified omitted-subject audit can bind the one
@@ -615,9 +817,8 @@ def region_arrival_issues(source, projected, plan, requirements, episode_index, 
                                       for b in o.get("frozen_beats", []))}
                     if len(scoped) == 1:
                         actor_id = next(iter(scoped))
-                actor_name = actor_names.get(actor_id)
                 target_shots = []
-                passed = False
+                witnesses = []
                 for idx, (raw, shot) in enumerate(zip(source["shots"], projected["shots"], strict=True), 1):
                     if arrival["beat_ref"] not in raw["beat_refs"]:
                         continue
@@ -625,19 +826,33 @@ def region_arrival_issues(source, projected, plan, requirements, episode_index, 
                     frames = raw["frames"]
                     frame_rows = [("ff", frames["first"]), *((f"kf{j}", fr) for j, fr in enumerate(frames.get("samples", []))), ("lf", frames["last"])]
                     for fid, frame in frame_rows:
-                        if not actor_id or not any(e.get("op") in ("enter", "move") and e.get("actor_id") == actor_id
-                                                  and e.get("to") == destination for e in frame.get("events", [])):
-                            continue
-                        rows = shot.get("frame_layouts", {})
-                        layout = rows.get("kfs", [])[int(fid[2:])] if fid.startswith("kf") else rows.get(fid, [])
-                        if not any(r.get("name") == actor_name and r.get("on_screen") is True
-                                   and r.get("support") == {"id": destination["space_id"], "region_id": destination["region_id"]}
-                                   for r in layout):
-                            continue
-                        changes = (shot.get("director_state_delta") or {}).get("changes", [])
-                        if any(c.get("kind") == "actor_location" and c.get("frame") == fid and c.get("id") == actor_id
-                               and c.get("after") == destination for c in changes):
-                            passed = True
+                        for event in frame.get("events", []):
+                            subject = event.get("actor_id")
+                            if (subject not in actor_names or event.get("op") not in ("enter", "move")
+                                    or event.get("to") != destination):
+                                continue
+                            rows = shot.get("frame_layouts", {})
+                            layout = rows.get("kfs", [])[int(fid[2:])] if fid.startswith("kf") else rows.get(fid, [])
+                            if not any(r.get("name") == actor_names[subject] and r.get("on_screen") is True
+                                       and r.get("support") == {"id": destination["space_id"], "region_id": destination["region_id"]}
+                                       for r in layout):
+                                continue
+                            changes = (shot.get("director_state_delta") or {}).get("changes", [])
+                            if any(c.get("kind") == "actor_location" and c.get("frame") == fid and c.get("id") == subject
+                                   and c.get("after") == destination for c in changes):
+                                witnesses.append({"actor_id": subject, "actor_name": actor_names[subject],
+                                                  "shot_id": idx, "frame_id": fid, "event": event})
+                if actor_id is None and witnesses and (review_ledger is not None or review_packets is not None):
+                    beats = plan.get("shot_beats") or []
+                    number = arrival["beat_ref"]
+                    if 1 <= number <= len(beats):
+                        packet = {"version": 1, "plan_sha256": plan_digest(plan), "episode_index": episode_index,
+                                  "arrival": arrival, "destination": destination, "region_role": role["role"],
+                                  "beat": beats[number - 1], "candidates": witnesses}
+                        actor_id = _reviewed_arrival_actor(packet, review_ledger)
+                        if actor_id is None and review_packets is not None:
+                            review_packets.append(packet)
+                passed = actor_id is not None and any(w["actor_id"] == actor_id for w in witnesses)
                 if not passed:
                     issues.append({"code": "CHAPTER_REGION_ARRIVAL_MISSING", "severity": "hard",
                                    "shot_id": target_shots[0] if target_shots else None,

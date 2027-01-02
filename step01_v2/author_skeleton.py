@@ -15,6 +15,8 @@ from .authoring import authoring_voice_index
 from .chapter import voice_assignment_issues
 from .compiler import (
     DIRECTOR_SCHEMA,
+    MAX_HELD_PROPS_PER_ACTOR,
+    held_prop_overloads,
     PRESENT,
     SpatialIrError,
     _clock,
@@ -30,7 +32,6 @@ from .compiler import (
 )
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE, normalize_sample_offsets
 
-MAX_HELD_PROPS_PER_ACTOR = 2
 
 AUTHOR_SKELETON_PROMPT = """涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
 你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
@@ -95,18 +96,8 @@ def _held_prop_overload_issues(initial: Any, path: str) -> list[dict[str, str]]:
     props = initial.get("props")
     if not isinstance(props, dict):
         return []
-    held_by_actor: dict[str, list[str]] = {}
-    for prop_id, entry in props.items():
-        if not isinstance(entry, dict) or entry.get("state") != "held":
-            continue
-        actor_id = entry.get("actor_id")
-        if isinstance(actor_id, str) and actor_id:
-            held_by_actor.setdefault(actor_id, []).append(str(prop_id))
     issues: list[dict[str, str]] = []
-    for actor_id in sorted(held_by_actor):
-        prop_ids = sorted(held_by_actor[actor_id])
-        if len(prop_ids) <= MAX_HELD_PROPS_PER_ACTOR:
-            continue
+    for actor_id, prop_ids in held_prop_overloads(props):
         issues.append(_err(
             "INITIAL_HELD_PROPS_OVER_LIMIT",
             f"{path}.props",
@@ -313,28 +304,33 @@ def validate_author_skeleton(
         if isinstance(row, dict)
     }
     approved_speaker_ids = {}
+    identity_lookup_valid = True
+    verified_groups = []
     if skeleton.get("actor_identity_contract") is not None:
-        from .actor_identity import actor_identity_lookup
+        from .actor_identity import actor_identity_lookup, identity_groups, verify_identity_proof
         try:
-            approved_speaker_ids, _ = actor_identity_lookup(list(names.values()), frozen_plan, skeleton["actor_identity_contract"])
+            proof = verify_identity_proof(skeleton["actor_identity_contract"], frozen_plan)
+            verified_groups = identity_groups(proof)
+            approved_speaker_ids, _ = actor_identity_lookup(list(names.values()), frozen_plan, proof)
             registered_names = set(approved_speaker_ids)
         except SpatialIrError as exc:
+            identity_lookup_valid = False
             issues.append(_err(exc.code, exc.path, str(exc)))
     for name in required_visual_actors:
-        if name not in registered_names:
+        if identity_lookup_valid and name not in registered_names:
             issues.append(_err("AUDITED_VISUAL_ACTOR_UNREGISTERED", "actors",
                                f"Independently audited physical subject {name!r} must have one registered actor ID",
                                "Register a single grounded physical actor even when its face is unseen; do not erase actions or invent a name."))
     for v in voices_list:
         if v.get("delivery") == "spoken":
             sp_name = str(v.get("speaker_name") or "").strip()
-            if sp_name and sp_name not in registered_names:
-                issues.append(_err(
-                    "UNKNOWN_SPEAKER",
-                    "actors",
-                    f"Spoken voice {v.get('id')!r} requires speaker {sp_name!r} to be registered verbatim in actors[].name",
-                    "Copy speaker_name verbatim into actors[].name",
-                ))
+            if identity_lookup_valid and sp_name and sp_name not in registered_names:
+                matching = next((g for g in verified_groups if sp_name in [g["canonical"], *g["aliases"]]), None)
+                message = (f"Spoken voice {v.get('id')!r} requires exactly one physical actor for approved identity {matching['canonical']!r}; preserve the frozen speaker {sp_name!r}."
+                           if matching else f"Spoken voice {v.get('id')!r} requires speaker {sp_name!r} to be registered verbatim in actors[].name")
+                hint = ("Reuse the inherited actor ID/name, or register exactly one canonical actor; never register a second actor for an approved alias."
+                        if matching else "Copy speaker_name verbatim into actors[].name")
+                issues.append(_err("UNKNOWN_SPEAKER", "actors", message, hint))
 
     # 3. Initial state & flashbacks registries / span continuity.
     issues.extend(_held_prop_overload_issues(skeleton.get("initial"), "initial"))
@@ -680,6 +676,119 @@ def validate_author_skeleton(
                 "Compress redundant silent durations or merge secondary shots",
             ))
     return issues
+
+
+def rebalance_narration_skeleton_windows(skeleton, frozen_plan, *, max_duration_sec,
+                                         issues, donor_margin_ms=300):
+    """Move only provably unused time before details have been authored.
+
+    The original skeleton remains untouched on every rejection. No voices,
+    spans, speech starts, beat assignment, or physical/timeline facts change.
+    Only a full-shot, off-screen narration without other timed fields may
+    donate or receive time, and donations stay inside its contiguous lane.
+    """
+    from math import ceil
+
+    if (not issues or any(x.get("code") != "speech_window_overflow_planned" for x in issues)
+            or not isinstance(skeleton, dict) or not isinstance(max_duration_sec, (int, float))
+            or max_duration_sec <= 0):
+        return skeleton, []
+    shots = skeleton.get("shots")
+    if not isinstance(shots, list) or not shots:
+        return skeleton, []
+    try:
+        voices = {v["id"]: v for v in authoring_voice_index(frozen_plan)}
+    except Exception:
+        return skeleton, []
+    cap = int(round(active_shot_cap() * 1000))
+    floor = int(round(MIN_SHOT_DURATION_SEC * 1000))
+    ceiling = int(round(max_duration_sec * 1000))
+    eligible = {}
+    durations = []
+    group = -1
+    prev_lane = None
+    for idx, sh in enumerate(shots):
+        if not isinstance(sh, dict) or type(sh.get("duration_ms")) is not int:
+            return skeleton, []
+        dur = sh["duration_ms"]
+        if not 0 < dur <= cap:
+            return skeleton, []
+        durations.append(dur)
+        lane = sh.get("timeline") or PRESENT
+        if idx == 0 or lane != prev_lane:
+            group += 1
+        prev_lane = lane
+        if (set(sh) - {"shot_index", "duration_ms", "timeline", "beat_refs",
+                       "primary_space_id", "speech", "mouth_blocks"}
+                or sh.get("mouth_blocks")):
+            continue
+        windows = sh.get("speech")
+        if not isinstance(windows, list) or len(windows) != 1:
+            continue
+        w = windows[0]
+        if (not isinstance(w, dict) or set(w) != {"voice_ref", "text_span", "start_ms", "end_ms",
+                    "speaker_visibility", "mouth_visibility", "sync_requirement"}
+                or w["start_ms"] != 0 or w["end_ms"] != dur
+                or (w["speaker_visibility"], w["mouth_visibility"], w["sync_requirement"])
+                != ("off_screen", "out_of_frame", "none")):
+            continue
+        voice = voices.get(w["voice_ref"])
+        if not voice or voice.get("delivery") != "narration":
+            continue
+        text = voice.get("text") or ""
+        span = w["text_span"]
+        if (not isinstance(span, list) or len(span) != 2 or any(type(x) is not int for x in span)
+                or not 0 <= span[0] < span[1] <= len(text)):
+            continue
+        piece = text[span[0]:span[1]]
+        needed = max(ceil(float(estimate_speech_duration(piece) or 0) * 1000),
+                     int(voice.get("estimated_full_duration_ms") or 0) if piece == text else 0)
+        if needed <= 0:
+            continue
+        legal_floor = floor if idx < len(shots) - 1 else 2500
+        eligible[idx] = (group, max(needed, legal_floor), max(needed + donor_margin_ms, legal_floor))
+    available = ceiling - sum(durations)
+    if available < 0:
+        return skeleton, []
+    # Every issue must correspond to an eligible receiver; never hide an
+    # ineligible spoken or multi-window overflow by repairing another shot.
+    receivers = [i for i, (_, need, _) in eligible.items() if need > durations[i]]
+    eligible_issue_paths = {f"shots[{i}].speech.windows.{shots[i]['speech'][0]['voice_ref']}" for i in receivers}
+    if not receivers or any(x.get("path") not in eligible_issue_paths for x in issues):
+        return skeleton, []
+    updated = list(durations)
+    for idx in receivers:
+        lane, need, _ = eligible[idx]
+        if need > cap:
+            return skeleton, []
+        deficit = need - updated[idx]
+        from_budget = min(available, deficit)
+        available -= from_budget
+        remaining = deficit - from_budget
+        donors = sorted((i for i, (g, _, _) in eligible.items()
+                         if g == lane and i not in receivers),
+                        key=lambda i: (abs(i - idx), i))
+        for donor in donors:
+            if remaining <= 0:
+                break
+            slack = max(0, updated[donor] - eligible[donor][2])
+            used = min(remaining, slack)
+            updated[donor] -= used
+            remaining -= used
+        if remaining:
+            return skeleton, []
+        updated[idx] += deficit
+    if sum(updated) > ceiling:
+        return skeleton, []
+    candidate = deepcopy(skeleton)
+    records = []
+    for idx, (old, new) in enumerate(zip(durations, updated)):
+        if old != new:
+            candidate["shots"][idx]["duration_ms"] = new
+            candidate["shots"][idx]["speech"][0]["end_ms"] = new
+            records.append({"shot_index": idx, "voice_ref": shots[idx]["speech"][0]["voice_ref"],
+                            "before_ms": old, "after_ms": new})
+    return candidate, records
 
 
 def merge_skeleton_and_details(

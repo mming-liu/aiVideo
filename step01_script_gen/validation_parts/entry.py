@@ -708,7 +708,7 @@ def _run_prompt_checklist(script: dict) -> dict:
     results["character_consistency"] = _check_character_consistency(script)
 
     # 2. 道具连贯性（新增）
-    results["prop_consistency"] = _check_prop_consistency(shots)
+    results["prop_consistency"] = _check_prop_consistency(shots, script=script)
 
     # 4. 镜头衔接（新增）
     results["shot_transition"] = _check_shot_transition(shots)

@@ -301,7 +301,7 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
     _win = {str(valid_shots[_i].get("index")): clip_windows[_i]
             for _i in range(min(len(valid_shots), len(clip_windows)))}
     # 全部声音条目（排版要算上对白的占用）；`_units` 只是旁白那一份（逐条核验用）
-    _all_units = voice_units(plan, valid_shots)
+    _all_units = voice_units(plan, valid_shots, full_shots=script.get("shots") if only_indices is not None else None)
     _units = [u for u in _all_units if u["kind"] == "narration"]
     if only_indices is not None:
         # S19-3：按**全章**承载集合裁剪旁白——子集外/跨子集的旁白直接跳过，

@@ -1315,3 +1315,67 @@ def test_skeleton_does_not_guess_dynamic_vehicle_anchor_before_details():
         "to": {"space_id": "hall", "region_id": "counter"},
     })
     assert validate_flashback_spans(ir) == []
+
+
+def _narration_rebalance_fixture():
+    ir, plan = fresh_director2()
+    skeleton = _skeleton_from_ir(ir)
+    texts = ["守夜人推开院门，看到石阶积着一层薄雪，风从廊下吹来。",
+             "远处的灯影微微晃动，院中仍然无人出声。"]
+    plan["dialogue_lines"] = []
+    plan["narration_lines"] = [{"text": t, "source": t} for t in texts]
+    plan["shot_beats"] = ["节拍：推门｜载体：旁白1", "节拍：取景｜载体：画面", "节拍：灯影｜载体：旁白2"]
+    plan["voice_units"] = []
+    plan["speech"]["voices"] = {f"N{i}": {"voice_delivery": "narration"} for i in (1, 2)}
+    skeleton["shots"][2]["duration_ms"] = 7000
+    for idx, n in ((0, 0), (2, 1)):
+        row = skeleton["shots"][idx]
+        row["speech"] = [{"voice_ref": f"N{n + 1}", "text_span": [0, len(texts[n])],
+                          "start_ms": 0, "end_ms": row["duration_ms"],
+                          "speaker_visibility": "off_screen", "mouth_visibility": "out_of_frame",
+                          "sync_requirement": "none"}]
+    return skeleton, plan
+
+
+def test_rebalance_narration_skeleton_exact_budget():
+    skeleton, plan = _narration_rebalance_fixture()
+    before = deepcopy((skeleton, plan))
+    issues = skel_mod.validate_author_skeleton(skeleton, plan, max_duration_sec=19)
+    assert [x["code"] for x in issues] == ["speech_window_overflow_planned"]
+    fixed, records = skel_mod.rebalance_narration_skeleton_windows(
+        skeleton, plan, max_duration_sec=19, issues=issues)
+    assert records == [{"shot_index": 0, "voice_ref": "N1", "before_ms": 6000, "after_ms": 6950},
+                       {"shot_index": 2, "voice_ref": "N2", "before_ms": 7000, "after_ms": 6050}]
+    assert sum(s["duration_ms"] for s in fixed["shots"]) == 19000
+    assert skel_mod.validate_author_skeleton(fixed, plan, max_duration_sec=19) == []
+    assert skel_mod.rebalance_narration_skeleton_windows(
+        fixed, plan, max_duration_sec=19, issues=[]) == (fixed, [])
+    restored = deepcopy(fixed)
+    for r in records:
+        row = restored["shots"][r["shot_index"]]
+        row["duration_ms"] = row["speech"][0]["end_ms"] = r["before_ms"]
+    assert restored == skeleton and (skeleton, plan) == before
+
+
+@pytest.mark.parametrize("variant", ["insufficient", "cross_lane", "mouth_blocks", "partial_window", "other_error"])
+def test_rebalance_narration_skeleton_fails_closed(variant):
+    skeleton, plan = _narration_rebalance_fixture()
+    ceiling = 19
+    if variant == "insufficient":
+        row = skeleton["shots"][2]
+        row["duration_ms"] = row["speech"][0]["end_ms"] = 6399
+        ceiling = 18.399  # only 949ms available above the 5450ms donor floor
+    issues = skel_mod.validate_author_skeleton(skeleton, plan, max_duration_sec=ceiling)
+    assert any(x["code"] == "speech_window_overflow_planned" for x in issues)
+    if variant == "cross_lane":
+        skeleton["shots"][1]["timeline"] = "memory"  # present lane re-entry is another group
+    elif variant == "mouth_blocks":
+        skeleton["shots"][2]["mouth_blocks"] = [{"actor_id": "staff", "start_ms": 0, "end_ms": 100, "reason": "fixed"}]
+    elif variant == "partial_window":
+        skeleton["shots"][2]["speech"][0]["start_ms"] = 1
+    elif variant == "other_error":
+        issues.append({"code": "INVALID_REFERENCE", "path": "shots[1]"})
+    before = deepcopy(skeleton)
+    assert skel_mod.rebalance_narration_skeleton_windows(
+        skeleton, plan, max_duration_sec=ceiling, issues=issues) == (before, [])
+    assert skeleton == before

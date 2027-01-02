@@ -305,6 +305,76 @@ def read_calls(path=None) -> list:
     return out
 
 
+def strict_call_rows(path) -> list[dict]:
+    """Read an explicitly scoped ledger without silently dropping damaged records."""
+    p = Path(path).absolute()
+    if p.resolve(strict=True) != p or not p.is_file():
+        raise ValueError("Call ledger is not an exact readable file")
+    rows = []
+    seen = set()
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        cid = row.get("call_id") if isinstance(row, dict) else None
+        if not isinstance(cid, str) or not cid or not cid.isascii() or not cid.isalnum() or cid in seen:
+            raise ValueError("Missing, invalid or duplicated call ID in scoped ledger")
+        seen.add(cid)
+        rows.append(row)
+    return rows
+
+
+def verified_response_bytes(rec, path, *, require_success=False) -> bytes:
+    """Validate the exact archive in the ledger's own body directory; never follow redirections."""
+    p = Path(path).absolute()
+    cid = rec.get("call_id")
+    if not isinstance(cid, str) or not cid or not cid.isascii() or not cid.isalnum() or rec.get("archived") is not True:
+        raise ValueError("Response archive unavailable")
+    if require_success and (rec.get("ok") is not True or rec.get("truncated") is not False
+                            or rec.get("finish_reason") != "stop" or rec.get("error")):
+        raise ValueError("Response was not a complete successful generation")
+    directory = p.parent / BODIES_DIRNAME
+    body = directory / (cid + ".txt")
+    if (p.resolve(strict=True) != p or directory.resolve(strict=True) != directory or body.resolve(strict=True) != body
+            or Path(rec["response_path"]).resolve(strict=True) != body):
+        raise ValueError("Response path is not bound to its exact ledger")
+    raw = body.read_bytes()
+    if (type(rec.get("response_bytes")) is not int or len(raw) != rec["response_bytes"]
+            or hashlib.sha1(raw).hexdigest() != rec.get("response_sha1")):
+        raise ValueError("Response archive checksum mismatch")
+    return raw
+
+
+def summarize_call_ledgers(paths) -> dict:
+    """Count unique actual request rows across explicit runtime scopes, not replay or callback counters."""
+    from collections import Counter
+    paths = list(paths)
+    rows = {}
+    per_scope = {}
+    for path in paths:
+        path = Path(path).absolute()
+        scoped = strict_call_rows(path)
+        for row in scoped:
+            cid = row["call_id"]
+            if cid in rows:
+                raise ValueError("Call ID occurs in multiple runtime ledgers")
+            rows[cid] = row
+        per_scope[str(path.parent)] = {"calls": len(scoped), "phases": dict(Counter(r.get("phase") or r.get("schema") or "unclassified" for r in scoped))}
+    phases = Counter(r.get("phase") or r.get("schema") or "unclassified" for r in rows.values())
+    archive_ok = 0
+    for path in paths:
+        for row in strict_call_rows(path):
+            try:
+                verified_response_bytes(row, path)
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
+            archive_ok += 1
+    return {"calls": len(rows), "ok": sum(r.get("ok") is True for r in rows.values()),
+            "truncated": sum(r.get("truncated") is True for r in rows.values()), "archive_verified": archive_ok,
+            "phases": dict(phases), "scopes": per_scope,
+            "run_ids": dict(Counter(r.get("run_id") or "unknown" for r in rows.values()))}
+
+
 def call_ids_for(schema: str = "", run_id: str = "", path=None) -> list:
     """本轮**确实发生**的调用 id（按 schema/run 过滤，保持台账顺序）.
 

@@ -3426,7 +3426,8 @@ def build_local_revision_prompt(
             "补齐结论：每条声音义务只播 source_id 对应原文，anchor_id 填空串沿用该段，"
             "或选完全落在该段内的编号。优先选同时覆盖前提和结论的合时长单段。"
             "需多段时，用 replace_facts 保留全部旧 source_ids 并追加缺少编号；"
-            "按实际合法句段数拆分（不固定两条），逐项完整覆盖 statement，核查重叠或逗号相邻合并后的时长。"
+            "按实际合法句段数拆分（不固定两条）；每个子义务（含复用旧 ID 的子项）的 statement 只写自身 source_id/anchor_id 完整承载的原文章节，禁止复制拆分前较宽陈述。"
+            "所有子项按原文顺序共同覆盖旧义务的全部命题；核查重叠或逗号相邻合并后的时长。"
             "原话分段保持原说话人与发声方式，禁止将引号外动作混入人物台词；仅明确授权时另立视觉义务。"
             "requirement_transitions 填 op=split，from_ids 列原义务ID，to_ids 列全部不同子项ID（若仅两段，to_ids 列拆后两个不同 ID；多段全部列出），reason 说明分工。"
         ))
@@ -4093,6 +4094,121 @@ def _next_req_id(used: set[str], max_num: int) -> tuple[str, int]:
         candidate = f"R{max_num}"
         if candidate not in used:
             return candidate, max_num
+
+
+def _unique_visual_statement_span(novel, statement):
+    """Unique literal occurrence, allowing only one synthetic terminal full stop.
+
+    Do not merge overlapping matches: ambiguous repetition does not prove an
+    interval. Question/exclamation marks and other content are never stripped.
+    """
+    if not isinstance(statement, str) or not statement.strip():
+        return None
+    raw = statement.strip()
+    for needle in (raw, raw[:-1] if raw.endswith("。") else ""):
+        if not needle:
+            continue
+        start = novel.find(needle)
+        if start < 0:
+            continue
+        if novel.find(needle, start + 1) >= 0:
+            return None
+        return Span(start, start + len(needle))
+    return None
+
+
+def _normalize_exact_visual_split_group(base_req, target_reqs, menu, novel):
+    """Narrow copied verbatim visual child statements only with a complete source partition.
+
+    This is a mechanical proof, not semantic approval. Ambiguity, lexical gaps,
+    overlap, incompatible delivery, paraphrases or uncertain anchors yield no
+    normalization; the independent semantic gate still owns those cases.
+    """
+    if (not isinstance(menu, dict) or not isinstance(novel, str)
+            or base_req.get("delivery") != VISUAL or base_req.get("speaker")
+            or len(target_reqs) < 2
+            or any(q.get("delivery") != VISUAL or q.get("speaker") for q in target_reqs)):
+        return None
+    parent_span = _unique_visual_statement_span(novel, base_req.get("statement"))
+    if parent_span is None:
+        return None
+    pieces = []
+    for req in target_reqs:
+        ref = req.get("source_id")
+        if not isinstance(ref, str) or ref not in menu or req.get("anchor_id") not in ("", ref):
+            return None
+        bounds = menu[ref]
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2 or any(type(v) is not int for v in bounds):
+            return None
+        left, right = bounds
+        if not 0 <= left < right <= len(novel):
+            return None
+        span = Span(left, right)
+        if not parent_span.contains(span):
+            return None
+        # Only exact, unique child statement occurrences are eligible. The
+        # source may be a strict subspan of a copied parent/compound child.
+        claimed = _unique_visual_statement_span(novel, req.get("statement"))
+        if (claimed is None or not parent_span.contains(claimed)
+                or not claimed.contains(span) or not novel[left:right].strip()):
+            return None
+        pieces.append((left, right, req, claimed))
+    pieces.sort(key=lambda item: (item[0], item[1]))
+    # Require original edges and only explicit comma/whitespace clause gaps.
+    # Adjacent pieces still need an actual comma at the boundary (included in
+    # one of the intervals). Never split negation/conditions inside a word.
+    if pieces[0][0] != parent_span.start or pieces[-1][1] != parent_span.end:
+        return None
+    for first, second in zip(pieces, pieces[1:]):
+        right, left = first[1], second[0]
+        if right > left:
+            return None
+        gap = novel[right:left]
+        if any(c not in "，," and not c.isspace() for c in gap):
+            return None
+        boundary = novel[max(first[0], right - 1):min(second[1], left + 1)]
+        if not any(c in "，," for c in boundary):
+            return None
+    changes = []
+    for start, end, req, claimed in pieces:
+        if claimed.start != start or claimed.end != end:
+            changes.append((req, novel[start:end]))
+    return pieces, changes
+
+
+def _apply_exact_visual_split_normalization(lineage, facts_by_id, clone_facts_by_id, menu, novel, norms):
+    """Normalize only already-authorized lineage, atomically per split group."""
+    for entry in lineage:
+        if entry.get("op") != "split" or len(entry.get("from_ids", [])) != 1:
+            continue
+        fid = entry["fact_id"]
+        original = next((q for q in facts_by_id[fid]["requirements"] if q["id"] == entry["from_ids"][0]), None)
+        if original is None:
+            continue
+        requirements = clone_facts_by_id[fid]["requirements"]
+        target_ids = set(entry["to_ids"])
+        indexes = [i for i, q in enumerate(requirements) if q["id"] in target_ids]
+        if (len(indexes) != len(target_ids) or not indexes
+                or indexes != list(range(indexes[0], indexes[-1] + 1))):
+            continue  # Never move a child across an unrelated sibling.
+        children = [requirements[i] for i in indexes]
+        proof = _normalize_exact_visual_split_group(original, children, menu, novel)
+        if proof is None:
+            continue
+        pieces, changes = proof
+        for req, value in changes:
+            before = req["statement"]
+            req["statement"] = value
+            norms.append({"path": f"facts[{fid}].requirements[{req['id']}].statement",
+                          "action": "narrow_verbatim_visual_split_child", "fact_id": fid,
+                          "requirement_id": req["id"], "source_id": req["source_id"],
+                          "from": before, "to": value, "reason": "exact_full_parent_source_partition"})
+        ordered = [piece[2] for piece in pieces]
+        if [q["id"] for q in ordered] != [q["id"] for q in children]:
+            requirements[indexes[0]:indexes[-1] + 1] = ordered
+            norms.append({"path": f"facts[{fid}].requirements", "action": "order_authorized_visual_split_group",
+                          "fact_id": fid, "from_ids": [q["id"] for q in children],
+                          "to_ids": [q["id"] for q in ordered]})
 
 
 def apply_local_patch(
@@ -5292,6 +5408,11 @@ def apply_local_patch(
                 "local_revision_protected_mutated", "voice_picks",
                 "受保护义务的 voice_picks 被改动或删除",
             )
+    # All authorization, lineage, and protected-sibling checks above remain
+    # unchanged. Rebind only exact, fully covered visual split groups before
+    # computing the evidence sent to independent semantic re-verification.
+    if contract_version == "v2.1" and restricted and ops & {"resplit_affected_requirements", "rewrite_affected_facts"}:
+        _apply_exact_visual_split_normalization(lineage, facts_by_id, clone_facts_by_id, menu, novel, norms)
     substantive_changes = detect_substantive_carrier_changes(
         baseline_stage1, clone, menu=menu, novel=novel,
     )
@@ -6226,6 +6347,8 @@ def build_revision_diff_evidence(
                 "from_ids": list(entry.get("from_ids") or ()),
                 "to_ids": list(entry.get("to_ids") or ()),
                 "reason": str(entry.get("reason") or ""),
+                **({"source_bound_extension": copy.deepcopy(entry["source_bound_extension"])}
+                   if isinstance(entry.get("source_bound_extension"), dict) else {}),
             })
     base_fatals_list = [fv for fv in _seq(baseline_stage1.get("fatal_victims")) if isinstance(fv, dict)]
     cand_fatals_list = [fv for fv in _seq(candidate_stage1.get("fatal_victims")) if isinstance(fv, dict)]

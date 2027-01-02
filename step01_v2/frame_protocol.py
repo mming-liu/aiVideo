@@ -7,7 +7,8 @@ HANDOFF_PHASES = ("ready", "joint", "release")
 
 PROP_IDENTITY_GUIDANCE = (
     "按原文连续追踪每件实物。泛称、后文揭晓的专名、易手和暂时放下不产生新物件，"
-    "同件物品从首次取出到放置、再拿起沿用一个 prop_id，只有原文明确并存的不同实物才分开。"
+    "同件物品从首次取出到放置、再拿起沿用一个 prop_id；原文明确并存或分别独立取用、且无同一物品转移证据时，使用不同实物 ID。"
+    "不同地点的两个持有人未发生实际交付，不能把同类物件当成同一 prop_id 直接易手；保留前一实物的状态。"
     "新增道具的 label 写可见名称和区分外观，不写曾经的持有人或来历，"
     "来历写入事件 basis，交接继承的 ID 和 label 必须原样保留。"
 )
@@ -44,6 +45,9 @@ FRAME_GUIDANCE = (
     "不把缺失的发言写成已播出的事实，不擅自改写或借用他人台词。"
     "仅对历史已确认死亡者，在现时非边界镜头首帧表达镜外被动移置遗体时，move 另标 state='corpse'，"
     "basis 写明被动安置依据，首帧须明确该人物已死且入画，不得有自主动作或开口。"
+    "镜内真实搬运遗体仅用 sample/last 的 move + state='corpse' + transport:{carrier_actor_ids,segment_index,source_refs}；"
+    "source_refs 为本镜原文证据节拍编号。前一帧所有搬运者和遗体同处起点且可见，本帧搬运者和遗体同步 move 到同一终点且可见，动作段、该帧和原文均明确搬运关系；跨空间须有出入路线证据。"
+    "遗体每个可见帧均表现被动尸身，不得说话或自主动作；不能用裁切虚构位置。"
 )
 HANDOFF_GUIDANCE = (
     "A frozen required_handoffs goal matches its unique beat_ref. Keep the goal, participants, "

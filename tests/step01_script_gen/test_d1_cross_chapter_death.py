@@ -263,3 +263,29 @@ def test_corpse_perception_does_not_cancel_distinct_death_evidence():
                                           motion="", ff_desc="", lf_desc="", prompt=phrase)]})
         assert "角色甲" not in state.get("death_evidence", {})
         assert state.get("pending_death_review")
+
+def test_corpse_approach_is_not_observer_death_and_keeps_pending_evidence():
+    for verb in ("俯身靠近", "接近", "走近", "绕过", "移步观察"):
+        observer = _e("角色甲", pose=verb + "尸体")
+        state = _handoff({"shots": [_shot(1, ff=[observer], lf=[observer], motion="",
+                                            ff_desc="", lf_desc="", prompt="角色甲" + verb + "尸体")]})
+        assert _alive(state, "角色甲") is True
+        assert "角色甲" not in state.get("death_evidence", {})
+        assert state.get("pending_death_review")
+    named = _handoff({"shots": [_shot(1, ff=[_e("角色甲"), _e("角色乙")],
+                                      lf=[_e("角色甲"), _e("角色乙")], motion="",
+                                      ff_desc="", lf_desc="", prompt="角色甲俯身靠近角色乙的尸体")]})
+    assert _alive(named, "角色甲") is True
+    assert _alive(named, "角色乙") is False
+
+
+def test_corpse_noun_explicit_self_state_and_independent_death_still_bind():
+    for phrase in ("角色甲尸体横陈", "角色甲已是一具尸体", "角色甲已死，角色乙靠近角色甲的尸体"):
+        state = _handoff({"shots": [_shot(1, ff=[_e("角色甲"), _e("角色乙")],
+                                          lf=[_e("角色甲"), _e("角色乙")], motion="",
+                                          ff_desc="", lf_desc="", prompt=phrase)]})
+        assert _alive(state, "角色甲") is False
+        assert _alive(state, "角色乙") is True
+    state = _handoff({"shots": [_shot(1, ff=[_e("角色甲", pose="尸体横陈")],
+                                      lf=[_e("角色甲", pose="尸体横陈")])]})
+    assert _alive(state, "角色甲") is False

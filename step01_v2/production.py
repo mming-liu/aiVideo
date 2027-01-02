@@ -250,6 +250,89 @@ class _BudgetedTextService:
         self._inner = inner_service
         self._budget = budget
         self._kind = kind
+        self._native_plan = inner_service is None and kind == "lightweight_plan"
+        self._replayed_calls = set()
+        self._required_replay = {v.strip() for v in os.getenv("STEP01_CARRIER_REPLAY_REQUIRED_IDS", "").split(",") if v.strip()} if self._native_plan else set()
+        self._plan_replay_prefix = tuple(v.strip() for v in os.getenv("STEP01_PLAN_REPLAY_REQUIRED_IDS", "").split(",") if v.strip()) if self._native_plan else ()
+        if len(set(self._plan_replay_prefix)) != len(self._plan_replay_prefix) or (self._plan_replay_prefix and self._required_replay):
+            raise ValueError("Explicit plan replay requires one unique ordered prefix")
+        self._plan_replay_index = 0
+
+    def assert_replay_complete(self):
+        if (self._plan_replay_index != len(self._plan_replay_prefix)
+                or self._required_replay - self._replayed_calls):
+            raise ValueError("Required archived plan requests were not all replayed")
+
+    def _replay_required_plan_stage(self, req):
+        if self._plan_replay_index >= len(self._plan_replay_prefix):
+            return None
+        from shared import config
+        from shared.call_ledger import ledger_path, strict_call_rows, verified_response_bytes
+        from _text_gen import TextGenerationResult
+
+        cid = self._plan_replay_prefix[self._plan_replay_index]
+        schema = (getattr(req, "json_schema", None) or {}).get("name")
+        allowed = {"voice_lock_carrier_skeleton", "voice_lock_carrier_refinement", "voice_lock_source_selection",
+                   "voice_lock_semantic_review", "voice_lock_local_patch", "voice_lock_beats"}
+        ledger = ledger_path()
+        if (schema not in allowed or ledger is None or not ledger.is_file()
+                or config.TEXT_PROVIDER != "agent_plan" or getattr(req, "user_inputs", None)
+                or req.top_p != 0.2 or req.seed != 42 or req.reasoning_effort is not None):
+            raise ValueError(f"Required plan archive {cid} cannot be replayed for current request")
+        digest = hashlib.sha256(("system:" + req.system_prompt + "\nuser:" + req.user_prompt).encode("utf8")).hexdigest()
+        fields = {"call_id": cid, "schema": schema, "provider": "agent_plan",
+                  "model": req.model or config.AGENT_PLAN_TEXT_MODEL, "prompt_sha256": digest,
+                  "temperature": req.temperature, "max_tokens": req.max_tokens,
+                  "purpose": str(getattr(req, "purpose", "") or ""), "phase": ""}
+        matches = [r for r in strict_call_rows(ledger) if all(r.get(k) == v for k, v in fields.items())]
+        if len(matches) != 1 or cid in self._replayed_calls:
+            raise ValueError(f"Required plan archive {cid} does not match current {schema} request; refusing new send")
+        raw = verified_response_bytes(matches[0], ledger, require_success=True).decode("utf8")
+        self._replayed_calls.add(cid)
+        self._plan_replay_index += 1
+        self._budget.record_logical(self._kind, detail=f"archive:{cid}")
+        result = TextGenerationResult(success=True, text=raw, call_id=cid, finish_reason="stop")
+        result.replayed = True
+        print(f"[STEP01-V2] Replaying exact archived {schema}: {cid}, no provider send", flush=True)
+        return result
+
+    def _replay_carrier_stage(self, req):
+        """Import only exact raw scaffold/refinement/selection answers, not reviews."""
+        if not self._native_plan:
+            return None
+        from shared import config
+        from shared.call_ledger import ledger_path, strict_call_rows, verified_response_bytes
+        from _text_gen import TextGenerationResult
+        schema = (getattr(req, "json_schema", None) or {}).get("name")
+        if schema not in {"voice_lock_carrier_skeleton", "voice_lock_carrier_refinement", "voice_lock_source_selection"}:
+            if self._required_replay - self._replayed_calls:
+                raise ValueError("Specified carrier archived requests were not all replayed before next stage")
+            return None
+        ledger = ledger_path()
+        if ledger is None or not ledger.is_file() or config.TEXT_PROVIDER != "agent_plan":
+            if self._required_replay - self._replayed_calls:
+                raise ValueError("Specified carrier replay ledger or provider missing")
+            return None
+        model = req.model or config.AGENT_PLAN_TEXT_MODEL
+        digest = hashlib.sha256(("system:" + req.system_prompt + "\nuser:" + req.user_prompt).encode("utf8")).hexdigest()
+        matches = [r for r in strict_call_rows(ledger) if r.get("schema") == schema and r.get("provider") == "agent_plan"
+                   and r.get("model") == model and r.get("prompt_sha256") == digest and r.get("temperature") == req.temperature
+                   and r.get("max_tokens") == req.max_tokens and r["call_id"] not in self._replayed_calls
+                   and r.get("ok") is True and r.get("truncated") is False and r.get("finish_reason") == "stop"]
+        pending_replay = self._required_replay - self._replayed_calls
+        if pending_replay:
+            matches = [r for r in matches if r["call_id"] in pending_replay]
+            if len(matches) != 1:
+                raise ValueError(f"Specified carrier archive does not match current {schema} request; refusing new send")
+        if not matches:
+            return None
+        row = matches[-1]
+        raw = verified_response_bytes(row, ledger, require_success=True).decode("utf8")
+        self._replayed_calls.add(row["call_id"])
+        result = TextGenerationResult(success=True, text=raw, call_id=row["call_id"], finish_reason="stop")
+        result.replayed = True
+        print(f"[STEP01-V2] Replaying exact archived {schema}: {row['call_id']}, no provider send", flush=True)
+        return result
 
     def _ensure_inner(self):
         if self._inner is None:
@@ -258,6 +341,14 @@ class _BudgetedTextService:
         return self._inner
 
     def generate(self, *args, **kwargs):
+        request = args[0] if args else kwargs.get("req")
+        if self._plan_replay_index < len(self._plan_replay_prefix) and request is None:
+            raise ValueError("Required plan archive cannot match a missing request")
+        replay = self._replay_required_plan_stage(request) if request is not None else None
+        if replay is None and request is not None:
+            replay = self._replay_carrier_stage(request)
+        if replay is not None:
+            return replay
         self._budget.consume(self._kind)
         return self._ensure_inner().generate(*args, **kwargs)
 
@@ -653,10 +744,13 @@ def prepare_frozen_plan(
         if replan_feedback:
             outline_kwargs["replan_feedback"] = deepcopy(replan_feedback)
         result = generate_lightweight_outline_result(novel_text, **outline_kwargs)
+        if isinstance(guarded_service, _BudgetedTextService):
+            guarded_service.assert_replay_complete()
         # Charge fallback stub only when planner returned an executable non-cached plan without calling service.generate().
         if (
             budget is not None
             and budget.total_model_calls == before_calls
+            and not (isinstance(guarded_service, _BudgetedTextService) and guarded_service._replayed_calls)
             and isinstance(result, dict)
             and result.get("executable") is True
             and result.get("source") != "cache"
@@ -1469,6 +1563,8 @@ def check_compiled_preaudit_readiness(
     visual_actor_obligations=None,
     capacity_requirements=None,
     capacity_episode_index=None,
+    arrival_review_ledger=None,
+    arrival_review_packets=None,
 ) -> list[dict]:
     """Deterministic post-compile, pre-audit readiness checks (R9.2-P1-2 & P1-3).
 
@@ -1560,7 +1656,8 @@ def check_compiled_preaudit_readiness(
         findings.extend({**row, "severity": "hard"} for row in
                         capacity_issues(compiled_ir, capacity_requirements, capacity_episode_index))
         findings.extend(region_arrival_issues(compiled_ir, compiled_script, plan, capacity_requirements, capacity_episode_index,
-                                               visual_actor_obligations=visual_actor_obligations or ()))
+                                               visual_actor_obligations=visual_actor_obligations or (),
+                                               review_ledger=arrival_review_ledger, review_packets=arrival_review_packets))
 
     # 3. Missing frame intent & unsupported result_states (P1-3).
     if isinstance(compiled_ir, dict):
@@ -1855,9 +1952,23 @@ def build_author_user_prompt(
         "回忆结束只能返回原 present 空间或其已锚定空间，不可借补画或改声音来源绕过。"
     )
     outline = plan_bundle.get("plan") or {}
+    model_outline = outline
+    # Preserve the dedicated hook binding diagnostics before the broader local
+    # projection validation. Both checks remain fail-closed; only the model
+    # display hook is replaced by the verified local projection below.
     _attach_chapter_hook_payload(payload, outline, plan_bundle)
+    if (outline.get("episode_context")
+            and (outline.get("lightweight_plan") or {}).get("route") == "two_stage_v2"):
+        # Consume the same verified local event projection as independent audit.
+        # Do not mutate the frozen parent identities or child plan digest. Hook
+        # voice resolution still needs the original authoritative voice contract.
+        from step01_script_gen.audit import _compact_plan_for_audit
+        local = _compact_plan_for_audit(outline, novel_text)
+        model_outline = {**outline, "end_hook": local["end_hook"],
+                         "episode_context": local["episode_context"]}
+    _attach_chapter_hook_payload(payload, model_outline, plan_bundle)
     if outline.get("episode_context"):
-        payload["episode_context"] = outline["episode_context"]
+        payload["episode_context"] = model_outline["episode_context"]
         payload["episode_rule"] = (
             "只拍本集所列事件、节拍与声音。整章原文仅供核对，不提前演出后集内容，不重复前集剧情。"
             "所有引用使用本集编号，首帧承接已验证的前集或前章交接。"
@@ -1889,6 +2000,7 @@ def build_author_user_prompt(
             "首次登记满足min_major_m/min_minor_m及原有区域门禁，不能因为本集人数较少缩小。后集继承规格不许更改。"
             "required_regions 列整章必须保留的独立功能区域，首次登记须用 spaces[].regions[].role 逐字绑定各证据标签；后集原样保留ID/role。"
             "arrivals 对应当前episode_index和beat_ref时，必须在相应镜头真实 enter/move 到标签对应区域并有实际可见帧及状态变化，不得把另一端的区域或旁白当成该落点。"
+            "若arrival含scoped_identity_binding，canonical是本次原文独立核验的连续物理演员，沿用其唯一ID，registry_alias只作叙事称谓，不登记第二演员。"
             "这不是正式道具库ID，不得擅自映射、改动正式素材。"
         )
     if chapter_context and chapter_context.get("visual_actor_obligations"):
@@ -1929,6 +2041,7 @@ class OpenCodeTextAdapter:
         self.timeout_sec = _DEFAULT_AUTHOR_TIMEOUT_SEC if timeout_sec is None else timeout_sec
         self._service = service
         self.evidence_calls: list[dict] | None = None
+        self.author_recovery = None
 
     def _get_service(self):
         if self._service is not None:
@@ -1957,6 +2070,18 @@ class OpenCodeTextAdapter:
             timeout_sec=self.timeout_sec,
             reasoning_effort=reasoning_effort,
         )
+        from .author_checkpoint import AUTHOR_PHASES, request_identity
+        recovery = self.author_recovery if phase in AUTHOR_PHASES else None
+        request_key = request_identity(req, phase, recovery.provider, recovery.model) if recovery is not None else None
+        if recovery is not None:
+            hit = recovery.lookup(request_key)
+            if hit is not None:
+                raw, cid, origin = hit
+                if self.evidence_calls is not None:
+                    self.evidence_calls.append({"phase": phase, "system_prompt": system_prompt, "user_prompt": user_prompt,
+                                                "success": True, "call_id": cid, "raw_response": raw, "reused": origin})
+                return _parse_json_object(raw, context=phase)
+            recovery.budget.consume("author", detail=phase)
         service = self._get_service()
         entry = None
         if self.evidence_calls is not None:
@@ -1967,10 +2092,15 @@ class OpenCodeTextAdapter:
             result = service.generate(req)
         if entry is not None:
             entry.update(success=bool(getattr(result, "success", False)),
-                         raw_response=getattr(result, "text", "") or "")
+                         raw_response=getattr(result, "text", "") or "", call_id=getattr(result, "call_id", ""))
         if not getattr(result, "success", False):
             raise RuntimeError(f"{phase} text call failed: {getattr(result, 'error', 'unknown error')}")
-        return _parse_json_object(getattr(result, "text", ""), context=phase)
+        raw = getattr(result, "text", "") or ""
+        if recovery is not None:
+            if getattr(result, "truncated", False):
+                raise ValueError(f"{phase} received a truncated author response")
+            recovery.record_live(request_key, getattr(result, "call_id", ""), raw)
+        return _parse_json_object(raw, context=phase)
 
     def author_ir(
         self,
@@ -2806,6 +2936,7 @@ def _missing_retry_events(protected, current):
         for idx, candidate in enumerate(stream):
             if (row["op"] == candidate["op"] and row["to"] == candidate["to"]
                     and row.get("state") == candidate.get("state")
+                    and row.get("transport") == candidate.get("transport")
                     and isinstance(candidate["beat_refs"], list) and isinstance(row["beat_refs"], list)
                     and any(b in candidate["beat_refs"] for b in row["beat_refs"])):
                 del stream[:idx + 1]
@@ -3333,6 +3464,16 @@ def _run_v2_chapter_pipeline_inner(
     details_cb = author_details_fn or (adapter.author_details if adapter is not None else None)
     compile_patch_cb = compile_patch_fn or adapter.request_compile_patch
     raw_audit_patch_cb = audit_patch_fn or adapter.request_audit_patch
+    author_recovery = None
+    if (production_plan and use_two_stage and adapter is not None
+            and all(cb is None for cb in (author_fn, author_skeleton_fn, author_details_fn, compile_patch_fn, audit_patch_fn))):
+        from shared.call_ledger import ledger_path
+        from shared import config as runtime_config
+        if ledger_path() is not None and runtime_config.TEXT_PROVIDER == "agent_plan":
+            from .author_checkpoint import AuthorRecovery
+            author_recovery = AuthorRecovery(ledger_path(), provider="agent_plan",
+                                             model=model or runtime_config.AGENT_PLAN_TEXT_MODEL, budget=budget)
+            adapter.author_recovery = author_recovery
 
     if raw_audit_patch_cb is not None:
         def _budgeted_audit_patch(packet, _cb=raw_audit_patch_cb):
@@ -3395,7 +3536,22 @@ def _run_v2_chapter_pipeline_inner(
                   "visual_actor_obligations": visual_actor_obligations,
                   "capacity_requirements": capacity_requirements, "capacity_episode_index": child_index}
         kwargs = {key: value for key, value in inputs.items() if key in params and value is not None}
-        return check_compiled_preaudit_readiness(script, source, **kwargs)
+        # An anonymous local arrival has no global actor alias. Only the native
+        # candidate may request an independent, archived exact-scope binding.
+        from shared.call_ledger import ledger_path
+        ledger = ledger_path()
+        packets = []
+        native = production_plan and all(cb is None for cb in (author_fn, author_skeleton_fn, author_details_fn, compile_patch_fn, audit_patch_fn))
+        if native and "arrival_review_ledger" in params and ledger is not None:
+            kwargs["arrival_review_ledger"] = ledger
+            kwargs["arrival_review_packets"] = packets
+        findings = check_compiled_preaudit_readiness(script, source, **kwargs)
+        if packets and native:
+            from .chapter_capacity import review_scoped_arrivals
+            review_scoped_arrivals(packets, budget, ledger)
+            kwargs.pop("arrival_review_packets", None)
+            findings = check_compiled_preaudit_readiness(script, source, **kwargs)
+        return findings
 
     def request_patch(callback, packet, kind):
         budget.consume(kind)
@@ -3411,7 +3567,7 @@ def _run_v2_chapter_pipeline_inner(
     actor_identity_proof = None
     if (frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2":
         from .actor_identity import (bind_identity_lineage, load_identity_proof, prior_identity_review_candidates,
-                                     proof_path, review_actor_identities, verify_identity_lineage)
+                                     proof_path, require_prior_alias_review, review_actor_identities, verify_identity_lineage)
         from shared.json_io import atomic_dump_json
 
         proof_dir = target_dir.parent if child_index is not None else target_dir
@@ -3421,7 +3577,7 @@ def _run_v2_chapter_pipeline_inner(
                 raise ValueError("Missing parent actor identity review; run the chapter dispatcher first")
             actor_identity_proof = review_actor_identities(frozen_plan, novel_text, budget=budget, model=model,
                 prior_actors=(prior_ctx or {}).get("handoff", {}).get("actors"),
-                review_candidates=prior_identity_review_candidates(prior_ctx))
+                review_candidates=prior_identity_review_candidates(prior_ctx, frozen_plan, novel_text))
             actor_identity_proof = bind_identity_lineage(actor_identity_proof, frozen_plan, prior_ctx)
             atomic_dump_json(proof_path(proof_dir, frozen_plan), actor_identity_proof, ensure_ascii=False, indent=2)
         if child_index is not None and child_index > 1:
@@ -3432,6 +3588,8 @@ def _run_v2_chapter_pipeline_inner(
                 raise ValueError("Episode identity lineage differs from the accepted predecessor")
         else:
             verify_identity_lineage(actor_identity_proof, frozen_plan, prior_ctx)
+            require_prior_alias_review(actor_identity_proof,
+                                       prior_identity_review_candidates(prior_ctx, frozen_plan, novel_text))
     if actor_identity_proof is not None:
         author_context = {**(author_context or {}), "actor_identity_proof": actor_identity_proof}
         evidence["actor_identity_proof"] = deepcopy(actor_identity_proof)
@@ -3461,6 +3619,24 @@ def _run_v2_chapter_pipeline_inner(
             if capacity_proof.get("schema") != REGION_SCHEMA:
                 raise ValueError("Legacy occupancy-only capacity proof lacks chapter region binding; use a verified new isolated chain")
             capacity_requirements = capacity_requirements_with_aliases(target_dir.parent, parent_schedule, capacity_proof)
+            if all(cb is None for cb in (author_fn, author_skeleton_fn, author_details_fn, compile_patch_fn, audit_patch_fn)):
+                from .chapter_capacity import capacity_with_scoped_reveals
+                from shared.call_ledger import ledger_path
+                capacity_requirements = capacity_with_scoped_reveals(capacity_requirements, frozen_plan, actor_identity_proof,
+                                                                     child_index, ledger_path(), budget=budget)
+                from .actor_identity import bind_scoped_identity_proof
+                scoped_proof = bind_scoped_identity_proof(actor_identity_proof, frozen_plan, capacity_requirements, child_index)
+                if scoped_proof != actor_identity_proof:
+                    actor_identity_proof = scoped_proof
+                    author_context = {**(author_context or {}), "actor_identity_proof": actor_identity_proof}
+                    evidence["actor_identity_proof"] = deepcopy(actor_identity_proof)
+                    if prior_ctx and prior_ctx["mode"] == "v2":
+                        author_prior_handoff = effective_identity_handoff(prior_ctx["handoff"], prior_ctx["prior_source"],
+                                                                         prior_ctx.get("prior_dir"), frozen_plan, actor_identity_proof, target_dir)
+                        opening = native_opening_contract(author_prior_handoff, prior_ctx["prior_source"])
+                        author_context["native_opening"] = opening
+                        if opening.get("identity_handoff_projection"):
+                            evidence["identity_handoff_projection"] = deepcopy(opening["identity_handoff_projection"])
             evidence["chapter_capacity_proof"] = deepcopy(capacity_proof)
             alias_path = capacity_asset_alias_path(target_dir.parent, parent_schedule)
             if alias_path.is_file():
@@ -3475,15 +3651,26 @@ def _run_v2_chapter_pipeline_inner(
     max_authors = max(0, int(author_retries)) + 1
     compile_session = CompileRepairSession()
     locked_skeleton: dict | None = None
-    if use_two_stage:
+    resumed_candidate = None
+    if author_recovery is not None:
+        from .author_checkpoint import load_blocked_candidate
+        resumed_candidate = load_blocked_candidate(target_dir, author_recovery.ledger, plan=frozen_plan,
+                                                  novel=novel_text, identity=identity, actor_identity_proof=actor_identity_proof)
+        if resumed_candidate is not None:
+            evidence["resumed_blocked_candidate"] = {k: v for k, v in resumed_candidate.items() if k != "ir"}
+            print("[STEP01-V2] Revalidating exact archived compiled BLOCK candidate without author request", flush=True)
+    if use_two_stage and resumed_candidate is None:
         from .author_skeleton import (merge_skeleton_and_details, validate_author_skeleton,
-                                      prune_unused_inherited_scale_regions, restore_frozen_voice_terminal_punctuation)
+                                      prune_unused_inherited_scale_regions, restore_frozen_voice_terminal_punctuation,
+                                      rebalance_narration_skeleton_windows)
 
         skel_feedback = ""
         prev_skel: dict | None = None
         ceiling_sec = _effective_duration_limits()[0]
         for _s_attempt in range(max_authors):
-            budget.consume("author")
+            skeleton_compile_calls = compile_session.compile_patch_calls
+            if author_recovery is None:
+                budget.consume("author")
             skel_kwargs: dict = {
                 "identity": deepcopy(identity),
                 "novel_text": novel_text,
@@ -3563,8 +3750,21 @@ def _run_v2_chapter_pipeline_inner(
                     errors.extend(native_opening_issues(fixed, opening))
                     if not errors:
                         skel, skel_errors = fixed, errors
+            if skel_errors and not opening_errors:
+                timed, timing_records = rebalance_narration_skeleton_windows(
+                    skel, frozen_plan, max_duration_sec=ceiling_sec, issues=skel_errors)
+                if timing_records:
+                    errors = validate_author_skeleton(timed, frozen_plan, max_duration_sec=ceiling_sec,
+                                                      required_visual_actors=required_visual_actors,
+                                                      capacity_requirements=capacity_requirements, episode_index=child_index)
+                    errors.extend(native_opening_issues(timed, opening))
+                    if not errors:
+                        evidence["attempts"][-1]["narration_window_normalizations"] = timing_records
+                        skel, skel_errors = timed, errors
             if not skel_errors:
                 locked_skeleton = normalize_flashback_timelines(skel, skeleton_only=True)
+                if author_recovery is not None and compile_session.compile_patch_calls == skeleton_compile_calls:
+                    author_recovery.mark_admitted("step01_v2_author_skeleton")
                 break
             reset_skeleton = malformed_root or any(err["code"].startswith("FLASHBACK_") or err["code"] == "UNUSED_TIMELINE"
                                  for err in skel_errors)
@@ -3589,9 +3789,14 @@ def _run_v2_chapter_pipeline_inner(
 
     prev_details: dict | None = None
     protected_events = []
-    for _attempt in range(max_authors):
-        budget.consume("author")
-        if use_two_stage and locked_skeleton is not None:
+    for _attempt in range(1 if resumed_candidate is not None else max_authors):
+        detail_compile_calls = compile_session.compile_patch_calls
+        if resumed_candidate is not None:
+            ir = deepcopy(resumed_candidate["ir"])
+            evidence["attempts"].append({"resumed_archived_ir": resumed_candidate["source_sha256"], "feedback": feedback})
+        elif use_two_stage and locked_skeleton is not None:
+            if author_recovery is None:
+                budget.consume("author")
             det_kwargs: dict = {
                 "identity": deepcopy(identity),
                 "novel_text": novel_text,
@@ -3624,6 +3829,7 @@ def _run_v2_chapter_pipeline_inner(
                 )
                 continue
         else:
+            budget.consume("author")
             author_kwargs: dict = {
                 "identity": deepcopy(identity),
                 "novel_text": novel_text,
@@ -3828,6 +4034,25 @@ def _run_v2_chapter_pipeline_inner(
                 )
                 trial_candidate = trial_repair.compile_initial()
                 compiled_ir = trial_repair.source_for(trial_candidate)
+                if production_plan and not typed_placement:
+                    from .frame_note_closure import normalize_frame_notes, verify_note_only_projection
+                    prior_death_context = None
+                    if prior_ctx and prior_ctx["mode"] == "v2":
+                        from step01_script_gen.chapter_handoff import load_prior_handoff, prior_handoff_binding_problems
+                        handoff_info = load_prior_handoff(target_dir)
+                        if (handoff_info["status"] == "loaded" and Path(handoff_info["prior_dir"]).resolve() == Path(prior_ctx["prior_dir"]).resolve()
+                                and handoff_info["handoff"].get("script_revision") == prior_handoff_revision
+                                and not prior_handoff_binding_problems(handoff_info["handoff"], handoff_info["prior_dir"])):
+                            prior_death_context = handoff_info["handoff"]
+                    normalized_ir, note_records = normalize_frame_notes(compiled_ir, trial_candidate, prior_death_context)
+                    if note_records:
+                        from .chapter import compile_chapter
+                        normalized_script = compile_chapter(normalized_ir, frozen_plan)
+                        verify_note_only_projection(trial_candidate, normalized_script, note_records)
+                        evidence["repairs"].append({"kind": "exact_frame_note_closure", "records": note_records,
+                                                    "old_ir_sha256": plan_digest(compiled_ir), "new_ir_sha256": plan_digest(normalized_ir)})
+                        trial_candidate = trial_repair._register(normalized_script, normalized_ir)
+                        compiled_ir = normalized_ir
                 if prior_ctx is not None:
                     if prior_ctx["mode"] == "v2":
                         verify_next_initial(
@@ -3934,6 +4159,9 @@ def _run_v2_chapter_pipeline_inner(
                 candidate = trial_candidate
                 last_error = None
                 compiled_ok = True
+                if (author_recovery is not None and compile_session.compile_patch_calls == detail_compile_calls
+                        and not regional_author_repair_attempted and not any(f.get("severity") == "hard" for f in preaudit_findings)):
+                    author_recovery.mark_admitted("step01_v2_author_detail")
                 break
             except (SpatialIrError, ValueError) as exc:
                 last_error = exc
@@ -4522,7 +4750,19 @@ def _run_v2_chapter_pipeline_inner(
                     pass
             if not _audit_in_rev:
                 _audit_in_rev = _script_rev
+        author_origin_fields = {}
+        if author_recovery is not None:
+            from .author_checkpoint import capture_author_origin
+            try:
+                author_origin_fields["author_origin"] = capture_author_origin(
+                    author_recovery.ledger, str(summary.get("run_id") or ""), budget.total_model_calls,
+                    prior=resumed_candidate.get("author_origin") if resumed_candidate is not None else None,
+                    imported_ids=author_recovery.used,
+                )
+            except (ValueError, OSError, TypeError, KeyError) as origin_error:
+                author_origin_fields["author_origin_error"] = str(origin_error)
         _persist_json_atomic(blocked_path, {
+            **author_origin_fields,
             "status": summary.get("status", "BLOCK"),
             "script_revision": _script_rev,
             "run_id": str(summary.get("run_id") or ""),

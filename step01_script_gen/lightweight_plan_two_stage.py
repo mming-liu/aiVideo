@@ -3508,6 +3508,8 @@ def _diagnose_stage2_attempt(
             and {code for code, _path, _reason in bind_res.get("issues") or []} == {"voice_binding_order"}
         ):
             proposal = vr2.propose_single_voice_order_repair(data, prepared, menu)
+            if proposal is None:
+                proposal = vr2.propose_voice_block_order_repair(data, prepared, menu)
             if proposal is not None:
                 reordered, note = proposal
                 trial_norms: list[dict] = []
@@ -4041,7 +4043,7 @@ def _run_voice_route_two_stage_plan(
         nonlocal _data, prepared, _locked_cand, baseline_stage1
         nonlocal stage1_initial_baseline, baseline_problems, baseline_coverage
         nonlocal stage1_revision_diffs, stage1_problems, stage1_draft
-        result = vr2.deterministic_finding_extensions(
+        result = vr2.deterministic_finding_repairs(
             _data, issues, prepared, novel=novel_text, menu=menu,
             cap=eff_cap, budget=eff_budget,
             evaluate_candidate=lambda cand: _evaluate_stage1(cand)[2],
@@ -4063,6 +4065,8 @@ def _run_voice_route_two_stage_plan(
         if stage1_initial_baseline is None and isinstance(prev_data, dict):
             stage1_initial_baseline = copy.deepcopy(prev_data)
         deterministic_extensions.extend(result["applied"])
+        carrier_refinement_lineage.extend(result.get("lineage") or [])
+        carrier_program_review_ids.update(result.get("review_ids") or [])
         _data = ext_data
         prepared = ext_prep
         _locked_cand = ext_locked
@@ -4289,7 +4293,13 @@ def _run_voice_route_two_stage_plan(
                 deadline_monotonic=_dl,
             )
             _r = _svc.generate(_req)
-            calls += 1
+            if getattr(_r, "replayed", False):
+                replay_id = str(getattr(_r, "call_id", "") or "")
+                res["revision"].setdefault("replayed_plan_calls", []).append(replay_id)
+                if (request_schema or {}).get("name") in {"voice_lock_carrier_skeleton", "voice_lock_carrier_refinement", "voice_lock_source_selection"}:
+                    res["revision"].setdefault("replayed_carrier_calls", []).append(replay_id)
+            else:
+                calls += 1
             res["revision"]["calls"] = calls
             cid = str(getattr(_r, "call_id", "") or "")
             if not getattr(_r, "success", False):
@@ -4431,6 +4441,22 @@ def _run_voice_route_two_stage_plan(
                     _record_archive(stage_action, "illegal", cid, [issue], _data,
                                     attempt_no=stage1_try, next_action="stop", plan_in=carrier_skeleton)
                     return _finish_fail("stage1_lock_invalid", str(exc), [issue])
+                # The selected source assignments are actual model evidence.
+                # Propose only source-bound structural repair, then require the
+                # existing independent reviewer to confirm every change.
+                if sem_review_on and prior_handoff and _canonical_chars:
+                    _data, roster_candidates = vr2.propose_roster_only_prune(
+                        _data, _canonical_chars, menu, novel_text, address_forms=_addr_forms)
+                    if roster_candidates:
+                        carrier_event_merges.extend(roster_candidates)
+                        res["revision"]["roster_prune_candidates"] = roster_candidates
+                if sem_review_on and not any(r.get("op") == "event_merge_candidate" for r in carrier_event_merges):
+                    merged, post_selection_merges = vr2.propose_selected_adjacent_event_merge(
+                        _data, menu, novel_text, eff_cap, eff_budget, known_characters=_canonical_chars or None)
+                    if post_selection_merges:
+                        _data = merged
+                        carrier_event_merges.extend(post_selection_merges)
+                        res["revision"]["carrier_event_merges"] = post_selection_merges
                 stage1_revision_diffs = pvr.build_revision_diff_evidence(
                     stage1_initial_baseline or carrier_skeleton, _data, menu=menu, novel=novel_text,
                     lineage=carrier_refinement_lineage,
@@ -5334,7 +5360,10 @@ def _run_voice_route_two_stage_plan(
                     deadline_monotonic=_dl,
                 )
                 _rev_r = _svc.generate(_rev_req)
-                calls += 1
+                if getattr(_rev_r, "replayed", False):
+                    res["revision"].setdefault("replayed_plan_calls", []).append(str(getattr(_rev_r, "call_id", "") or ""))
+                else:
+                    calls += 1
                 res["revision"]["calls"] = calls
                 rev_cid = str(getattr(_rev_r, "call_id", "") or "")
                 if not getattr(_rev_r, "success", False):
@@ -5618,7 +5647,7 @@ def _run_voice_route_two_stage_plan(
                         "不要为已在有声拍承担的画面重复新增纯视觉拍。"
                         if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
-                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text)
+                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text, menu=menu)
                        + ("\n【同源声画共拍目录】下列仅是机械可共拍候选，不是语义批准。"
                           "真实可同步呈现的视觉义务可挂到该 V 节拍，保留全部视觉ID、原话、动作时序；"
                           "不同动作阶段仍需分别表现，不为预算强行并拍。一个 V 仍仅挂载一次。"
@@ -5670,7 +5699,10 @@ def _run_voice_route_two_stage_plan(
                 deadline_monotonic=_dl,
             )
             _r = _svc.generate(_req)
-            calls += 1
+            if getattr(_r, "replayed", False):
+                res["revision"].setdefault("replayed_plan_calls", []).append(str(getattr(_r, "call_id", "") or ""))
+            else:
+                calls += 1
             res["revision"]["calls"] = calls
             cid = str(getattr(_r, "call_id", "") or "")
             if not getattr(_r, "success", False):
@@ -6215,7 +6247,7 @@ def _run_two_stage_legacy_plan(
         nonlocal _data, prepared, _locked_cand, baseline_stage1
         nonlocal legacy_initial_baseline, baseline_problems, baseline_coverage
         nonlocal legacy_revision_diffs, stage1_problems, stage1_draft
-        result = vr2.deterministic_finding_extensions(
+        result = vr2.deterministic_finding_repairs(
             _data, issues, prepared, novel=novel_text, menu=menu,
             cap=eff_cap, budget=eff_budget,
             evaluate_candidate=lambda cand: _legacy_evaluate(cand)[2],
@@ -6237,6 +6269,8 @@ def _run_two_stage_legacy_plan(
         if legacy_initial_baseline is None and isinstance(prev_data, dict):
             legacy_initial_baseline = copy.deepcopy(prev_data)
         legacy_deterministic_extensions.extend(result["applied"])
+        carrier_refinement_lineage.extend(result.get("lineage") or [])
+        carrier_program_review_ids.update(result.get("review_ids") or [])
         _data = ext_data
         prepared = ext_prep
         _locked_cand = ext_locked
@@ -7765,7 +7799,7 @@ def _run_two_stage_legacy_plan(
                         "不要为已在有声拍承担的画面重复新增纯视觉拍。"
                         if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
-                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text)
+                       + "\n固定声音及义务\n" + vr2.beat_context(prepared, novel_text, menu=menu)
                        + ("\n【同源声画共拍目录】下列仅是机械可共拍候选，不是语义批准。"
                           "真实可同步呈现的视觉义务可挂到该 V 节拍，保留全部视觉ID、原话、动作时序；"
                           "不同动作阶段仍需分别表现，不为预算强行并拍。一个 V 仍仅挂载一次。"

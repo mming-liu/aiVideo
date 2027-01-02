@@ -1059,7 +1059,7 @@ def diagnose_stage1_episode_pressure(data, voice_metric, cfg):
 
 
 def _repack_beat_windows(units, voice_map, *, hard_max_sec, max_count,
-                         require_dialogue, visual_beat_sec, protected_keys, handoffs=()):
+                         require_dialogue, visual_beat_sec, protected_keys, handoffs=(), min_tail_sec=0.0):
     """A fallback only: all existing beat atoms survive in their original order."""
     atoms = []
     for unit in units:
@@ -1097,6 +1097,28 @@ def _repack_beat_windows(units, voice_map, *, hard_max_sec, max_count,
     )
     if ranges is None:
         return None
+    if min_tail_sec and len(ranges) > 1:
+        # The minimum-count DP may legally leave a tiny final window. Move
+        # only the penultimate/final cut, preserving all earlier windows.
+        def window_stats(start, end):
+            sec = sum(float(atom[3]) for atom in atoms[start:end])
+            sec += DEFAULT_EVENT_BOUNDARY_SEC * sum(
+                i == start or atoms[i][0]["event_index"] != atoms[i - 1][0]["event_index"]
+                for i in range(start, end))
+            return sec, sum(atom[4] for atom in atoms[start:end]), any(
+                atom[1] is not None for atom in atoms[start:end])
+
+        start, cut = ranges[-2]
+        tail_start, end = ranges[-1]
+        if cut == tail_start and window_stats(cut, end)[0] < min_tail_sec:
+            for boundary in range(cut - 1, start, -1):
+                if boundary in forbidden:
+                    continue
+                left, right = window_stats(start, boundary), window_stats(boundary, end)
+                if all(min_tail_sec - 1e-6 <= st[0] <= hard_max_sec + 1e-6
+                       and st[2] and (not require_dialogue or st[1]) for st in (left, right)):
+                    ranges[-2:] = [(start, boundary), (boundary, end)]
+                    break
     event_episodes = {}
     for i, (start, end) in enumerate(ranges):
         for unit, _beat, _part, _cost, _dlg in atoms[start:end]:
@@ -1309,6 +1331,7 @@ def plan_episodes(
             event_units, voice_map, hard_max_sec=h_sec, max_count=m_cnt,
             require_dialogue=strict_dialogue, visual_beat_sec=visual_beat_sec,
             protected_keys=protected, handoffs=handoffs,
+            min_tail_sec=m_sec if str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY and not require_dialogue else 0.0,
         )
         if recovered is not None and _valid_episode_bins(
             recovered, hard_max_sec=h_sec, max_count=m_cnt,
@@ -1714,6 +1737,7 @@ def diagnose_episode_capacity_overflow(novel_text: str, candidate_plan: dict, sc
             minimal_units, voice_map, hard_max_sec=h_sec, max_count=m_cnt,
             require_dialogue=strict_dialogue, visual_beat_sec=visual_beat_sec,
             protected_keys=protected, handoffs=handoffs,
+            min_tail_sec=m_sec if str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY and not require_dialogue else 0.0,
         )
         if recovered is not None and _valid_episode_bins(
             recovered, hard_max_sec=h_sec, max_count=m_cnt,

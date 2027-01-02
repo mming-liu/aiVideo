@@ -391,3 +391,47 @@ def test_new_rules_registered_with_repair_path():
         assert code in blocking, code
         assert code in repairable, code
         assert qi.is_blocking(qi.Issue(code=code, severity=severity, message="x"))
+
+def test_native_carry_exit_requires_all_physical_and_temporal_witnesses():
+    from copy import deepcopy
+
+    prop = {"id": "p1", "appearance": "蓝布包裹", "state": "held", "holder": "甲",
+            "space_id": "s1", "region_id": "door"}
+    shot = {"index": 2, "duration_sec": 9., "motion_segments": [
+        {"start": 0., "end": 4., "text": "甲开口辞别。"},
+        {"start": 4., "end": 9., "text": "话音刚落，他拎着蓝布包裹转身跨出门槛离去。"}],
+        "spatial_transitions": [{"name": "甲", "start": "ff", "end": "lf",
+                                 "from": "s1:door", "to": "absent", "event": "甲说罢拿了包裹就转身走出门"}],
+        "director_state_delta": {"changes": [
+            {"frame": "lf", "kind": "actor_location", "id": "a1", "label": "甲",
+             "before": {"space_id": "s1", "region_id": "door"}, "after": {"state": "absent"}},
+            {"frame": "lf", "kind": "prop_state", "id": "p1",
+             "before": {"state": "held", "actor_id": "a1"}, "after": {"state": "not_present"}}]},
+        "frame_layouts": {"ff": [{"name": "甲", "on_screen": True}, {"name": "乙", "on_screen": True}],
+                          "lf": [{"name": "甲", "on_screen": False, "presence": "absent"}]},
+        "frame_prop_states": {"ff": [prop], "lf": []},
+        "director_prop_availability": [{"frame": "lf", "id": "p1", "state": "not_present"}]}
+    script = {"step01_v2_source_sha256": "a" * 64, "shots": [shot]}
+    windows = {2: {"windows": [{"voice_delivery": "spoken", "speaker": "甲",
+                                "speaker_visibility": "on_screen", "end_sec": 4.}]}}
+    units = ["说罢拿了包裹就走"]
+    def check(x, w=windows, u=units, carrier=qi._FC_VISUAL):
+        return qi._fc_native_carried_exit(x, {"kind": carrier}, x["shots"], u, w)
+    assert check(script)
+    assert not check(script, carrier=qi._FC_DIALOGUE)
+    assert not check(script, u=["说罢拿了玉佩就走"])
+    assert not check(script, u=["说罢拿了包裹就走", "乙留下等待"])
+    wrong_actor = deepcopy(script); wrong_actor["shots"][0]["director_state_delta"]["changes"][1]["before"]["actor_id"] = "a2"
+    assert not check(wrong_actor)
+    remained = deepcopy(script); remained["shots"][0]["frame_prop_states"]["lf"] = [prop]
+    assert not check(remained)
+    wrong_speech = deepcopy(windows); wrong_speech[2]["windows"][0]["speaker"] = "乙"
+    assert not check(script, w=wrong_speech)
+    bad_time = deepcopy(windows); bad_time[2]["windows"][0]["end_sec"] = 7.
+    assert not check(script, w=bad_time)
+    no_exit = deepcopy(script); no_exit["shots"][0]["motion_segments"][-1]["text"] = "话音刚落，他拎着蓝布包裹站定。"
+    assert not check(no_exit)
+    no_prop = deepcopy(script); no_prop["shots"][0]["motion_segments"][-1]["text"] = "话音刚落，他转身跨出门槛离去。"
+    assert not check(no_prop)
+    negated = deepcopy(script); negated["shots"][0]["motion_segments"][-1]["text"] = "话音刚落，他没拎着蓝布包裹便跨出门槛离去。"
+    assert not check(negated)

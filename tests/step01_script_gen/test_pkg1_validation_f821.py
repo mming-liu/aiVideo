@@ -51,3 +51,55 @@ def test_prop_consistency_distinguishes_framing_from_a_physical_picture():
     assert not result("人物手持一幅画。", next_prompt="画面中他继续劳作。")["pass"]
     assert result("人物手持一幅画走入画面。", next_prompt="继续手持画。")["pass"]
     assert not result("人物提着灯走入画面。")["pass"]
+
+def test_prop_consistency_distinguishes_location_from_drink():
+    def result(prompt, narration="", next_prompt="继续说话。"):
+        return v._check_prop_consistency([
+            {"index": 1, "prompt": prompt, "narration_segment": narration},
+            {"index": 2, "prompt": next_prompt, "narration_segment": ""},
+        ])
+
+    assert result("昏暗小酒店内，四人围桌而坐。")["pass"]
+    assert result("四人围桌而坐。", "他来到酒店。")["pass"]
+    assert not result("酒店内手持酒壶。")["pass"]
+    assert not result("酒店内端着酒杯。")["pass"]
+    assert not result("酒店内四人围坐。", "他手中的酒尚未饮完。")["pass"]
+    assert not result("他持酒壶。", next_prompt="酒店内他继续说话。")["pass"]
+    assert result("酒店内他提着酒壶。", next_prompt="继续手提酒壶。")["pass"]
+    assert not result("他提着灯，走入酒店。")["pass"]
+
+def test_native_prop_omission_requires_complete_equal_boundary():
+    from copy import deepcopy
+
+    placed = {"id": "p1", "appearance": "陶茶杯", "state": "placed",
+              "space_id": "s1", "region_id": "table"}
+    remote = {"id": "p2", "appearance": "油灯", "state": "placed",
+              "space_id": "s2", "region_id": "wall"}
+    def shot(idx, text):
+        view = {"scopes": [{"space_id": "s1", "coverage": "full",
+                             "included_regions": ["table"], "excluded_regions": []}]}
+        return {"index": idx, "prompt": text,
+                "frame_prop_states": {"ff": [deepcopy(placed), deepcopy(remote)],
+                                      "lf": [deepcopy(placed), deepcopy(remote)]},
+                "director_prop_availability": [], "director_state_delta": {"changes": []},
+                "director_frame_views": {"ff": deepcopy(view), "lf": deepcopy(view)}}
+
+    script = {"step01_v2_source_sha256": "a" * 64,
+              "props": [{"id": "p1"}, {"id": "p2"}],
+              "shots": [shot(1, "桌上茶杯，人物穿灯笼裤。"), shot(2, "继续交谈。")]}
+    def result(x):
+        return v._check_prop_consistency(x["shots"], script=x)["pass"]
+    assert result(script)
+    legacy = deepcopy(script); legacy.pop("step01_v2_source_sha256")
+    assert not result(legacy)
+    missing = deepcopy(script); missing["shots"][1]["frame_prop_states"]["ff"].pop()
+    assert not result(missing)
+    duplicate = deepcopy(script); duplicate["shots"][1]["frame_prop_states"]["ff"].append(deepcopy(placed))
+    assert not result(duplicate)
+    moved = deepcopy(script); moved["shots"][1]["frame_prop_states"]["ff"][0]["region_id"] = "door"
+    assert not result(moved)
+    vanished = deepcopy(script); vanished["shots"][1]["frame_prop_states"]["ff"].pop(0)
+    vanished["shots"][1]["director_prop_availability"] = [{"frame": "ff", "id": "p1", "state": "not_present"}]
+    assert not result(vanished)
+    badview = deepcopy(script); badview["shots"][1]["director_frame_views"]["ff"]["scopes"] = []
+    assert not result(badview)

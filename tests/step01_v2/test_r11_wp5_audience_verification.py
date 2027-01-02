@@ -207,3 +207,69 @@ def test_single_strict_window_preserves_leading_punctuation_in_shared_consumer()
             assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))
         bad = deepcopy(script);bad["shots"][0]["speech"]["windows"][0]["text_span"] = [0, len(text) + 1]
         assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))
+
+
+def _native_three_window_narration():
+    from shared.plan_cache import plan_digest
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    text = "守夜人推开院门，看见积雪覆盖石阶，远处灯影摇晃，院中没有人应声。"
+    plan["dialogue_lines"] = []
+    plan["narration_lines"] = [{"text": text, "source": text}]
+    plan["voice_units"] = []
+    plan["speech"]["voices"] = {"N1": {"voice_delivery": "narration"}}
+    plan["shot_beats"] = ["节拍：推门｜载体：旁白1", "节拍：取景｜载体：画面", "节拍：灯影｜载体：画面"]
+    plan["required_facts"] = [f"{text}｜承载：B1/旁白1"]
+    ir["plan_sha256"] = plan_digest(plan)
+    for i, (a, b) in enumerate(zip((0, 9, 20), (9, 20, len(text)))):
+        row = ir["shots"][i]
+        row["beat_refs"] = sorted({1, *row["beat_refs"]})
+        row["speech"] = [{"voice_ref": "N1", "text_span": [a, b], "start_ms": 0, "end_ms": 6000,
+                          "speaker_visibility": "off_screen", "mouth_visibility": "out_of_frame",
+                          "sync_requirement": "none"}]
+    return compile_chapter(ir, plan), plan, text
+
+
+def test_native_narration_three_window_carrier_and_subset():
+    from copy import deepcopy
+    from step01_script_gen.plan_feasibility_parts.voice_carrier import voice_units
+
+    script, plan, text = _native_three_window_narration()
+    shots = script["shots"]
+    unit = voice_units(plan, shots)[0]
+    assert unit["text"] == text and unit["shot_indexes"] == ["1", "2", "3"]
+    assert not verify_audience_information(script, plan, text)
+    assert voice_units(plan, deepcopy(shots), full_shots=shots)[0]["shot_indexes"] == ["1", "2", "3"]
+    assert voice_units(plan, shots[:2], full_shots=shots)[0]["shot_indexes"] == []
+    tampered = deepcopy(shots)
+    tampered[1]["narration_segment"] += "！"
+    assert voice_units(plan, tampered, full_shots=shots)[0]["shot_indexes"] == []
+
+
+def test_native_narration_window_projection_tamper_rejected():
+    from copy import deepcopy
+    from step01_script_gen.plan_feasibility_parts.voice_carrier import voice_units
+    script, plan, text = _native_three_window_narration()
+    for mutation in ("punctuation", "word", "missing", "duplicate", "reverse", "carrier", "gap", "index"):
+        bad = deepcopy(script)
+        mid = bad["shots"][1]
+        if mutation == "punctuation":
+            mid["narration_segment"] += "。"
+        elif mutation == "word":
+            mid["narration_segment"] = "伪造旁白"
+        elif mutation == "missing":
+            mid["speech"]["windows"] = []
+        elif mutation == "duplicate":
+            mid["speech"]["windows"] *= 2
+        elif mutation == "reverse":
+            bad["shots"][0], bad["shots"][1] = bad["shots"][1], bad["shots"][0]
+        elif mutation == "carrier":
+            mid["plan_refs"]["beats"] = [2]
+        elif mutation == "gap":
+            bad["shots"].pop(1)
+        else:
+            bad["shots"][2]["index"] = 4
+        assert voice_units(plan, bad["shots"])[0]["shot_indexes"] == [], mutation
+        assert any(x["code"] == "AUDIENCE_VOICE_UNBOUND" for x in verify_audience_information(bad, plan, text)), mutation

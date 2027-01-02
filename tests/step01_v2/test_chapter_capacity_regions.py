@@ -54,7 +54,7 @@ def test_chapter_region_proof_covers_later_episode_and_combines_unchanged_floors
     assert any(x["code"] == "CHAPTER_VEHICLE_REGION_UNBOUND" for x in capacity_issues(missing_region, proof["vehicles"], 1))
 
 
-def test_exact_region_arrival_rejects_wrong_location_or_invisible_figure():
+def test_exact_region_arrival_rejects_wrong_location_or_invisible_figure(tmp_path):
     novel, plan, schedule, body = _fixture()
     proof = bind_capacity_region_review(body, schedule, novel, call_id="actual")
     source = {"actors": [{"id": "actor", "name": "丙"}],
@@ -80,6 +80,32 @@ def test_exact_region_arrival_rejects_wrong_location_or_invisible_figure():
     assert not region_arrival_issues(anonymous, anonymous_projection, plan, proof["vehicles"], 2, visual_actor_obligations=[audit])
     assert region_arrival_issues(anonymous, anonymous_projection, plan, proof["vehicles"], 2,
                                  visual_actor_obligations=[{**audit, "beat_refs": [2]}])
+
+    import json
+    from step01_v2.chapter_capacity import ARRIVAL_REVIEW_PHASE, ARRIVAL_REVIEW_SCHEMA, ARRIVAL_REVIEW_SYSTEM, _arrival_review_prompt
+    anonymous_plan = {**plan, "shot_beats": [{"text": "source-bound beat"}]}
+    packets = []
+    ledger = tmp_path / "step01_calls.jsonl"
+    assert region_arrival_issues(anonymous, anonymous_projection, anonymous_plan, proof["vehicles"], 2,
+                                 review_ledger=ledger, review_packets=packets)
+    assert len(packets) == 1 and packets[0]["candidates"][0]["actor_id"] == "actor"
+    prompt = _arrival_review_prompt(packets[0])
+    directory = tmp_path / "step01_call_bodies"
+    directory.mkdir()
+    body_path = directory / "call1.txt"
+    data = json.dumps({"actor_id": "actor"}).encode()
+    body_path.write_bytes(data)
+    row = {"call_id": "call1", "phase": ARRIVAL_REVIEW_PHASE, "schema": ARRIVAL_REVIEW_SCHEMA, "ok": True,
+           "archived": True, "truncated": False, "finish_reason": "stop", "response_path": str(body_path),
+           "response_bytes": len(data), "response_sha1": hashlib.sha1(data).hexdigest(),
+           "prompt_sha256": hashlib.sha256(("system:" + ARRIVAL_REVIEW_SYSTEM + "\nuser:" + prompt).encode()).hexdigest()}
+    ledger.write_text(json.dumps(row), encoding="utf8")
+    assert not region_arrival_issues(anonymous, anonymous_projection, anonymous_plan, proof["vehicles"], 2, review_ledger=ledger)
+    changed = {**anonymous_plan, "shot_beats": [{"text": "different beat"}]}
+    assert region_arrival_issues(anonymous, anonymous_projection, changed, proof["vehicles"], 2, review_ledger=ledger)
+    assert region_arrival_issues(anonymous, invisible, anonymous_plan, proof["vehicles"], 2, review_ledger=ledger)
+    body_path.write_bytes(b'{"actor_id":"other"}')
+    assert region_arrival_issues(anonymous, anonymous_projection, anonymous_plan, proof["vehicles"], 2, review_ledger=ledger)
 
 
 def test_asset_bank_independent_declared_dimensions():
@@ -188,3 +214,70 @@ def test_capacity_alias_review_keeps_multiple_corrobating_anchors_but_rejects_am
     for other in (one, {**two, "asset_id": "v2"}, {**two, "asset_name": "船"}):
         with pytest.raises(SpatialIrError, match="Duplicate evidence or conflicting"):
             cc.bind_capacity_asset_alias_review({"bindings": [one, other]}, None, schedule, capacity, call_id="review")
+
+
+def test_scoped_reveal_requires_archive_and_prevents_duplicate_registry(tmp_path):
+    import json
+    from step01_v2.actor_identity import bind_identity_review
+    from step01_v2.chapter_capacity import (REVEAL_PHASE, REVEAL_SCHEMA, REVEAL_SYSTEM,
+        _reveal_packet, _reveal_prompt, capacity_with_scoped_reveals)
+    first = "岸边某人跃上舟尾。"
+    reveal = "跃舟之人正是人物甲。"
+    nickname = "人物甲又名甲郎。"
+    novel = first + reveal + nickname
+    digest = hashlib.sha256(novel.encode()).hexdigest()
+    voice = {"lock": {"source_revision": digest, "facts": [{"uid": "F1", "sources": [{"start": 0, "end": len(novel)}]}]},
+             "stage1": {"characters": ["人物甲"]}}
+    plan = {"voice_contract": voice, "lightweight_plan": {"route": "two_stage_v2", "voice_lock_sha256": plan_digest(voice)},
+            "shot_beats": [first, reveal, nickname], "episode_context": {"episode_index": 2},
+            "voice_units": [{"unit_uid": "D1", "speaker": "岸边某人", "echo_text": "问话"}]}
+    proof = bind_identity_review({"groups": [{"canonical": "人物甲", "aliases": ["甲郎"],
+                                               "source_excerpts": [reveal, nickname]}]}, call_id="prior", plan=plan, novel_text=novel)
+    arrival = {"episode_index": 2, "beat_uid": "b1", "actor_label": "某人", "source_ref": "F1.e1", "beat_ref": 1,
+               "beat_evidence": first}
+    reqs = [{"asset_name": "舟", "asset_aliases": [], "episode_indices": [2], "min_major_m": 1, "min_minor_m": 1,
+             "required_regions": [{"role": "舟尾", "arrivals": [arrival]}]}]
+    loc = {"space_id": "boat_space", "region_id": "rear"}
+    source = {"actors": [{"id": "actor", "name": "人物甲"}], "actor_identity_contract": proof,
+              "scene_objects": [{"id": "boat", "name": "舟", "length_m": 4, "width_m": 2}],
+              "spaces": [{"id": "boat_space", "kind": "vehicle", "scene_object": "boat", "regions": [{"id": "rear", "role": "舟尾"}]}],
+              "shots": [{"beat_refs": [1], "frames": {"first": {"events": []}, "samples": [{"events": [{"op": "move", "actor_id": "actor", "to": loc}]}],
+                                                         "last": {"events": []}}}]}
+    projected = {"shots": [{"frame_layouts": {"ff": [], "lf": [], "kfs": [[{"name": "人物甲", "on_screen": True,
+                  "support": {"id": "boat_space", "region_id": "rear"}}]]}, "director_state_delta": {"changes": [
+                  {"frame": "kf0", "kind": "actor_location", "id": "actor", "after": loc}]}}]}
+    ledger = tmp_path / "step01_calls.jsonl"
+    packet = _reveal_packet(plan, proof, arrival, 2)
+    assert packet and packet["neighbor_beats"][1]["beat"] == reveal
+    assert region_arrival_issues(source, projected, plan, reqs, 2, review_ledger=ledger)
+    body_dir = tmp_path / "step01_call_bodies"
+    body_dir.mkdir()
+    body_path = body_dir / "c1.txt"
+    def save(alias):
+        raw = json.dumps({"canonical": "人物甲", "registry_alias": alias}, ensure_ascii=False).encode("utf8")
+        body_path.write_bytes(raw)
+        row = {"call_id": "c1", "schema": REVEAL_SCHEMA, "phase": REVEAL_PHASE, "ok": True, "archived": True,
+               "truncated": False, "finish_reason": "stop", "response_path": str(body_path), "response_bytes": len(raw),
+               "response_sha1": hashlib.sha1(raw).hexdigest(), "prompt_sha256": hashlib.sha256(
+                   ("system:" + REVEAL_SYSTEM + "\nuser:" + _reveal_prompt(packet)).encode("utf8")).hexdigest()}
+        ledger.write_text(json.dumps(row), encoding="utf8")
+    save("某人")
+    assert region_arrival_issues(source, projected, plan, reqs, 2, review_ledger=ledger)
+    save("岸边某人")
+    bound = capacity_with_scoped_reveals(reqs, plan, proof, 2, ledger)
+    assert bound[0]["required_regions"][0]["arrivals"][0]["scoped_identity_binding"]["canonical"] == "人物甲"
+    from step01_v2.actor_identity import actor_identity_lookup, bind_scoped_identity_proof, verify_identity_proof
+    scoped = bind_scoped_identity_proof(proof, plan, bound, 2)
+    assert scoped["base_proof"] == proof and scoped["bindings"][0]["voice_units"] == plan["voice_units"]
+    assert "岸边某人" not in actor_identity_lookup(source["actors"], plan, proof)[0]
+    assert actor_identity_lookup(source["actors"], plan, scoped)[0]["岸边某人"] == "actor"
+    with pytest.raises(SpatialIrError, match="different episode plan"):
+        verify_identity_proof(scoped, {**plan, "episode_context": {"episode_index": 3}})
+    with pytest.raises(SpatialIrError, match="registered twice"):
+        actor_identity_lookup([*source["actors"], {"id": "second", "name": "岸边某人"}], plan, scoped)
+    assert not region_arrival_issues(source, projected, plan, reqs, 2, review_ledger=ledger)
+    dup = deepcopy(source); dup["actors"].append({"id": "anonymous", "name": "岸边某人"})
+    assert any(f["code"] == "CHAPTER_REGION_ACTOR_DUPLICATE" for f in capacity_issues(dup, bound, 2))
+    changed = {**plan, "shot_beats": [first, "不同的揭示", nickname]}
+    assert region_arrival_issues(source, projected, changed, reqs, 2, review_ledger=ledger)
+    assert not capacity_with_scoped_reveals(reqs, plan, proof, 1, ledger)[0]["required_regions"][0]["arrivals"][0].get("scoped_identity_binding")

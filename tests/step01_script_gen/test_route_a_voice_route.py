@@ -533,6 +533,15 @@ def test_wp1_beat_context_lists_legal_ids_and_three_layer_sources():
     assert "\nV1 / E1 / 值班员 " in ctx
     assert "完整事实来源与义务对照" in ctx
     assert "固定声音单元" in ctx
+    mapped = route.beat_context(prepared, novel, menu=menu)
+    assert "各事件至少独立有声拍数" in mapped
+    for unit in prepared.lock.units:
+        refs = route._covering_menu_refs(unit.span, menu)
+        assert f"精确来源[{unit.span.start},{unit.span.end})" in mapped
+        if refs:
+            assert f"首选={refs[0]}" in mapped
+    # Coordinates do not change the lock or silently manufacture evidence.
+    assert route.beat_context(prepared, novel) == ctx
 
 
 def test_wp1_same_beat_voice_req_normalized_and_cross_beat_rejected(records):
@@ -1890,3 +1899,57 @@ def test_conclusion_patch_explains_audible_span_and_split():
     assert "保留全部旧 source_ids" in text and "to_ids 列拆后两个不同 ID" in text
     assert "只播 source_id" not in prompt(code, ["fix_requirement_speaker"])
     assert "只播 source_id" not in prompt("voice_unrepresentable", ops)
+
+def test_native_episode_audit_scope_projects_only_verified_local_beats(records):
+    from shared import presentation_contract as pc
+    from step01_script_gen import episode_split
+    from step01_script_gen.audit import _compact_plan_for_audit, _audit_context_block, _delta_audit_context_block, _verify_only_context_block
+
+    novel, first, second = _case()
+    result, _ = _run(novel, first, second)
+    assert result["executable"], result.get("failure")
+    base = result["plan"]
+    parent, errors = pc.view_from_plan(base)
+    assert not errors
+    selected = parent["beats"][:2]
+    spec = dict(episode_index=1, events=parent["frozen_events"], event_indices=[0],
+                beats=selected, beat_uids=[b["uid"] for b in selected], fatal_victims=[])
+    child = episode_split.build_episode_subplan(base, spec, novel, episode_count=2)
+    unchanged = copy.deepcopy(child)
+    compact = _compact_plan_for_audit(child, novel)
+    assert child == unchanged
+    assert "voice_contract" not in compact
+    assert compact["required_facts"] == child["required_facts"]
+    assert compact["voice_units"] == child["voice_units"]
+    scope = compact["episode_audit_scope"]
+    assert scope["parent_to_local_beats"] == {b["uid"]: i for i, b in enumerate(selected, 1)}
+    assert scope["events"][0]["later_parent_beats"] == [b["uid"] for b in parent["beats"][2:]]
+    assert compact["main_events"] != child["main_events"]
+    assert compact["end_hook"] == selected[-1]["text"]
+    assert scope["current_fact_uids"] == child["fact_uids"]
+    for prompt in (_audit_context_block(novel, child, {"shots": []}),
+                   _delta_audit_context_block(novel, child, {"shots": []}, {1}),
+                   _verify_only_context_block(novel, child, {"shots": []}, changed_shots={1})):
+        assert "episode_audit_scope" in prompt and '"voice_contract"' not in prompt
+        assert novel in prompt
+    from step01_v2.production import build_author_user_prompt
+    from shared.plan_cache import plan_digest
+
+    def author_packet(plan):
+        bundle = {"plan": plan, "plan_sha256": plan_digest(plan), "beats": selected,
+                  "voice_index": [], "required_facts": plan["required_facts"]}
+        prompt = build_author_user_prompt(identity={}, novel_text=novel, plan_bundle=bundle)
+        return json.loads(prompt[prompt.index("{", prompt.index("单镜时长")):prompt.index("\n\n# 本章小说原文")])
+
+    packet = author_packet(child)
+    assert packet["chapter_hook"]["end_hook"] == compact["end_hook"]
+    assert packet["episode_context"]["events"] == compact["main_events"]
+    assert packet["episode_context"]["parent_beats"] == child["episode_context"]["parent_beats"]
+    assert packet["plan_sha256"] == plan_digest(unchanged)
+    assert child == unchanged
+    forged = copy.deepcopy(child)
+    forged["episode_context"]["parent_beats"][0] = parent["beats"][-1]["uid"]
+    with pytest.raises((ValueError, route.VoiceCompileError)):
+        _compact_plan_for_audit(forged, novel)
+    with pytest.raises((ValueError, route.VoiceCompileError)):
+        author_packet(forged)
