@@ -113,6 +113,8 @@ def _compute_rule_source_fingerprint(*, director: bool = False) -> str:
                       project / "step01_v2" / "source_placement_review.py",
                       project / "step01_v2" / "native_placement.py",
                       project / "step01_v2" / "frame_subject_contract.py",
+                      project / "step01_v2" / "roster_scope.py",
+                      project / "step01_v2" / "first_frame_timing.py",
                       project / "step01_v2" / "compiler.py",
                       project / "step01_v2" / "chapter.py"))
     digest = hashlib.sha256()

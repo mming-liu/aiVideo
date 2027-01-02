@@ -104,7 +104,7 @@ anchor_id 是可选的细证据锚点编号，填空串表示以 source_id 同�
 BEAT_PROMPT = """依据锁定记录安排镜头，只输出 JSON。
 先独立对照完整事实来源、语义义务与实际声画，unsupported_fact_ids 仅填来源不足、说话人/发声方式错误或遗漏关键结论的锁定事实 F 编号，全部支持填 []。
 shot_beats 每拍写 event_id、text（可见画面）、purpose、source_id（原文表编号）、
-voice_id（按顺序挂载每个 V 编号，有声义务由 voice_id 自动绑定，静默拍填空串）、
+voice_id（每拍单个 V 编号或空串；每个 V 按序恰好挂载一次，有声义务自动绑定）、
 visual_ids（仅填「合法 visual_ids」清单中的 visual 义务编号，来源须覆盖锚点）、
 fatal_victims（仅在有致死过程/死亡结果/确认死亡依据的节拍填首次确定死亡者姓名，允许有依据倒叙）。
 end_hook 写章末悬念，hook_voice_ids 仅从「合法 hook_voice_ids」清单中选 spoken 对白 V 编号，其余填 []。

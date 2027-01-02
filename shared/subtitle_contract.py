@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -455,6 +455,21 @@ def _alignment_cues_for_shot(shot_index, text: str, segments, window_start: floa
     return cues, None
 
 
+def _clean_cue_leading_separator(cue: SubtitleCue) -> SubtitleCue:
+    """Remove a proven display-only leading comma from the first cue of a shot.
+
+    Do this after source-text/coordinate validation and cue timing allocation.
+    A leading comma followed directly by textual content is a split residue;
+    quote marks, dashes, repeated punctuation, numbers and later cues are not
+    automatically rewritten. Source char ranges remain the validated ranges.
+    """
+    text = cue.text
+    if (cue.part_index == 1 and len(text) > 1 and text[0] in "，,"
+            and text[1].isalpha()):
+        return replace(cue, text=text[1:])
+    return cue
+
+
 def build_subtitle_plan(shots, durations, clip_windows=None, speech_durations=None,
                         validated_timings=None, *, script_revision=None,
                         shot_audio_sha256=None, warn=None,
@@ -472,6 +487,7 @@ def build_subtitle_plan(shots, durations, clip_windows=None, speech_durations=No
             speech_windows=speech_windows)
         plan = SubtitlePlan(cues=cues, source=report["source"],
                             fallbacks=tuple(report["shots"]))
+    plan = replace(plan, cues=tuple(_clean_cue_leading_separator(cue) for cue in plan.cues))
     validate_cues(plan.cues)
     return plan
 

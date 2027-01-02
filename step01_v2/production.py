@@ -1659,8 +1659,11 @@ def check_compiled_preaudit_readiness(
                                                visual_actor_obligations=visual_actor_obligations or (),
                                                review_ledger=arrival_review_ledger, review_packets=arrival_review_packets))
 
-    # 3. Missing frame intent & unsupported result_states (P1-3).
+    # 3. Result claims must match the exact snapshot at their frame time.
     if isinstance(compiled_ir, dict):
+        from .first_frame_timing import frame_result_supported
+        result_actors = {a["id"]: a["name"] for a in compiled_ir.get("actors", [])
+                         if isinstance(a, dict) and "id" in a and "name" in a}
         ir_shots = compiled_ir.get("shots") if isinstance(compiled_ir.get("shots"), list) else []
         for idx, ish in enumerate(ir_shots, 1):
             if not isinstance(ish, dict):
@@ -1675,23 +1678,21 @@ def check_compiled_preaudit_readiness(
                         entries.append((f"samples[{s_i}]", smp))
             if isinstance(frames.get("last"), dict):
                 entries.append(("last", frames["last"]))
-            has_motion = any(
-                str((seg or {}).get("motion") or "").strip()
-                for seg in (ish.get("segments") or [])
-                if isinstance(seg, dict)
-            )
+            projected_shot = shots[idx - 1] if idx <= len(shots) and isinstance(shots[idx - 1], dict) else {}
             for fkey, fr in entries:
                 intent = fr.get("intent")
                 if not isinstance(intent, dict):
                     continue
                 r_states = intent.get("result_states")
-                if isinstance(r_states, list) and r_states and not (fr.get("events") or has_motion):
+                if isinstance(r_states, list) and any(
+                    not frame_result_supported(claim, fkey, projected_shot, result_actors) for claim in r_states
+                ):
                     findings.append({
                         "code": "result_action_support",
                         "severity": "hard",
                         "shot_id": idx,
                         "frame_id": fkey,
-                        "detail": f"Shot {idx} frames.{fkey} declares result_states without supporting events or motion",
+                        "detail": f"Shot {idx} frames.{fkey} declares result_states inconsistent with the exact frame snapshot",
                     })
         # R9.5-C: Surface structured continuous flashback span mismatches before final audit.
         from .compiler import validate_flashback_spans
@@ -1976,9 +1977,12 @@ def build_author_user_prompt(
         if outline.get("required_handoffs"):
             payload["required_handoffs"] = outline["required_handoffs"]
     if prior_handoff is not None:
-        payload["prior_handoff"] = prior_handoff
+        payload["prior_handoff"] = {k: v for k, v in prior_handoff.items() if k != "roster_scope_projection"}
     if chapter_context is not None:
-        payload["chapter_context"] = chapter_context
+        payload["chapter_context"] = {**chapter_context}
+        if chapter_context.get("native_opening"):
+            payload["chapter_context"]["native_opening"] = {
+                k: v for k, v in chapter_context["native_opening"].items() if k != "roster_scope_projection"}
         if chapter_context.get("native_opening"):
             payload["opening_rule"] = (
                 "native_opening 是前章已验证的开场登记与初态，原样继承所有人物（包括 absent）、道具、载具位置，"
@@ -2244,7 +2248,7 @@ class OpenCodeTextAdapter:
                     + json.dumps(previous_skeleton, ensure_ascii=False)
                 )
         return self._call_json(
-            system_prompt=AUTHOR_SKELETON_PROMPT + "\n必须填本集实际骨架，顶层直接包含 spaces、actors、props、initial、shots；不要输出技能定义、输出规范、教程或工作流程。" + (
+            system_prompt=AUTHOR_SKELETON_PROMPT + "\n填写本集实际骨架，不输出规范、教程或工作流程。" + (
                 "\n身份例外：仅对输入中已批准 actor_identity_proof 组，同一身份必须唯一注册，"
                 "沿用 native_opening 的原ID和原名，不为别名新增演员。lineage.bindings中的actor_id/registry_name/canonical同样是已经验证的跨章身份；不得改ID或另登记canonical。冻结说话人映射到同一演员。"
                 if chapter_context and chapter_context.get("actor_identity_proof") else ""),
@@ -3601,6 +3605,12 @@ def _run_v2_chapter_pipeline_inner(
             prior_ctx["handoff"], prior_ctx["prior_source"], prior_ctx.get("prior_dir"),
             frozen_plan, actor_identity_proof, target_dir,
         )
+        from .handoff import effective_roster_handoff
+        if ((frozen_plan.get("lightweight_plan") or {}).get("route") == "two_stage_v2"
+                and (os.getenv("STEP01_V2_SCOPE_ROSTER", "1") != "0"
+                     or author_prior_handoff.get("roster_scope_projection"))):
+            author_prior_handoff = effective_roster_handoff(author_prior_handoff, prior_ctx.get("prior_dir"),
+                                                            frozen_plan, actor_identity_proof, target_dir)
         opening = native_opening_contract(author_prior_handoff, prior_ctx["prior_source"])
         author_context = {**(author_context or {}), "native_opening": opening}
         if opening.get("identity_handoff_projection"):
@@ -3633,6 +3643,10 @@ def _run_v2_chapter_pipeline_inner(
                     if prior_ctx and prior_ctx["mode"] == "v2":
                         author_prior_handoff = effective_identity_handoff(prior_ctx["handoff"], prior_ctx["prior_source"],
                                                                          prior_ctx.get("prior_dir"), frozen_plan, actor_identity_proof, target_dir)
+                        if (os.getenv("STEP01_V2_SCOPE_ROSTER", "1") != "0"
+                                or author_prior_handoff.get("roster_scope_projection")):
+                            author_prior_handoff = effective_roster_handoff(author_prior_handoff, prior_ctx.get("prior_dir"),
+                                                                            frozen_plan, actor_identity_proof, target_dir)
                         opening = native_opening_contract(author_prior_handoff, prior_ctx["prior_source"])
                         author_context["native_opening"] = opening
                         if opening.get("identity_handoff_projection"):
@@ -3849,6 +3863,9 @@ def _run_v2_chapter_pipeline_inner(
         ir.pop("identity_handoff_projection", None)
         if opening and opening.get("identity_handoff_projection"):
             ir["identity_handoff_projection"] = deepcopy(opening["identity_handoff_projection"])
+        ir.pop("roster_scope_projection", None)
+        if opening and opening.get("roster_scope_projection"):
+            ir["roster_scope_projection"] = deepcopy(opening["roster_scope_projection"])
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
         ir["plan_sha256"] = plan_bundle["plan_sha256"]

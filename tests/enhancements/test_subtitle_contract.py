@@ -369,3 +369,30 @@ def test_single_part_and_no_cue_branches_still_advance_to_the_shot_end():
     s1 = [c for c in cues if c.shot_index == 1]
     assert s1 and s1[0].start_sec == pytest.approx(0.0)
     assert s1[0].end_sec == pytest.approx(1.0), "单段 cue 时窗按 speech_duration"
+
+
+@pytest.mark.parametrize("prefix", ["，", ","])
+def test_leading_comma_is_cleaned_after_validation_in_both_paths(prefix):
+    body = prefix + "接续上一句：好了。"
+    shots = [{"index": 1, "subtitle": body, "narration_segment": body}]
+    legacy_raw = sc.cues_from_shots(shots, [3.0])
+    legacy = sc.build_subtitle_plan(shots, [3.0])
+    assert legacy.cues[0].text == body[1:]
+    assert legacy.cues[0].start_sec == legacy_raw[0].start_sec
+    assert legacy.cues[0].end_sec == legacy_raw[0].end_sec
+    timings = {"schema_version": sc.ALIGNMENT_SCHEMA, "script_revision": "rev1",
+               "shots": [_aligned_entry(1, body, [(0, len(body), 0.5, 1.5)])]}
+    aligned = sc.build_subtitle_plan(shots, [3.0], validated_timings=timings, script_revision="rev1")
+    cue = aligned.cues[0]
+    assert (cue.text, cue.char_start, cue.char_end, cue.start_sec, cue.end_sec) == (
+        body[1:], 0, len(body), 0.5, 1.5)
+    assert shots == [{"index": 1, "subtitle": body, "narration_segment": body}]
+    assert sc.render_srt(aligned.cues).splitlines()[2] == body[1:]
+
+
+@pytest.mark.parametrize("body", ["‘开口’", "“开口”", "…停顿", "——停顿", "，", ",123", "，，接续", "，‘开口’"])
+def test_leading_separator_cleanup_preserves_ambiguous_or_semantic_punctuation(body):
+    cue = sc.SubtitleCue("s1:1", body, 0, 1)
+    assert sc._clean_cue_leading_separator(cue) == cue
+    later = sc.SubtitleCue("s1:2", "，接续", 1, 2, part_index=2)
+    assert sc._clean_cue_leading_separator(later) == later

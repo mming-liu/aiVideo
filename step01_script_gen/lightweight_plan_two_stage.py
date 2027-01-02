@@ -5642,8 +5642,7 @@ def _run_voice_route_two_stage_plan(
                 res["revision"]["scale_metrics"] = scale_metrics
                 locked_snapshot["scale_metrics"] = scale_metrics
         locked_snapshot.update(voice_lock=prepared.snapshot, source_plan=stage1_input)
-        stage2_base = (vr2.BEAT_PROMPT + ("\n每拍 voice_id 只能是一个独立 V 编号或空串，禁止逗号拼接、数组或把两个 V 合并成一个。"
-                        "锁定声音每个 V 都按序各有一拍；声音下同步呈现有依据的可见动作，"
+        stage2_base = (vr2.BEAT_PROMPT + ("\n声音下同步呈现有依据的可见动作，"
                         "不要为已在有声拍承担的画面重复新增纯视觉拍。"
                         if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))
@@ -7794,8 +7793,7 @@ def _run_two_stage_legacy_plan(
     if voice_route:
         stage1_input = _data
         locked_snapshot.update(voice_lock=prepared.snapshot, source_plan=stage1_input)
-        stage2_base = (vr2.BEAT_PROMPT + ("\n每拍 voice_id 只能是一个独立 V 编号或空串，禁止逗号拼接、数组或把两个 V 合并成一个。"
-                        "锁定声音每个 V 都按序各有一拍；声音下同步呈现有依据的可见动作，"
+        stage2_base = (vr2.BEAT_PROMPT + ("\n声音下同步呈现有依据的可见动作，"
                         "不要为已在有声拍承担的画面重复新增纯视觉拍。"
                         if continuous_narration_enabled() else "") + context + "\n原文表\n" + table
                        + "\n锁定来源与义务\n" + json.dumps(stage1_input, ensure_ascii=False, separators=(",", ":"))

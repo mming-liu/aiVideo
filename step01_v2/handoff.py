@@ -137,8 +137,12 @@ def build_bound_handoff(source, plan, chapter_dir):
         if not known:
             raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"handoff.props.{key}",
                                  "Committed present timeline changes prop availability")
+    from .roster_scope import validate_scope_receipt
+    scope = validate_scope_receipt(source.get("roster_scope_projection"), source["actors"], source["props"],
+                                   plan_sha256=source.get("plan_sha256"))
     return {
         "schema": HANDOFF_SCHEMA,
+        **({"roster_scope_projection": scope} if scope else {}),
         "source_binding": {"book_name": book, "book_index": part, "chapter_index": chapter,
                            "script_revision": revision,
                            "script_sha256": script_sha, "plan_sha256": source["plan_sha256"],
@@ -374,6 +378,17 @@ def effective_identity_handoff(handoff, prior_source, prior_dir, current_plan, p
     return _project_identity_boundary(handoff, verified, current_plan, _identity_projection_history(prior_dir))
 
 
+def effective_roster_handoff(handoff, prior_dir, current_plan, proof, current_dir):
+    """The native author and independent verifier share the exact projection."""
+    from .roster_scope import project_scoped_handoff, verified_scope_history
+    from step01_script_gen.chapter_handoff import episode_index_of
+
+    chapter_boundary = current_dir is not None and episode_index_of(current_dir) in (None, 1)
+    history = verified_scope_history(prior_dir) if chapter_boundary and prior_dir is not None else ()
+    return project_scoped_handoff(handoff, current_plan, proof,
+                                  chapter_boundary=chapter_boundary, history=history)
+
+
 def native_opening_contract(handoff, prior_source):
     """Project a verified native handoff into the author's registry and initial-state format."""
     actors, props = handoff["actors"], handoff["props"]
@@ -397,6 +412,8 @@ def native_opening_contract(handoff, prior_source):
         "scene_objects": [row for row in prior_source.get("scene_objects", []) if row["id"] in assets],
         **({"identity_handoff_projection": handoff["identity_handoff_projection"]}
            if handoff.get("identity_handoff_projection") else {}),
+        **({"roster_scope_projection": handoff["roster_scope_projection"]}
+           if handoff.get("roster_scope_projection") else {}),
     })
 
 
@@ -433,6 +450,14 @@ def native_opening_issues(source, contract):
             validate_identity_handoff_projection(contract["identity_handoff_projection"], source.get("actors", []))
         except (KeyError, TypeError, SpatialIrError) as exc:
             issues.append({"code": "HANDOFF_STATE_MISMATCH", "path": "actors.identity_projection",
+                           "message": str(exc)})
+    if contract.get("roster_scope_projection"):
+        from .roster_scope import validate_scope_receipt
+        try:
+            validate_scope_receipt(contract["roster_scope_projection"], source.get("actors", []), source.get("props", []),
+                                   plan_sha256=source.get("plan_sha256"))
+        except (KeyError, TypeError, ValueError) as exc:
+            issues.append({"code": "HANDOFF_STATE_MISMATCH", "path": "actors.roster_scope_projection",
                            "message": str(exc)})
     initial = source.get("initial")
     for kind, rows in contract["initial"].items():
@@ -505,6 +530,12 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir,
     if source.get("identity_handoff_projection") != expected.get("identity_handoff_projection"):
         _identity_projection_error("Current identity projection differs from independently rebuilt boundary")
     validate_identity_handoff_projection(source.get("identity_handoff_projection"), source["actors"])
+    if source.get("roster_scope_projection") is not None or expected.get("roster_scope_projection") is not None:
+        expected = effective_roster_handoff(expected, prior_dir, current_plan,
+                                            source.get("actor_identity_contract"), current_dir)
+        if source.get("roster_scope_projection") != expected.get("roster_scope_projection"):
+            raise SpatialIrError("HANDOFF_ROSTER_SCOPE_INVALID", "roster_scope_projection",
+                                 "Current roster scope differs from independently rebuilt history")
     contract = native_opening_contract(expected, prior_source)
     mismatch = next(_inherited_space_issues(source, contract), None)
     if mismatch:

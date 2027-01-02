@@ -33,7 +33,7 @@ from .compiler import (
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, PROP_IDENTITY_GUIDANCE, normalize_sample_offsets
 
 
-AUTHOR_SKELETON_PROMPT = """涉及剧情佩戴、脱落和转移的饰品登记为同一 prop_id；佩戴时用 {"state":"worn","actor_id":"佩戴者ID"}，随人物移动，不占手持容量、不作场景独立摆放。只有明确戴上、脱落、取下、交付或其他原文动作才写 set_prop；演员离开取景不等于脱落。固定且无剧情变化的服装外观可留在人物视觉属性。former_actor_id 只用于原样继承已验证交接，普通事件不填写，程序根据佩戴关系变化派生。
+AUTHOR_SKELETON_PROMPT = """剧情饰品沿用同一 prop_id；worn 随人物移动、不占手持容量。固定服装外观留在人物视觉属性，former_actor_id 仅原样继承已验证交接。
 你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
 根键必填 scene_objects, spaces, actors, props, initial, shots；flashbacks 可选。
 1. scene_objects 每项 {id, name, category, length_m, width_m, subtype?}，物理尺寸满足功能下限（≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m）。

@@ -2242,6 +2242,49 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _reconcile_repair_entry_verified(_pending_director_reconcile, blocking)
             _pending_director_reconcile = None
         if not blocking:
+            # Optional quality pass: semantic FF timing is not a typed spatial
+            # state. Reuse exact independent audit findings, at most one local
+            # note-only patch plus a fresh complete audit. Never turn these
+            # advisories into G1 blockers or discard the already green baseline.
+            if (director_repair is not None and call_budget is not None
+                    and hasattr(call_budget, "has_remaining") and call_budget.has_remaining(2)
+                    and not _mps._paired_repair_budget()["short"]
+                    and _attempt < repair_limit and not _tracked_unclosed and not _tracked_director_closed):
+                from step01_v2.first_frame_timing import (
+                    ff_audit_improves, ff_repair_records, verify_note_only_revision,
+                )
+                _ff_targets = ff_repair_records(audit, script)
+                if _ff_targets:
+                    summary["ff_timing_cleanup"] = {"target_count": len(_ff_targets), "status": "retained_baseline"}
+                    try:
+                        _ff_rev = _current_script_revision(script)
+                        _ff_raw = director_repair.repair_audit_candidate(
+                            script, [_stamp_current_source_revision(r, _ff_rev) for r in _ff_targets],
+                            round_no=_attempt + 1, require_source_revision=True)
+                        if _ff_raw is not None and verify_note_only_revision(
+                                director_repair.source_for(script), director_repair.source_for(_ff_raw), _ff_targets):
+                            _ff_candidate = _finalize(_ff_raw)
+                            _ff_quality, _ff_block, _ff_focus, _ = _prepare_audit_context(
+                                _ff_candidate, novel_text, plan, audit_model, run_id)
+                            if (not _ff_block and not _contract_reject_reason(_ff_candidate)
+                                    and not (final_candidate_check and final_candidate_check(_ff_candidate))):
+                                _ff_snapshot = _mps._persist_repair_round(
+                                    _ff_candidate, round_no=_attempt + 1, audit=audit, novel_text=novel_text,
+                                    repaired_shot_indices=[int(r["shot_id"]) - 1 for r in _ff_targets])
+                                if _ff_snapshot.get("written"):
+                                    _ff_audit = _mfa._run_final_semantic_audit(
+                                        _ff_candidate, novel_text, plan, model=audit_model,
+                                        focus=_ff_focus, run_id=run_id, call_budget=call_budget)
+                                    _mfa._record_audit_diag(_ff_audit, phase="ff_note_cleanup", round_index=_attempt + 1,
+                                                           reused=False, run_id=run_id, script=_ff_candidate)
+                                    if (not _mfa._audit_blocking_records(_ff_audit)
+                                            and ff_audit_improves(audit, _ff_audit, _ff_targets)
+                                            and _ff_audit.get("input_revision") == compute_script_revision(_ff_candidate)):
+                                        script, quality, audit = _ff_candidate, _ff_quality, _ff_audit
+                                        summary["ff_timing_cleanup"]["status"] = "independently_audited_improvement"
+                    except Exception as _ff_exc:  # noqa: BLE001 - optional trial never erases a verified baseline
+                        summary["ff_timing_cleanup"]["reason"] = str(_ff_exc)[:300]
+                        _mrt._logger.warn("[COMMIT] optional FF timing cleanup rejected; retaining audited baseline")
             break
         _mrt._logger.warn(
             "[COMMIT] 第 %d 轮发现 %d 条 blocking（审计 %d + 确定性质量门 %d）：%s"

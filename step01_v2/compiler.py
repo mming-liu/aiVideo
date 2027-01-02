@@ -1282,7 +1282,7 @@ def _replay(
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
     root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
-                   optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection")
+                   optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection", "roster_scope_projection")
                                  + (("illustrations",) if _placement_preview else ())) if chapter else ("scene_objects",))
     schemas = (CHAPTER_SCHEMA, DIRECTOR_SCHEMA) if chapter else (SCHEMA,)
     if root["schema"] not in schemas:
@@ -1300,6 +1300,15 @@ def _replay(
         from .handoff import validate_identity_handoff_projection
         validate_identity_handoff_projection(root["identity_handoff_projection"], list(names.values()))
     labels = _registry(root["props"], "props", required=("label",))
+    if "roster_scope_projection" in root:
+        from .roster_scope import validate_scope_receipt
+        if not frame_owned:
+            raise SpatialIrError("HANDOFF_ROSTER_SCOPE_INVALID", "roster_scope_projection", "Roster scope requires Director IR/2")
+        try:
+            validate_scope_receipt(root["roster_scope_projection"], list(names.values()), list(labels.values()),
+                                   plan_sha256=root.get("plan_sha256"))
+        except ValueError as exc:
+            raise SpatialIrError("HANDOFF_ROSTER_SCOPE_INVALID", "roster_scope_projection", str(exc)) from exc
     states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
                                       allow_unlocated=frame_owned, placement_preview=_placement_preview, enforce_held_limit=frame_owned)}
     flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
@@ -1548,7 +1557,7 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True, _event_lo
     chapter_fields = ("identity", "plan_sha256")
     try:
         root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
-                       optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection")
+                       optional=(("scene_objects", "flashbacks", "actor_identity_contract", "identity_handoff_projection", "roster_scope_projection")
                                  + (("illustrations",) if _placement_preview else ())) if chapter else ("scene_objects",))
         schemas = (CHAPTER_SCHEMA, DIRECTOR_SCHEMA) if chapter else (SCHEMA,)
         if root["schema"] not in schemas:
